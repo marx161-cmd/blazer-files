@@ -439,7 +439,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     name.toByteArray(Charsets.UTF_8)
                 }
                 dialog.dismiss()
-                confirmDestructive(R.string.action_rename, listOf(target)) {
+                confirmDestructive(R.string.action_rename, listOf(target), R.string.action_rename) {
                     source.jobSourcesAsync(listOf(target)) { sources ->
                         if (sources == null) return@jobSourcesAsync
                         val job = Transfers.rename(this, sources[0], target.pathBytes, newName)

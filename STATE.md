@@ -174,7 +174,7 @@ accept verdict in `study`-adjacent task reports):
 
 ## Working method
 
-- The tree is a **git repository** since 2026-11-30 (initial commit `8aaf47b`):
+- The tree is a **git repository** since 2026-11-30 (initial commit `69e6747`):
   one commit per task. `.gitignore` covers every cargo `target/` (including
   `android/rust-jni/` and the `study/*_review_proofs/` copies), Gradle
   `build/`/`.gradle/`, and `local.properties`.

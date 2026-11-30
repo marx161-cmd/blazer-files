@@ -4,8 +4,8 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-11-30 20:24 by OpenCode (pane clipboard + New file shipped and
-device-verified; merged to `main` at `8e46132`). Before that:
+Last updated: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to
+`main` and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
 
 ## Documents-provider track (phases 1-3c) — read the ledger first
@@ -34,7 +34,8 @@ fork; it re-implements the picker contract.
 **On the phone (checked live 2026-11-30 20:06):**
 - `com.android.documentsui` = our `system` flavor, `0.2-system`, versionCode
   3600, as an update in `/data/app`. It is the default picker. Current installed
-  build: **2026-11-30 19:50:26**, md5 `a59a4fc5…`, 15,048,573 B (pane clipboard).
+  build: **2026-11-30 21:43:47**, md5 `213b0554…`, 15,048,573 B (pane clipboard +
+  the rename label fix).
   Older 11-28 build backed up at `/sdcard/blazer-test/backup-0.2-system-3600.apk`.
 - Clock warning: several stamps in this file written by DeepSeek on 11-29 are
   ahead of the real time (e.g. "22:05" written before 21:30). Take stamps from `date`.

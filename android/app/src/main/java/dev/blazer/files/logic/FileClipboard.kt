@@ -74,7 +74,8 @@ object FileClipboard {
 
     /**
      * A job reached a terminal state.  Only the job a paste was submitted as
-     * matters: `DONE` clears the cut it came from, a failure or cancellation
+     * matters: `DONE` clears the *cut* it came from — a copy stays on the
+     * clipboard so it can be pasted again — and a failure or cancellation
      * keeps it so the user can retry.  Returns true only when this call
      * cleared the clipboard.
      */
@@ -89,6 +90,9 @@ object FileClipboard {
         val cut = pendingGeneration
         pendingJobId = 0
         if (state != JobSnapshot.STATE_DONE) return false
+        // A move consumed its sources; a copy did not and stays usable.
+        // Read the live snapshot: clearIf already checks the generation.
+        if (current?.move != true) return false
         return clearIf(cut)
     }
 

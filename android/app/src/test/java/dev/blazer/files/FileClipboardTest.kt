@@ -84,6 +84,14 @@ class FileClipboardTest {
         assertFalse(FileClipboard.isEmpty())
     }
 
+    @Test fun done_job_keeps_a_copy() {
+        val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), false)
+        FileClipboard.markPasteSubmitted(12L, g)
+        assertFalse(FileClipboard.onJobFinished(12L, JobSnapshot.STATE_DONE))
+        assertNotNull(FileClipboard.snapshot())
+        assertFalse(FileClipboard.hasPendingPaste())
+    }
+
     @Test fun hasPendingPaste_tracks_a_submitted_paste() {
         assertFalse(FileClipboard.hasPendingPaste())
         val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)

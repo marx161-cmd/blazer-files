@@ -693,7 +693,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         if (FileClipboard.wouldNestInto(place.path)) {
             toast(getString(R.string.clipboard_nested)); return
         }
-        val go: () -> Unit = {
+        val submit: () -> Unit = {
             val job = Transfers.copy(this, snap.sources, place.toBridge(), place.path, snap.move)
             if (job <= 0) {
                 toast(Core.lastError())
@@ -701,6 +701,14 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 FileClipboard.markPasteSubmitted(job, snap.generation)
                 updatePasteVisibility()
                 showProgress()
+            }
+        }
+        // Same shape as confirmTransfer: a system destination asks first.
+        val go: () -> Unit = {
+            if (hardBlocked(place.path.display)) {
+                refuseIfHardBlocked(listOf(place)) { submit() }
+            } else {
+                submit()
             }
         }
         val verb = if (snap.move) R.string.action_move else R.string.action_copy

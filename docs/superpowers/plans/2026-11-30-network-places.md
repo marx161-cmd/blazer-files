@@ -160,7 +160,7 @@
 
 - [ ] **Step 1: Implement** the dialog (protocol spinner; SMB asks for domain/password/share+path; SFTP asks for user/password-or-key/path), save through `PlaceStore`, reload places, warm the new place.
 - [ ] **Step 2: Implement** the pane B start; no fallback path when comrade is unreachable.
-- [ ] **Step 3: Build and device-check**: pane B opens at `/home/comrade`; the add dialog creates an SMB place that appears in the roots list.
+- [ ] **Step 3: Build and device-check**: pane B opens at `/home/comrade`; the add dialog creates an SMB place that appears in the roots list. Removing a place calls `NetSession.forget(id)` **and** a new `ProviderIo.forgetNet(id)` so neither the pane's nor the provider's native table keeps the secret until process death.
 - [ ] **Step 4: Commit** `feat: add/edit places and start pane B at comrade home`.
 
 ---

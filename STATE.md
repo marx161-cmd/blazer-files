@@ -4,8 +4,8 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-11-30 20:06 by OpenCode (pane clipboard + New file shipped and
-device-verified on branch `pane-clipboard`; not merged to `main`). Before that:
+Last updated: 2026-11-30 20:24 by OpenCode (pane clipboard + New file shipped and
+device-verified; merged to `main` at `8e46132`). Before that:
 OpenCode (git repo created; spec + plan written).
 
 ## Documents-provider track (phases 1-3c) — read the ledger first
@@ -139,12 +139,13 @@ plan `docs/superpowers/plans/2026-11-30-pane-clipboard.md`, ledger and reports i
   flavor; two Rust failures in the full run were load flakes (pass in isolation).
 - Review: Task 1 clean, Task 2 caught the parent-target Critical (fixed), Task 3
   caught the stale-marker wedge (fixed); three minor items deferred to the final
-  review triage. Not merged to `main` yet.
+  review triage. Merged to `main` at `8e46132` (fast-forward); a final one-liner
+  gave the rename confirmation its own label instead of the red "Delete".
 
 ## Next steps
 
-0. Provider phase and the pane clipboard are **done** (summaries above). Next
-   work starts from branch `pane-clipboard` merged or fast-forwarded into `main`.
+0. Provider phase and the pane clipboard are **done** (summaries above). Work
+   continues on `main` (`8e46132`); the `pane-clipboard` branch was deleted.
 1. Candidates, in the order I would take them:
    a. ~~Pane New / Paste~~ **shipped 2026-11-30 20:06** (summary above).
    b. **Network roots** (plan phase 4): `fs-net` SSH "none" auth + app-owned

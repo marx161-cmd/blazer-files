@@ -12,20 +12,10 @@ OpenCode (git repo created; spec + plan written).
 
 The provider work is tracked task by task in
 `.superpowers/sdd/documents-provider/progress.md` (briefs, reports, review files,
-snapshots for diffs). As of 2026-11-30 05:33: 1, 2a, 2b, 3a and 3b are
-**accepted** on device; **3c (create/delete/rename/move + picker CREATE) is
-implemented through fix round 2, green locally, not yet reviewed (round 2) and not
-installed** — reports `.superpowers/sdd/documents-provider/task-3c-report.md`,
-`task-3c-fix1-report.md`, `task-3c-fix2-report.md`. Round 1: truncation is the last
-step of a provider `w`/`wt`/`rwt` open (after the proxy fd exists; new
-`nativeDocTruncate`), no `FLAG_SUPPORTS_MOVE`. Round 2 (from the review's F1-F4/T1):
-`createDocument`/`openDocument` throw only the declared `FileNotFoundException` on
-their failure paths, the `apps:` root no longer advertises create, a rename to the
-same name (and a case-only rename) works, and the daemon's rename-onto-existing has
-a test. C1 (numeric error codes not cross-checked against Rust) accepted as risk.
-Nothing is installed since the 03:21 3b write test, so the phone still runs what that
-report describes. The APK built here is `app-system-release.apk` 15,046,461 B, md5
-`351af248a9eab6ba4ea35aa8303e26e8`.
+snapshots for diffs). Phases 1, 2a, 2b, 3a, 3b and 3c are all **accepted**
+(3c accepted 2026-11-30 05:37), so the provider phase is done — see the summary
+below. That build was `351af248…`; the phone now runs the pane-clipboard build
+described at the top.
 
 ## What this is
 

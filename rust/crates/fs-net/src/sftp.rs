@@ -111,6 +111,15 @@ fn auth_order(secret: &Secret) -> [AuthAttempt<'_>; 2] {
     [AuthAttempt::None, configured]
 }
 
+/// Whether a failed `none` attempt may fall through to the configured secret.
+///
+/// Only a plain auth refusal means "this server wants a secret".  A timeout or
+/// a dropped link is the transport's answer, and retrying the configured
+/// method then would cost a second `op_timeout` for an answer we already have.
+fn may_fall_through(err: &FsError) -> bool {
+    matches!(err.kind, FsErrorKind::AuthFailed)
+}
+
 /// Whether a failure means the cached session is no longer usable.
 fn session_lost(err: &FsError) -> bool {
     match &err.kind {
@@ -508,10 +517,13 @@ impl SftpBackend {
         };
 
         let [none, configured] = auth_order(&creds.secret);
-        if self.authenticate_once(&mut session, &username, none).is_err() {
+        if let Err(e) = self.authenticate_once(&mut session, &username, none) {
             // A failed handshake may be a host-key refusal, which is not an
             // auth-method problem and must surface as itself.
             if let Some(e) = host_key_error(&state) {
+                return Err(e);
+            }
+            if !may_fall_through(&e) {
                 return Err(e);
             }
             // The configured method's error is what the user sees: the `none`
@@ -1796,6 +1808,20 @@ mod tests {
         ));
         // Nothing prints a secret, even through the attempt record.
         assert!(!format!("{:?}", order[1]).contains("test-passphrase"));
+    }
+
+    #[test]
+    fn only_an_auth_refusal_falls_through_to_the_secret() {
+        // A server asking for a password is a plain auth refusal.  A timeout or
+        // a dropped link is the transport's answer, and trying the configured
+        // secret then would cost a second `op_timeout` for nothing.
+        assert!(may_fall_through(&FsError::new(FsErrorKind::AuthFailed)));
+        assert!(!may_fall_through(&FsError::new(FsErrorKind::Timeout)));
+        assert!(!may_fall_through(&FsError::new(FsErrorKind::Disconnected)));
+        assert!(!may_fall_through(&FsError::with_message(
+            FsErrorKind::Protocol("odd reply".into()),
+            "none"
+        )));
     }
 
     #[test]

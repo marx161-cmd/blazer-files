@@ -1256,9 +1256,21 @@ pub extern "C" fn blazer_net_place_set(
         };
         let identity = std::str::from_utf8(bytes_in(identity, identity_len)).ok();
         let known = std::str::from_utf8(bytes_in(known_hosts, known_hosts_len)).ok();
-        // A secret is never echoed into an error: an empty buffer means
-        // "none", and undecodable bytes are simply no secret.
-        let secret = std::str::from_utf8(bytes_in(secret, secret_len)).ok();
+        // A secret is never echoed into an error.  An empty buffer means
+        // "none"; bytes that are not UTF-8 cannot be a password, and quietly
+        // dropping them would register a place whose login can never work.
+        let secret_bytes = bytes_in(secret, secret_len);
+        let secret = if secret_bytes.is_empty() {
+            None
+        } else {
+            match std::str::from_utf8(secret_bytes) {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    set_last_error(FsErrorKind::InvalidName.code(), "the place secret is not UTF-8");
+                    return -FsErrorKind::InvalidName.code();
+                }
+            }
+        };
         match ctx.net.configure(id, spec, identity, None, known, secret) {
             Ok(()) => 0,
             Err(e) => {

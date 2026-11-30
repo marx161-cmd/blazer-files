@@ -250,9 +250,10 @@ pub fn parse_net_spec(spec: &str) -> Result<RootSpec, FsError> {
 
 /// `[domain\]user@host[:port]` behind `smb://`.  The domain is the Windows
 /// domain in front of the user, as MaterialFiles writes it; the start folder
-/// never belongs in the spec.
+/// never belongs in the spec.  The user may itself contain `@` (a mail-style
+/// login), so the host is what follows the *last* one.
 pub fn parse_smb_spec(authority: &str) -> Result<RootSpec, FsError> {
-    let (user_part, hostport) = authority.split_once('@').ok_or_else(|| {
+    let (user_part, hostport) = authority.rsplit_once('@').ok_or_else(|| {
         FsError::with_message(
             FsErrorKind::InvalidName,
             "an SMB place needs [domain\\]user@host:port",
@@ -277,7 +278,10 @@ pub fn parse_smb_spec(authority: &str) -> Result<RootSpec, FsError> {
         }
         None => (hostport.trim(), SMB_PORT),
     };
-    if host.is_empty() || host.contains('/') || host.contains('\\') {
+    // A ':' left in the host means a bracketed IPv6 literal, which this app
+    // does not speak: refusing it beats timing out on a string that is not an
+    // address.
+    if host.is_empty() || host.contains('/') || host.contains('\\') || host.contains(':') {
         return Err(FsError::with_message(
             FsErrorKind::InvalidName,
             "an SMB place needs a host name",
@@ -604,6 +608,18 @@ mod tests {
         assert!(parse_net_spec("ftp://u@h:21").is_err());
         assert!(parse_net_spec("sftp://nohostport").is_err());
         assert!(parse_sftp_spec("smb://u@h").is_err(), "the SFTP branch stays SFTP");
+        // An address may itself contain `@`: the host is after the last one.
+        assert_eq!(
+            parse_net_spec("smb://user@example.com@nas:445").unwrap(),
+            RootSpec::Smb {
+                host: "nas".into(),
+                port: 445,
+                user: "user@example.com".into(),
+                domain: None
+            }
+        );
+        // A bracketed IPv6 host is refused instead of becoming a dead address.
+        assert!(parse_net_spec("smb://u@[fe80::1]:445").is_err());
     }
 
     #[test]

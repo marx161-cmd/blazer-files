@@ -81,12 +81,30 @@ object NetSession {
      */
     fun load(context: Context) {
         this.context = context.applicationContext
+        val previous = places.map { it.id }
         val loaded = PlaceStore.places(context)
         places = loaded
         val ids = loaded.mapTo(HashSet()) { it.id }
+        // A place that is gone must be gone from the bridge too: the native
+        // table keeps its own copy of the secret (and of the fallback slot).
+        for (gone in vanishedIds(previous, ids)) forget(gone)
         statuses.keys.retainAll(ids)
         activeHost.keys.retainAll(ids)
         registered.keys.retainAll(ids)
+    }
+
+    /**
+     * Drop a place from the bridge: its own id and the fallback probe slot
+     * (`1000 + id`, see [probe]).  Without this the native table would hold a
+     * removed place's password until the process dies.  Task 5 calls this when
+     * the owner removes a place.
+     */
+    fun forget(id: Int) {
+        NativeBridge.nativeNetPlaceClear(Core.ctx, id)
+        NativeBridge.nativeNetPlaceClear(Core.ctx, 1000 + id)
+        statuses.remove(id)
+        activeHost.remove(id)
+        registered.remove(id)
     }
 
     // ------------------------------------------------------------------
@@ -99,8 +117,14 @@ object NetSession {
     /**
      * Register every place with the bridge once (idempotent per spec).  The
      * identity is resolved exactly as the phone's ssh would: the ssh_config
-     * block for the host, else `~/.ssh/id_ed25519`.  The spec is the host that
-     * last answered ([specFor]); known_hosts is the app's own file.
+     * block for the host, else `~/.ssh/id_ed25519`.  known_hosts is the app's
+     * own file.
+     *
+     * The **primary** host is what the place's own id holds: [probe] tests
+     * `place.id` for host 0 and only overwrites the `1000 + id` slot for a
+     * fallback, so registering the active host here would make the next host-0
+     * probe test the fallback address.  Locations still use the active host
+     * ([specFor]); [attempt] registers the host that answered before listing.
      *
      * A place's password comes from [PlaceStore] here and nowhere else: it is
      * never part of a spec, a docId, a label or a log line.  A place *with* a
@@ -113,10 +137,10 @@ object NetSession {
         val config = readSshConfig()
         val knownHosts = NetIdentity.knownHosts(app.filesDir.absolutePath)
         for (place in places) {
-            val spec = specFor(place)
+            val spec = place.spec(0)
             val secret = PlaceStore.secret(app, place.id)
             if (secret == null && registered[place.id] == spec) continue
-            val id = NetIdentity.resolve(place.host(hostIndex(place)), config)
+            val id = NetIdentity.resolve(place.host(0), config)
             val rc = NativeBridge.nativeNetPlaceSet(
                 Core.ctx,
                 place.id,
@@ -314,3 +338,12 @@ object NetSession {
         warmed = false
     }
 }
+
+/**
+ * The place ids [before] had that [after] (a freshly read store) no longer
+ * lists.  Pure, so the "clear what disappeared" rule is unit-tested: [load]
+ * must not clear a place that is still there, nor touch an id it has not
+ * registered yet.
+ */
+internal fun vanishedIds(before: Collection<Int>, after: Collection<Int>): List<Int> =
+    before.filterNot { it in after }

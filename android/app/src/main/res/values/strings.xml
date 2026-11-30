@@ -29,6 +29,12 @@
     <string name="action_new">New</string>
     <string name="action_copy">Copy</string>
     <string name="action_move">Move</string>
+    <string name="action_paste">Paste</string>
+    <string name="clipboard_copied">%1$d items copied</string>
+    <string name="clipboard_cut">%1$d items cut</string>
+    <string name="clipboard_already_here">Already in this folder</string>
+    <string name="clipboard_nested">A folder cannot be pasted inside itself</string>
+    <string name="clipboard_paste_busy">A paste is still running</string>
     <string name="action_rename">Rename</string>
     <string name="action_delete">Delete</string>
     <string name="action_properties">Info</string>

@@ -46,6 +46,10 @@ object FileClipboard {
     fun clear(): Long {
         generation++
         current = null
+        // A pending paste marker for a clipboard nobody can see is stale: it
+        // would otherwise block every later paste with "still running".
+        pendingJobId = 0
+        pendingGeneration = 0
         return generation
     }
 
@@ -64,6 +68,10 @@ object FileClipboard {
         pendingGeneration = generation
     }
 
+    /** True when a paste job is still in flight. */
+    @Synchronized
+    fun hasPendingPaste(): Boolean = pendingJobId != 0L
+
     /**
      * A job reached a terminal state.  Only the job a paste was submitted as
      * matters: `DONE` clears the cut it came from, a failure or cancellation
@@ -72,7 +80,8 @@ object FileClipboard {
      */
     @Synchronized
     fun onJobFinished(jobId: Long, state: Int): Boolean {
-        if (jobId != pendingJobId) return false
+        // 0 is the idle sentinel: no paste is pending, so no job can match it.
+        if (pendingJobId == 0L || jobId != pendingJobId) return false
         if (state != JobSnapshot.STATE_DONE &&
             state != JobSnapshot.STATE_FAILED &&
             state != JobSnapshot.STATE_CANCELLED

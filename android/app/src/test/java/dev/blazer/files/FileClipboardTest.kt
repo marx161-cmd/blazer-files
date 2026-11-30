@@ -74,6 +74,25 @@ class FileClipboardTest {
         assertFalse(FileClipboard.isEmpty())
     }
 
+    @Test fun onJobFinished_ignores_the_idle_sentinel() {
+        val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.markPasteSubmitted(7L, g)
+        // A failed paste keeps the cut but frees the pending slot (id back to 0).
+        assertFalse(FileClipboard.onJobFinished(7L, JobSnapshot.STATE_FAILED))
+        // Id 0 is "no paste pending", never a job to match.
+        assertFalse(FileClipboard.onJobFinished(0L, JobSnapshot.STATE_DONE))
+        assertFalse(FileClipboard.isEmpty())
+    }
+
+    @Test fun hasPendingPaste_tracks_a_submitted_paste() {
+        assertFalse(FileClipboard.hasPendingPaste())
+        val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.markPasteSubmitted(7L, g)
+        assertTrue(FileClipboard.hasPendingPaste())
+        assertTrue(FileClipboard.onJobFinished(7L, JobSnapshot.STATE_DONE))
+        assertFalse(FileClipboard.hasPendingPaste())
+    }
+
     @Test fun allLiveIn_needs_every_entry_and_matches_bytes() {
         FileClipboard.put(
             listOf(entry(folderA, "x"), entry(folderA, "y")),

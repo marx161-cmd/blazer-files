@@ -52,6 +52,11 @@
             <TextView style="@style/StripLabel" android:text="@string/action_move" />
         </LinearLayout>
 
+        <LinearLayout android:id="@+id/strip_paste" style="@style/StripItem" android:visibility="gone">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_paste" />
+            <TextView style="@style/StripLabel" android:text="@string/action_paste" />
+        </LinearLayout>
+
         <LinearLayout android:id="@+id/strip_rename" style="@style/StripItem">
             <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_rename" />
             <TextView style="@style/StripLabel" android:text="@string/action_rename" />

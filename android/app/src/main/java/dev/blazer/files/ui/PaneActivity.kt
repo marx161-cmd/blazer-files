@@ -28,6 +28,7 @@ import dev.blazer.files.Format
 import dev.blazer.files.R
 import dev.blazer.files.logic.Answers
 import dev.blazer.files.logic.EntryNames
+import dev.blazer.files.logic.FileClipboard
 import dev.blazer.files.logic.GlassPalette
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.NetStates
@@ -136,6 +137,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             for (id in intArrayOf(
                 R.id.strip_copy,
                 R.id.strip_move,
+                R.id.strip_paste,
                 R.id.strip_rename,
                 R.id.strip_delete,
             )) {
@@ -157,6 +159,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         Transfers.addListener(this)
         NetSession.addListener(this)
         if (!isPicker()) NetSession.warmUp()
+        updatePasteVisibility()
     }
 
     override fun onResume() {
@@ -283,6 +286,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         findViewById<View>(R.id.strip_copy).setOnLongClickListener { enterDestination(actingFragment(), false); true }
         findViewById<View>(R.id.strip_move).setOnClickListener { onCopyRequested(actingFragment(), true) }
         findViewById<View>(R.id.strip_move).setOnLongClickListener { enterDestination(actingFragment(), true); true }
+        findViewById<View>(R.id.strip_paste).setOnClickListener { onPasteRequested(actingFragment()) }
         findViewById<View>(R.id.strip_rename).setOnClickListener { onRenameRequested(actingFragment()) }
         findViewById<View>(R.id.strip_delete).setOnClickListener { onDeleteRequested(actingFragment()) }
         findViewById<View>(R.id.strip_properties).setOnClickListener { onPropertiesRequested(actingFragment()) }
@@ -293,6 +297,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             if (pane.selectedItems().isEmpty()) pane.selectAllVisible() else pane.clearSelection()
         }
         findViewById<View>(R.id.strip_switch).setOnClickListener { onPaneSwiped() }
+        updatePasteVisibility()
     }
 
     // ------------------------------------------------------------------
@@ -318,6 +323,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         renderDestinationBar()
     }
 
+    /**
+     * Copy and Cut now only fill the clipboard; Paste sends it wherever the
+     * user is.  A long press still picks a destination up front
+     * ([enterDestination]), which stays the old direct copy/move path.
+     */
     override fun onCopyRequested(source: PaneFragment, move: Boolean) {
         if (isPicker()) return
         val targets = source.selectedItems()
@@ -325,15 +335,18 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             toast(getString(R.string.picker_none))
             return
         }
-        // In single-pane mode the other pane is invisible: pick the destination
-        // through the destination bar (review W3).  Both modes then confirm the
-        // source count, the sources and the exact destination (review F6).
-        if (!panes.dual) {
-            enterDestination(source, move)
-            return
+        source.jobSourcesAsync(targets) { sources ->
+            if (sources == null) return@jobSourcesAsync
+            FileClipboard.put(targets, sources, move)
+            toast(
+                getString(
+                    if (move) R.string.clipboard_cut else R.string.clipboard_copied,
+                    targets.size,
+                )
+            )
+            source.clearSelection()
+            updatePasteVisibility()
         }
-        val destPane = otherFragment()
-        confirmTransfer(source, destPane, targets, destPane.currentLocation(), move)
     }
 
     /**
@@ -596,17 +609,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         move: Boolean,
     ) {
         val verb = if (move) getString(R.string.action_move) else getString(R.string.action_copy)
-        val folders = targets.map { it.parent.display }.distinct()
-        val message = buildString {
-            append(getString(R.string.picker_many, targets.size)).append('\n')
-            if (folders.size == 1) {
-                val rootSource = targets.any { it.kind == 2 }
-                append("from ").append(if (rootSource) "root:" + folders[0] else folders[0])
-            } else {
-                append("from ${folders.size} folders")
-            }
-            append('\n').append("to   ").append(dest.label())
-        }
+        val message = transferMessage(targets, dest)
         AlertDialog.Builder(this)
             .setTitle(verb)
             .setMessage(message)
@@ -633,6 +636,27 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .show()
     }
 
+    /**
+     * How many, from where (every folder, `root:` marked) and to exactly where
+     * (review F6).  One builder so a paste says the same thing a copy does.
+     */
+    private fun transferMessage(
+        targets: List<SelectionEntry>,
+        dest: dev.blazer.files.logic.PaneLocation,
+    ): String {
+        val folders = targets.map { it.parent.display }.distinct()
+        return buildString {
+            append(getString(R.string.picker_many, targets.size)).append('\n')
+            if (folders.size == 1) {
+                val rootSource = targets.any { it.kind == 2 }
+                append("from ").append(if (rootSource) "root:" + folders[0] else folders[0])
+            } else {
+                append("from ${folders.size} folders")
+            }
+            append('\n').append("to   ").append(dest.label())
+        }
+    }
+
     private fun startTransfer(
         source: PaneFragment,
         targets: List<SelectionEntry>,
@@ -649,6 +673,51 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             source.clearSelection()
             showProgress()
         }
+    }
+
+    /**
+     * Sends the clipboard into [dest].  Everything here is decided on the
+     * resolved sources and the destination's own location value, never on a
+     * display string.
+     */
+    private fun onPasteRequested(dest: PaneFragment) {
+        if (isPicker()) return
+        if (FileClipboard.hasPendingPaste()) {
+            toast(getString(R.string.clipboard_paste_busy)); return
+        }
+        val snap = FileClipboard.snapshot() ?: return
+        val place = dest.currentLocation()
+        if (snap.move && FileClipboard.allLiveIn(place.path)) {
+            toast(getString(R.string.clipboard_already_here)); return
+        }
+        if (FileClipboard.wouldNestInto(place.path)) {
+            toast(getString(R.string.clipboard_nested)); return
+        }
+        val go: () -> Unit = {
+            val job = Transfers.copy(this, snap.sources, place.toBridge(), place.path, snap.move)
+            if (job <= 0) {
+                toast(Core.lastError())
+            } else {
+                FileClipboard.markPasteSubmitted(job, snap.generation)
+                updatePasteVisibility()
+                showProgress()
+            }
+        }
+        val verb = if (snap.move) R.string.action_move else R.string.action_copy
+        AlertDialog.Builder(this)
+            .setTitle(verb)
+            .setMessage(transferMessage(snap.entries, place))
+            .setPositiveButton(verb) { _, _ ->
+                if (snap.move) confirmDestructive(R.string.action_move, snap.entries, R.string.action_move) { go() } else go()
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    /** Paste is offered only when there is something to paste, and never in a picker. */
+    private fun updatePasteVisibility() {
+        findViewById<View>(R.id.strip_paste).visibility =
+            if (!isPicker() && !FileClipboard.isEmpty()) View.VISIBLE else View.GONE
     }
 
     override fun onPropertiesRequested(source: PaneFragment) {
@@ -1097,6 +1166,14 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     // questions
 
     override fun onJobsChanged() {
+        for (job in Transfers.allJobs()) {
+            if (job.state == JobSnapshot.STATE_DONE ||
+                job.state == JobSnapshot.STATE_FAILED ||
+                job.state == JobSnapshot.STATE_CANCELLED
+            ) {
+                if (FileClipboard.onJobFinished(job.id, job.state)) updatePasteVisibility()
+            }
+        }
         updateProgress()
         if (resumed) showNextQuestion()
     }

@@ -283,6 +283,8 @@ git commit -m "feat: New file action in the pane"
 **Files:**
 - Modify: `android/app/src/main/res/layout/action_strip.xml` (insert after the `strip_move` block, line 53)
 - Modify: `android/app/src/main/res/values/strings.xml` (after `action_move`, line 31)
+- Modify: `android/app/src/main/java/dev/blazer/files/logic/FileClipboard.kt` (pending-slot hardening from the Task 1 review)
+- Modify: `android/app/src/test/java/dev/blazer/files/FileClipboardTest.kt`
 - Modify: `android/app/src/main/java/dev/blazer/files/ui/PaneActivity.kt` (`wireStrip` ~276, `onCreate` picker-hide list ~132, `onCopyRequested` ~320, `enterDestination` ~519, `confirmTransfer` ~560, `onJobsChanged` ~1070, `onAllDone` ~1075)
 
 **Interfaces:**
@@ -291,7 +293,7 @@ git commit -m "feat: New file action in the pane"
 
 - [ ] **Step 1: Add the strip item and the strings**
 
-Strings, after `action_move`: `action_paste` = `Paste`, `clipboard_copied` = `%1$d items copied`, `clipboard_cut` = `%1$d items cut`, `clipboard_already_here` = `Already in this folder`, `clipboard_nested` = `A folder cannot be pasted inside itself`.
+Strings, after `action_move`: `action_paste` = `Paste`, `clipboard_copied` = `%1$d items copied`, `clipboard_cut` = `%1$d items cut`, `clipboard_already_here` = `Already in this folder`, `clipboard_nested` = `A folder cannot be pasted inside itself`, `clipboard_paste_busy` = `A paste is still running`.
 
 In `action_strip.xml`, after `strip_move`:
 
@@ -318,7 +320,17 @@ source.jobSourcesAsync(targets) { sources ->
 
 `enterDestination` (the long-press path) stays exactly as it is.
 
-- [ ] **Step 3: Paste**
+- [ ] **Step 3: Harden the pending slot (Task 1 review minors)**
+
+Add two tests to `FileClipboardTest.kt`:
+- `onJobFinished_ignores_the_idle_sentinel`: put a cut, `markPasteSubmitted(7, g)`, `onJobFinished(7, STATE_FAILED)` (which resets the pending id to 0), then `onJobFinished(0, STATE_DONE)` must return false and the clipboard must still hold the cut.
+- `hasPendingPaste_tracks_a_submitted_paste`: false before, true after `markPasteSubmitted(7, g)`, false after `onJobFinished(7, STATE_DONE)`.
+
+Run them and see them fail (no `hasPendingPaste`; the sentinel case clears). Then in `FileClipboard`:
+- `onJobFinished`: change the first guard to `if (pendingJobId == 0L || jobId != pendingJobId) return false`.
+- add `@Synchronized fun hasPendingPaste(): Boolean = pendingJobId != 0L`.
+
+- [ ] **Step 4: Paste**
 
 Add `private fun updatePasteVisibility()` → `findViewById<View>(R.id.strip_paste).visibility = if (!isPicker() && !FileClipboard.isEmpty()) View.VISIBLE else View.GONE`.
 
@@ -329,6 +341,9 @@ Add:
 ```kotlin
 private fun onPasteRequested(dest: PaneFragment) {
     if (isPicker()) return
+    if (FileClipboard.hasPendingPaste()) {
+        toast(getString(R.string.clipboard_paste_busy)); return
+    }
     val snap = FileClipboard.snapshot() ?: return
     val place = dest.currentLocation()
     if (snap.move && FileClipboard.allLiveIn(place.path)) {
@@ -361,7 +376,7 @@ private fun onPasteRequested(dest: PaneFragment) {
 
 Extract `private fun transferMessage(targets: List<SelectionEntry>, dest: PaneLocation): String` from `confirmTransfer`'s `buildString` block (same strings, same `root:` prefix rule) and call it from both places — wording must stay identical for the existing copy path.
 
-- [ ] **Step 4: Clear a finished cut, hide Paste from the picker**
+- [ ] **Step 5: Clear a finished cut, hide Paste from the picker**
 
 In `onJobsChanged()`, before `updateProgress()`:
 
@@ -378,18 +393,20 @@ for (job in Transfers.allJobs()) {
 
 Add `R.id.strip_paste` to the picker `intArrayOf(...)` visibility loop in `onCreate`.
 
-- [ ] **Step 5: Build and run the whole host suite**
+- [ ] **Step 6: Build and run the whole host suite**
 
 Run: `cd ~/builds/android/blazer-documentsui/android && ./gradlew :app:testDevDebugUnitTest :app:testSystemDebugUnitTest :app:assembleSystemRelease`
-Expected: `BUILD SUCCESSFUL`, 0 test failures in both flavors (was 207/flavor before this plan).
+Expected: `BUILD SUCCESSFUL`, 0 test failures in both flavors. Counts: 207/flavor before this plan, 216 after Task 1, 219 after Task 2, 221 after this task.
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 7: Commit**
 
 Append the task row with the APK size and md5 (`md5sum app/build/outputs/apk/system/release/app-system-release.apk`); the controller owns the ledger. Then:
 
 ```bash
 git add android/app/src/main/res/layout/action_strip.xml \
         android/app/src/main/res/values/strings.xml \
+        android/app/src/main/java/dev/blazer/files/logic/FileClipboard.kt \
+        android/app/src/test/java/dev/blazer/files/FileClipboardTest.kt \
         android/app/src/main/java/dev/blazer/files/ui/PaneActivity.kt
 git commit -m "feat: copy/cut/paste in the pane"
 ```

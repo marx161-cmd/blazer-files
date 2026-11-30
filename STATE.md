@@ -4,9 +4,9 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-11-30 19:22 by OpenCode (git repo created; pane New/Paste
-spec + plan written, implementation not started). Before that: DeepSeek (task
-3c of the documents-provider plan).
+Last updated: 2026-11-30 20:06 by OpenCode (pane clipboard + New file shipped and
+device-verified on branch `pane-clipboard`; not merged to `main`). Before that:
+OpenCode (git repo created; spec + plan written).
 
 ## Documents-provider track (phases 1-3c) — read the ledger first
 
@@ -41,10 +41,10 @@ fork; it re-implements the picker contract.
 
 ## Where it stands (2026-11-29)
 
-**On the phone (checked live 2026-11-29 ~20:33):**
+**On the phone (checked live 2026-11-30 20:06):**
 - `com.android.documentsui` = our `system` flavor, `0.2-system`, versionCode
   3600, as an update in `/data/app`. It is the default picker. Current installed
-  build: **2026-11-30 05:35**, md5 `351af248…` (the provider phase, see below).
+  build: **2026-11-30 19:50:26**, md5 `a59a4fc5…`, 15,048,573 B (pane clipboard).
   Older 11-28 build backed up at `/sdcard/blazer-test/backup-0.2-system-3600.apk`.
 - Clock warning: several stamps in this file written by DeepSeek on 11-29 are
   ahead of the real time (e.g. "22:05" written before 21:30). Take stamps from `date`.
@@ -129,26 +129,42 @@ accept verdict in `study`-adjacent task reports):
   system copy is stale until the next reboot. Promotion into the module is the
   gated ROM flow; the module must be disabled before any OTA.
 
+**Pane clipboard + New file — DONE 2026-11-30 20:06.** Branch `pane-clipboard`
+(commits `b386eb6..f7d28f6`; spec `docs/superpowers/specs/2026-11-30-pane-clipboard-design.md`,
+plan `docs/superpowers/plans/2026-11-30-pane-clipboard.md`, ledger and reports in
+`.superpowers/sdd/2026-11-30-pane-clipboard/`):
+
+- Tap **Copy/Cut** fills a process-wide clipboard with the selection resolved to
+  job sources at copy time; **Paste** shows the same destination summary as the
+  existing copy flow and submits the existing job. Long-press Copy/Move keeps the
+  old choose-destination flow. The picker hides Paste.
+- A completed **cut** clears itself; a **copy** stays. Cut into the item's own
+  folder and pasting a folder into itself are refused; a second paste while one
+  runs is refused; a stale marker is released on `onStart` so Paste cannot wedge.
+- **New → New folder / New file.** This also fixed a latent bug: both job calls
+  targeted the *parent* directory, so New folder had never worked.
+- Device-verified: 0-byte file + folder created, duplicate name refused, copy
+  sd→Termux (source kept), move sd→Termux (source gone, mtime kept), rotation
+  keeps Paste, both refusals show their toast and create nothing. 225 tests per
+  flavor; two Rust failures in the full run were load flakes (pass in isolation).
+- Review: Task 1 clean, Task 2 caught the parent-target Critical (fixed), Task 3
+  caught the stale-marker wedge (fixed); three minor items deferred to the final
+  review triage. Not merged to `main` yet.
+
 ## Next steps
 
-0. Provider phase is **done** (summary above). Whatever is next starts from a
-   clean tree: all suites green, ledger
-   `.superpowers/sdd/documents-provider/progress.md`, plan
-   `docs/superpowers/plans/2026-11-29-documents-provider.md`.
+0. Provider phase and the pane clipboard are **done** (summaries above). Next
+   work starts from branch `pane-clipboard` merged or fast-forwarded into `main`.
 1. Candidates, in the order I would take them:
-   a. **Pane New / Paste buttons** — **in progress**: spec
-      `docs/superpowers/specs/2026-11-30-pane-clipboard-design.md`, plan
-      `docs/superpowers/plans/2026-11-30-pane-clipboard.md`, ledger
-      `.superpowers/sdd/pane-clipboard/`. The provider can now create, delete,
-      rename and move, so the two long-standing gaps ("No Paste and no New-file
-      button") are finally cheap.
+   a. ~~Pane New / Paste~~ **shipped 2026-11-30 20:06** (summary above).
    b. **Network roots** (plan phase 4): `fs-net` SSH "none" auth + app-owned
       `known_hosts`, then publish `comrade` as a provider root and allow writes
       only after a live SFTP `write_at` round-trip.
    c. **Restyle verification** — nobody has recorded how the installed build
       looks or behaves (wallpaper show-through, blur, holo overlay, icons).
-2. First real use of the installed build on the phone; write the findings here
-   (what works, what looks wrong).
+2. Everyday use: the operator uses the pane daily. Record any restyle or
+   behaviour complaint here; the clipboard flows passed their device pass. The
+   restyle itself still has no recorded look review.
 3. Step 4 of the old plan, not started: archives UI, SMB place creation, sorter
    UI, Immich. The core has a third review still owed for the network / archive /
    sorter code before that.
@@ -191,7 +207,6 @@ accept verdict in `study`-adjacent task reports):
 
 - fsync per extracted file (slow), no size cap on decompression, a possible
   `.blazer-bak-*` leftover after a dropped SFTP fallback rename.
-- No Paste and no New-file button in the app.
 - `android/README.md` still says the dev flavor is debug-signed; it is
   platform-signed.
 - Known limits of the picker: see the docs section named above.

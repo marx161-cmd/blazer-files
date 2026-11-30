@@ -47,10 +47,11 @@
   enum class Proto { SFTP, SMB }
   data class Place(
       val id: Int, val label: String, val proto: Proto,
-      val user: String, val host: String, val port: Int,
+      val user: String, val hosts: List<String>, val port: Int,
       val domain: String?, val relativePath: String, val subtitle: String,
   ) {
-      fun spec(): String          // sftp://user@host:port | smb://[domain\]user@host:port
+      fun spec(hostIndex: Int = 0): String   // sftp://user@host:port | smb://[domain\]user@host:port
+      fun host(index: Int): String           // ordered fallback, primary first
       fun providerRootPath(): String  // "/" (SFTP) | "/" + share (SMB)
   }
   object PlaceStore {           // Context-based, app-private SharedPreferences
@@ -61,7 +62,7 @@
       fun setSecret(context: Context, id: Int, value: String?)
   }
   ```
-  `NetPlaces.encode/decode` gain protocol + domain: `proto|label|user[@domain]@host:port|relativePath`; old three-field lines decode as `Proto.SFTP` with the same id.
+  `NetPlaces.encode/decode` gain protocol, domain and a stable id: `proto|label|[domain\]user@host1,host2:port|relativePath|id`; old three-field lines decode as `Proto.SFTP` with `id = 100 + index`.
 
 - [ ] **Step 1: Write failing tests** for: SFTP and SMB encode/decode round-trips; old `label|user@host:port|start` → SFTP migration; `providerRootPath()` for `DDRXT4/media` → `/DDRXT4`; `spec()` for SMB with a domain; `decode` rejects a bad proto/port; the encode output contains no password field.
 - [ ] **Step 2: Run them red** (`./gradlew :app:testDevDebugUnitTest --tests dev.blazer.files.NetPlacesTest`) — unresolved `Proto`/signature.

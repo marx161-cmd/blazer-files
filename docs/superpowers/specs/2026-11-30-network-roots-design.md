@@ -79,7 +79,7 @@ data class Place(
     val label: String,
     val proto: Proto,
     val user: String,
-    val host: String,
+    val hosts: List<String>,  // ordered fallback, primary first (comrade: name, then IP)
     val port: Int,            // 22 / 445
     val domain: String? = null,   // SMB only
     val relativePath: String,     // start folder; SMB: "share[/path]"
@@ -92,9 +92,11 @@ place id, in private SharedPreferences; it never enters a log, a report, or a
 provider error message. The comrade place keeps `Proto.SFTP`, `relativePath =
 /home/comrade`, no secret.
 
-Store encoding gains the protocol and domain:
-`proto|label|user[@domain]@host:port|relativePath`; decode of the old
-`label|user@host:port|start` lines yields `Proto.SFTP` (migration).
+Store encoding gains the protocol, domain and a **stable id**:
+`proto|label|[domain\]user@host1,host2:port|relativePath|id`; decode of the old
+`label|user@host:port|start` lines yields `Proto.SFTP` with `id = 100 + index`
+(one-time migration). The authority's domain uses the MaterialFiles `domain\user`
+form; an SFTP place rejects a domain.
 
 ### Transports (`fs-net`, JNI)
 

@@ -1,0 +1,99 @@
+package dev.blazer.files.logic
+
+import dev.blazer.files.wire.JobSnapshot
+
+/**
+ * The pane's copy/cut memory.
+ *
+ * Process-wide and main-thread only; losing it on process death is accepted.
+ * Entries keep raw name bytes, and `sources` are the job locations the cut was
+ * taken from, so a paste never has to rebuild a path from a display string.
+ *
+ * A cut is remembered by `generation`: a paste job reports its own id and the
+ * generation it was submitted for, so a job finishing late can only clear the
+ * clipboard it actually came from — not a newer copy the user has made since.
+ */
+object FileClipboard {
+
+    class Snapshot(
+        val entries: List<SelectionEntry>,
+        val sources: List<ByteArray>,
+        val move: Boolean,
+        val generation: Long,
+    )
+
+    private var current: Snapshot? = null
+    private var generation: Long = 0
+    private var pendingJobId: Long = 0
+    private var pendingGeneration: Long = 0
+
+    /** Replaces the clipboard (copy or cut) and returns its new generation. */
+    @Synchronized
+    fun put(entries: List<SelectionEntry>, sources: List<ByteArray>, move: Boolean): Long {
+        generation++
+        current = Snapshot(entries.toList(), sources.toList(), move, generation)
+        return generation
+    }
+
+    @Synchronized
+    fun snapshot(): Snapshot? = current
+
+    @Synchronized
+    fun isEmpty(): Boolean = current == null
+
+    /** Forgets the clipboard and returns the new generation. */
+    @Synchronized
+    fun clear(): Long {
+        generation++
+        current = null
+        return generation
+    }
+
+    /** Clears only when the stored clipboard is still [generation]; true if it cleared. */
+    @Synchronized
+    fun clearIf(generation: Long): Boolean {
+        if (current?.generation != generation) return false
+        clear()
+        return true
+    }
+
+    /** The paste job that carries this generation, so its finish can clean up. */
+    @Synchronized
+    fun markPasteSubmitted(jobId: Long, generation: Long) {
+        pendingJobId = jobId
+        pendingGeneration = generation
+    }
+
+    /**
+     * A job reached a terminal state.  Only the job a paste was submitted as
+     * matters: `DONE` clears the cut it came from, a failure or cancellation
+     * keeps it so the user can retry.  Returns true only when this call
+     * cleared the clipboard.
+     */
+    @Synchronized
+    fun onJobFinished(jobId: Long, state: Int): Boolean {
+        if (jobId != pendingJobId) return false
+        if (state != JobSnapshot.STATE_DONE &&
+            state != JobSnapshot.STATE_FAILED &&
+            state != JobSnapshot.STATE_CANCELLED
+        ) return false
+        val cut = pendingGeneration
+        pendingJobId = 0
+        if (state != JobSnapshot.STATE_DONE) return false
+        return clearIf(cut)
+    }
+
+    /** True when there is something on the clipboard and all of it lives in [folder]. */
+    @Synchronized
+    fun allLiveIn(folder: PathBytes): Boolean {
+        val entries = current?.entries ?: return false
+        return entries.isNotEmpty() && entries.all { it.parent == folder }
+    }
+
+    /** True when pasting into [folder] would put a copied folder inside itself. */
+    @Synchronized
+    fun wouldNestInto(folder: PathBytes): Boolean {
+        val entries = current?.entries ?: return false
+        return entries.any { it.isDir && folder.startsWith(it.pathBytes) }
+    }
+}

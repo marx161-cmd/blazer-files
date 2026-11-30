@@ -1,0 +1,97 @@
+package dev.blazer.files
+
+import dev.blazer.files.logic.FileClipboard
+import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.SelectionEntry
+import dev.blazer.files.wire.JobSnapshot
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+
+class FileClipboardTest {
+
+    private val folderA = PathBytes("/a".toByteArray())
+    private val folderB = PathBytes("/b".toByteArray())
+    private fun entry(parent: PathBytes, name: String, dir: Boolean = false) =
+        SelectionEntry(parent, name.toByteArray(), dir)
+
+    @Before fun reset() { FileClipboard.clear() }
+
+    @Test fun put_replaces_and_bumps_generation() {
+        val g1 = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), false)
+        val g2 = FileClipboard.put(listOf(entry(folderB, "y")), listOf(byteArrayOf(2)), true)
+        assertTrue(g2 > g1)
+        val s = FileClipboard.snapshot()!!
+        assertEquals(1, s.entries.size)
+        assertEquals("y", s.entries[0].name)
+        assertTrue(s.move)
+        assertEquals(g2, s.generation)
+    }
+
+    @Test fun clear_empties_and_snapshot_is_null() {
+        FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), false)
+        FileClipboard.clear()
+        assertTrue(FileClipboard.isEmpty())
+        assertNull(FileClipboard.snapshot())
+    }
+
+    @Test fun clearIf_only_clears_the_generation_it_was_given() {
+        val g1 = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.put(listOf(entry(folderB, "y")), listOf(byteArrayOf(2)), true)
+        assertFalse(FileClipboard.clearIf(g1))
+        assertEquals("y", FileClipboard.snapshot()!!.entries[0].name)
+    }
+
+    @Test fun done_job_clears_only_the_cut_it_came_from() {
+        val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.markPasteSubmitted(7L, g)
+        assertTrue(FileClipboard.onJobFinished(7L, JobSnapshot.STATE_DONE))
+        assertTrue(FileClipboard.isEmpty())
+    }
+
+    @Test fun failed_or_cancelled_job_keeps_the_cut() {
+        for (state in intArrayOf(JobSnapshot.STATE_FAILED, JobSnapshot.STATE_CANCELLED)) {
+            FileClipboard.clear()
+            val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+            FileClipboard.markPasteSubmitted(8L, g)
+            assertFalse(FileClipboard.onJobFinished(8L, state))
+            assertFalse(FileClipboard.isEmpty())
+        }
+    }
+
+    @Test fun an_unrelated_job_never_touches_the_clipboard() {
+        val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.markPasteSubmitted(9L, g)
+        assertFalse(FileClipboard.onJobFinished(10L, JobSnapshot.STATE_DONE))
+        assertFalse(FileClipboard.isEmpty())
+    }
+
+    @Test fun newer_clipboard_survives_an_older_cut_finishing() {
+        val g1 = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.markPasteSubmitted(11L, g1)
+        FileClipboard.put(listOf(entry(folderB, "y")), listOf(byteArrayOf(2)), false)
+        assertFalse(FileClipboard.onJobFinished(11L, JobSnapshot.STATE_DONE))
+        assertFalse(FileClipboard.isEmpty())
+    }
+
+    @Test fun allLiveIn_needs_every_entry_and_matches_bytes() {
+        FileClipboard.put(
+            listOf(entry(folderA, "x"), entry(folderA, "y")),
+            listOf(byteArrayOf(1), byteArrayOf(2)), true,
+        )
+        assertTrue(FileClipboard.allLiveIn(folderA))
+        assertFalse(FileClipboard.allLiveIn(folderB))
+        assertFalse(FileClipboard.allLiveIn(PathBytes("/a/".toByteArray())))
+    }
+
+    @Test fun wouldNestInto_flags_a_folder_and_its_subfolders_only() {
+        FileClipboard.put(
+            listOf(entry(folderA, "d", dir = true)),
+            listOf(byteArrayOf(1)), false,
+        )
+        assertTrue(FileClipboard.wouldNestInto(PathBytes("/a/d".toByteArray())))
+        assertTrue(FileClipboard.wouldNestInto(PathBytes("/a/d/sub".toByteArray())))
+        assertFalse(FileClipboard.wouldNestInto(folderA))
+        assertFalse(FileClipboard.wouldNestInto(PathBytes("/ab".toByteArray())))
+    }
+}

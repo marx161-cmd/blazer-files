@@ -15,7 +15,12 @@ import java.util.Base64
  *
  * - path roots: `<rootId>:<b64(rel)>`; the root document itself is `<rootId>:`
  * - `apps`: `apps:`, `apps:<b64(pkg)>`, `apps:<b64(pkg)>:<b64(rel)>`
- * - `comrade` is a known root id but not a path root: [decode] rejects it.
+ * - network places: `net<placeId>:<b64(rel)>`, where `rel` is relative to the
+ *   place's own root (see [Root.path]) and never to a local path
+ *
+ * The six path/synthetic roots are fixed ([roots]); the network roots are
+ * published from the place store by the provider ([setNetworkRoots]) and are
+ * looked up exactly like the fixed ones ([root]).
  *
  * The decoder is the provider's trust boundary.  It fails closed on an unknown
  * root, malformed base64, and any relative path that starts with `/`, has a
@@ -27,24 +32,33 @@ object DocIds {
     private const val DOT: Byte = '.'.code.toByte()
     private const val NUL: Byte = 0
 
-    /** How a root is reachable.  Phase 1 only publishes [LOCAL]. */
+    /** Every network root id starts with this (`net1`, `net100`). */
+    private const val NET_PREFIX = "net"
+
+    /** How a root is reachable. */
     enum class Kind {
         /** Normal storage, readable by the app itself. */
         LOCAL,
 
-        /** Needs the root backend (uid 0).  Decoded like a path, not served yet. */
+        /** Needs the root backend (uid 0).  Decoded like a path. */
         SYSTEM_ROOT,
 
         /** Synthetic tree (`apps`). */
         SYNTHETIC,
 
-        /** A network place.  Not a path root at all. */
+        /**
+         * A network place.  Its path is the place's *remote* root, so it is
+         * never served through `java.io.File`: the provider builds a network
+         * location instead.
+         */
         NETWORK,
     }
 
     /**
-     * @property path absolute UTF-8 path for [Kind.LOCAL]/[Kind.SYSTEM_ROOT],
-     *   `null` for synthetic and network roots.
+     * @property path absolute UTF-8 path for [Kind.LOCAL]/[Kind.SYSTEM_ROOT];
+     *   for [Kind.NETWORK] the place's remote root (`/` for SFTP, `/<share>`
+     *   for SMB) — a path **on the server**, never on this device; `null` for
+     *   synthetic roots.
      */
     data class Root(val id: String, val title: String, val kind: Kind, val path: String?)
 
@@ -76,9 +90,6 @@ object DocIds {
 
     class UnknownRoot(val rootId: String) : DocIdError("unknown root id: $rootId")
 
-    /** The root exists but has no path form yet (`comrade`). */
-    class NotAPathRoot(val rootId: String) : DocIdError("not a path root: $rootId")
-
     /** Bad base64, wrong field count, or an unsafe relative path. */
     class Malformed(message: String) : DocIdError(message)
 
@@ -91,15 +102,79 @@ object DocIds {
         Root("apps", "Apps", Kind.SYNTHETIC, null),
         Root("root", "Device root (uid 0)", Kind.SYSTEM_ROOT, "/"),
         Root("tmp", "tmp", Kind.SYSTEM_ROOT, "/data/local/tmp"),
-        Root("comrade", "comrade", Kind.NETWORK, null),
     )
 
     private val byId: Map<String, Root> = ROOTS.associateBy { it.id }
 
-    /** The closed set, in this order. */
+    /** The fixed roots plus the network roots, replaced as one value. */
+    private class NetSet(val roots: List<Root>, val byId: Map<String, Root>)
+
+    @Volatile
+    private var networks = NetSet(emptyList(), emptyMap())
+
+    /** The six fixed roots, in their published order. */
     fun roots(): List<Root> = ROOTS
 
-    fun root(id: String): Root? = byId[id]
+    /** The six fixed roots in their published order, then every network place. */
+    fun publishedRoots(): List<Root> = ROOTS + networks.roots
+
+    /** The network roots, in the order [setNetworkRoots] was given them. */
+    fun networkRoots(): List<Root> = networks.roots
+
+    /** A fixed root or a published place, or `null` when neither names it. */
+    fun root(id: String): Root? = byId[id] ?: netRoot(id)
+
+    // --------------------------------------------------------- network places
+
+    /** The root id of a place: `net<placeId>`. */
+    fun netRootId(placeId: Int): String = "$NET_PREFIX$placeId"
+
+    /** The place id a `net<id>` root id names, or `null` for any other id. */
+    fun placeIdOf(rootId: String): Int? {
+        if (netRoot(rootId) == null) return null
+        return rootId.substring(NET_PREFIX.length).toIntOrNull()
+    }
+
+    /**
+     * Replace the network roots.  The provider calls this whenever it reads the
+     * place store, so a place added or removed appears on the next refresh and
+     * a docId for a place it no longer publishes stops decoding.
+     *
+     * @throws IllegalArgumentException for an id that is not the canonical
+     *   `net<placeId>` (no leading zeros: `net1` and `net01` must not be two
+     *   ids for one place), a root that is not [Kind.NETWORK], or a duplicate
+     *   id.  Nothing is published when it throws.
+     */
+    fun setNetworkRoots(roots: List<Root>) {
+        val byRootId = LinkedHashMap<String, Root>(roots.size * 2)
+        for (root in roots) {
+            require(root.kind == Kind.NETWORK) {
+                "a network root must be Kind.NETWORK: ${root.id} is ${root.kind}"
+            }
+            // `placeIdOfId` is the canonical-form gate: `net1` yes, `net01` no.
+            if (placeIdOfId(root.id) == null) {
+                throw IllegalArgumentException("a network root id is net<placeId>: ${root.id}")
+            }
+            require(!byRootId.containsKey(root.id)) { "duplicate network root id: ${root.id}" }
+            byRootId[root.id] = root
+        }
+        networks = NetSet(byRootId.values.toList(), byRootId.toMap())
+    }
+
+    /** Back to no network roots (`comrade` comes from the place store now). */
+    fun resetNetworkRoots() {
+        networks = NetSet(emptyList(), emptyMap())
+    }
+
+    private fun netRoot(id: String): Root? = networks.byId[id]
+
+    /** The canonical place id inside `net<placeId>`, or `null` when not that form. */
+    private fun placeIdOfId(rootId: String): Int? {
+        if (!rootId.startsWith(NET_PREFIX)) return null
+        val placeId = rootId.substring(NET_PREFIX.length).toIntOrNull() ?: return null
+        if (placeId < 0) return null
+        return if (netRootId(placeId) == rootId) placeId else null
+    }
 
     // ------------------------------------------------------------------ encode
 
@@ -112,6 +187,23 @@ object DocIds {
         val root = byId[rootId] ?: throw IllegalArgumentException("unknown root id: $rootId")
         if (root.kind == Kind.SYNTHETIC || root.kind == Kind.NETWORK) {
             throw IllegalArgumentException("not a path root: $rootId")
+        }
+        relProblem(rel)?.let { throw IllegalArgumentException(it) }
+        return "$rootId:${b64(rel)}"
+    }
+
+    /**
+     * The canonical id of a document inside the place [placeId]:
+     * `net<placeId>:<b64(rel)>`, with `rel` relative to the place root (empty
+     * for the root document itself).
+     *
+     * @throws IllegalArgumentException for a place whose root is not published
+     *   or an unsafe relative path (a caller bug, not untrusted input).
+     */
+    fun encodeNet(placeId: Int, rel: ByteArray): String {
+        val rootId = netRootId(placeId)
+        if (netRoot(rootId) == null) {
+            throw IllegalArgumentException("unknown network place: $rootId")
         }
         relProblem(rel)?.let { throw IllegalArgumentException(it) }
         return "$rootId:${b64(rel)}"
@@ -136,18 +228,25 @@ object DocIds {
 
     /**
      * Re-encode a decoded document to its canonical id, for every form: path
-     * roots (root document and nested), the apps root, an apps package root and
-     * a document inside a package.  The provider publishes ids with this, so a
-     * docId it hands out always equal to the one [decode] accepts.
+     * roots (root document and nested), the apps root, an apps package root, a
+     * document inside a package and a document inside a place.  The provider
+     * publishes ids with this, so a docId it hands out always equal to the one
+     * [decode] accepts.
      *
-     * @throws IllegalArgumentException for a doc that cannot have an id (a
-     *   network root), or an inconsistent `(rootId, pkg)` pair.
+     * @throws IllegalArgumentException for a doc whose root is not published,
+     *   or an inconsistent `(rootId, pkg)` pair.
      */
     fun encode(doc: Doc): String {
-        val root = byId[doc.rootId] ?: throw IllegalArgumentException("unknown root id: ${doc.rootId}")
+        val root = root(doc.rootId)
+            ?: throw IllegalArgumentException("unknown root id: ${doc.rootId}")
         return when (root.kind) {
             Kind.SYNTHETIC -> encodeApps(doc.pkg, doc.rel)
-            Kind.NETWORK -> throw IllegalArgumentException("not a path root: ${doc.rootId}")
+            Kind.NETWORK -> {
+                require(doc.pkg == null) { "network roots carry no package name" }
+                val placeId = placeIdOf(doc.rootId)
+                    ?: throw IllegalArgumentException("unknown network place: ${doc.rootId}")
+                encodeNet(placeId, doc.rel)
+            }
             Kind.LOCAL, Kind.SYSTEM_ROOT -> {
                 require(doc.pkg == null) { "path roots carry no package name" }
                 encodePath(doc.rootId, doc.rel)
@@ -163,10 +262,17 @@ object DocIds {
     private fun decodeOrThrow(docId: String): Doc {
         val fields = splitFields(docId)
         val rootId = fields[0]
-        val root = byId[rootId] ?: throw UnknownRoot(rootId)
+        val root = root(rootId) ?: throw UnknownRoot(rootId)
         return when (root.kind) {
             Kind.SYNTHETIC -> decodeApps(fields)
-            Kind.NETWORK -> throw NotAPathRoot(rootId)
+            Kind.NETWORK -> {
+                // `<netId>:<b64(rel)>` and nothing else: the place id may not
+                // carry a package, a path or a second colon.
+                if (fields.size != 2) throw Malformed("network docId needs exactly two fields")
+                val rel = b64decode(fields[1])
+                relProblem(rel)?.let { throw Malformed(it) }
+                Doc(rootId, rel, null)
+            }
             Kind.LOCAL, Kind.SYSTEM_ROOT -> {
                 if (fields.size != 2) throw Malformed("path docId needs exactly two fields")
                 val rel = b64decode(fields[1])
@@ -206,14 +312,15 @@ object DocIds {
     /** Last path segment, UTF-8 with replacement characters for invalid bytes. */
     fun displayName(doc: Doc): String {
         if (doc.pkg != null && doc.rel.isEmpty()) return doc.pkg
-        if (doc.rel.isEmpty()) return byId[doc.rootId]?.title ?: doc.rootId
+        if (doc.rel.isEmpty()) return root(doc.rootId)?.title ?: doc.rootId
         return String(lastSegment(doc.rel), Charsets.UTF_8)
     }
 
     /**
      * True when [child] is below [parent] in the same root.  Path comparison is
      * byte-level and on segment boundaries, so `x` is not the parent of `xy`
-     * and `/data/local/tmp` does not contain `/data/local/tmpfoo`.
+     * and `/data/local/tmp` does not contain `/data/local/tmpfoo`.  Root ids
+     * are compared whole, so `net1` never contains `net10`.
      */
     fun isChild(parent: Doc, child: Doc): Boolean {
         if (parent.rootId != child.rootId) return false

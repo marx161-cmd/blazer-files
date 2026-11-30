@@ -2,6 +2,7 @@ package dev.blazer.files.provider
 
 import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.logic.PathRules
+import dev.blazer.files.logic.Place
 
 /**
  * The picker side of our own DocumentsProvider (plan
@@ -78,9 +79,30 @@ object DocUri {
     fun treeDocumentIdFor(kind: Int, path: ByteArray): String? = documentIdFor(kind, path)
 
     /**
+     * The document id of [rel] inside the network place [place], or `null` when
+     * the place's root is not published or [rel] is not addressable.
+     *
+     * [rel] is **relative to the place root** (`providerRootPath()`), never to
+     * the place's start folder and never an absolute path: a place document's
+     * id is decoded inside the place, so this is the only form the provider
+     * accepts back.  The root document itself is the empty [rel].
+     *
+     * Deliberately separate from [documentIdFor]: that one maps a *local* path
+     * to a root by longest prefix, and a remote path may look exactly like a
+     * local one.  The caller names the place, so nothing is guessed from text.
+     */
+    fun netDocumentIdFor(place: Place, rel: ByteArray): String? = try {
+        DocIds.encodeNet(place.id, rel)
+    } catch (e: IllegalArgumentException) {
+        // A place the provider has not published (the store was not read yet)
+        // or a relative path the codec refuses: both must not be handed out.
+        null
+    }
+
+    /**
      * `(kind, absolute path bytes)` for one of our document ids, or `null` for
-     * an id we do not publish (`comrade`, `apps` — it has no single path —
-     * an unknown root, or a malformed id).
+     * an id we do not publish (`apps` — it has no single path — a network
+     * place, an unknown root, or a malformed id).
      *
      * Used for `EXTRA_INITIAL_URI`, which is untrusted: [DocIds.decode] is the
      * gate, and it fails closed on a `..`/`.` segment and on bad base64.
@@ -92,7 +114,8 @@ object DocUri {
         val kind = when (root.kind) {
             DocIds.Kind.LOCAL -> KIND_LOCAL
             DocIds.Kind.SYSTEM_ROOT -> KIND_ROOT
-            // `apps` has no single filesystem path; `comrade` is not published.
+            // `apps` has no single filesystem path; a place's path is a remote
+            // one, which must never be handed out as a local path.
             DocIds.Kind.SYNTHETIC, DocIds.Kind.NETWORK -> return null
         }
         val base = (root.path ?: return null).toByteArray(Charsets.UTF_8)

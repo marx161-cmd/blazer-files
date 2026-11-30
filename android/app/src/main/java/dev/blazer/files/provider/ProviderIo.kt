@@ -10,11 +10,14 @@ import android.system.ErrnoException
 import android.system.OsConstants
 import android.util.Log
 import dev.blazer.files.NativeBridge
+import dev.blazer.files.logic.NetIdentity
+import dev.blazer.files.logic.Place
 import dev.blazer.files.ui.RootSupport
 import dev.blazer.files.wire.ListingModel
 import dev.blazer.files.wire.PropertiesRecord
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * The DocumentsProvider's own core session, and the proxy fds it hands out.
@@ -37,6 +40,10 @@ import java.io.IOException
  * Create / delete / rename: [create], [remove] and [rename] are one synchronous
  * core call each on the calling (binder) thread — a document provider has to
  * answer those before it returns, and each is a single bounded call.
+ *
+ * Network places: [ensureNetPlace] registers a place on the same session before
+ * any location of it is listed, stat-ed or opened, with the app's own
+ * `known_hosts` and no SSH identity of its own.
  */
 object ProviderIo {
 
@@ -45,6 +52,14 @@ object ProviderIo {
 
     /** Sort key 0 (name), dirs first: the same order the pane's listing uses. */
     private const val SORT_NAME = 0
+
+    /**
+     * The identity path a place is registered with.  It names no file on
+     * purpose: the app owns no private key, and `none` auth never reads it, so
+     * the file never needs to exist (a server that refuses `none` fails with
+     * its own auth error, not with a missing key).
+     */
+    private const val NO_IDENTITY = "no-ssh-identity"
 
     @Volatile
     private var appContext: Context? = null
@@ -67,12 +82,66 @@ object ProviderIo {
     private var handler: Handler? = null
 
     /**
+     * The places registered on this context, by place id: the spec and whether
+     * it carried a secret.  A place **with** a secret is registered on every
+     * call (the password may have changed without the spec changing), exactly
+     * like the pane's `NetSession.configure`.
+     */
+    private data class NetRegistration(val spec: String, val hasSecret: Boolean)
+
+    private val netRegistrations = ConcurrentHashMap<Int, NetRegistration>()
+
+    /**
      * Remember the provider's application context.  Cheap and idempotent: the
      * native context and the daemon extraction happen on first use, never in
      * `onCreate` (the system creates the provider for a mere `queryRoots`).
      */
     fun attach(context: Context) {
         appContext = context.applicationContext
+    }
+
+    // ----------------------------------------------------------- network places
+
+    /**
+     * Register [place] on this provider's own context, so a location built from
+     * it can be listed, stat-ed or opened.
+     *
+     * Idempotent: a place registered with the same [spec] and no secret is not
+     * inserted again; a place **with** a secret is registered on every call, so
+     * an edited password applies without restarting the provider process.
+     *
+     * The secret is handed to the bridge and nowhere else: it is never part of
+     * the spec, a location, a docId, a log line or an exception message.  The
+     * identity path is one that does not exist (see [NO_IDENTITY]); known_hosts
+     * is the app's own file, so the keys the pane accepted are the keys the
+     * provider checks against.
+     */
+    fun ensureNetPlace(place: Place, spec: String, secret: String?): IoResult<Unit> {
+        val app = appContext
+            ?: return IoResult(null, "the provider was not initialised")
+        val ctx = try {
+            nativeContext()
+        } catch (t: Throwable) {
+            return IoResult(null, t.message ?: "provider IO is not available")
+        }
+        val wanted = NetRegistration(spec, secret != null)
+        if (secret == null && netRegistrations[place.id] == wanted) return IoResult(Unit, null)
+        val files = app.filesDir.absolutePath
+        val rc = try {
+            NativeBridge.nativeNetPlaceSet(
+                ctx,
+                place.id,
+                spec.toByteArray(Charsets.UTF_8),
+                "$files/$NO_IDENTITY".toByteArray(Charsets.UTF_8),
+                NetIdentity.knownHosts(files).toByteArray(Charsets.UTF_8),
+                secret?.toByteArray(Charsets.UTF_8),
+            )
+        } catch (t: Throwable) {
+            return IoResult(null, t.message ?: "the network place could not be registered")
+        }
+        if (rc != 0) return IoResult(null, lastErrorText())
+        netRegistrations[place.id] = wanted
+        return IoResult(Unit, null)
     }
 
     // ------------------------------------------------------------------ listings
@@ -387,8 +456,27 @@ object ProviderIo {
     // ------------------------------------------------------------------ session
 
     /**
-     * The provider's native context, created once, with the root daemon path
-     * configured once on it.
+     * The provider's native context, created once.  No root-daemon requirement:
+     * a network place is served by its own transport, so a missing
+     * `blazer-rootd` must not make a place unreadable.
+     *
+     * Throws [FileNotFoundException] when no context can be made at all.
+     */
+    @Synchronized
+    private fun nativeContext(): Long {
+        appContext ?: throw FileNotFoundException("the provider was not initialised")
+        if (handle == 0L) {
+            val created = NativeBridge.nativeContextNew(2)
+            if (created == 0L) {
+                throw FileNotFoundException("the native context could not be created")
+            }
+            handle = created
+        }
+        return handle
+    }
+
+    /**
+     * The provider's native context with the root daemon path configured on it.
      *
      * Throws [FileNotFoundException] when the daemon cannot be made available:
      * every caller here is serving a root-kind document, so a missing daemon is
@@ -397,20 +485,14 @@ object ProviderIo {
     @Synchronized
     private fun context(): Long {
         val app = appContext ?: throw FileNotFoundException("the provider was not initialised")
-        if (handle == 0L) {
-            val created = NativeBridge.nativeContextNew(2)
-            if (created == 0L) {
-                throw FileNotFoundException("the native context could not be created")
-            }
-            handle = created
-        }
+        val ctx = nativeContext()
         if (!rootConfigured) {
-            if (RootSupport.configure(app, handle) == null) {
+            if (RootSupport.configure(app, ctx) == null) {
                 throw FileNotFoundException(RootSupport.error ?: "the root daemon is not available")
             }
             rootConfigured = true
         }
-        return handle
+        return ctx
     }
 
     @Synchronized

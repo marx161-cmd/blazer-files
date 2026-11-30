@@ -1,7 +1,10 @@
 package dev.blazer.files
 
+import dev.blazer.files.logic.NetPlaces
+import dev.blazer.files.logic.Place
 import dev.blazer.files.provider.DocIds
 import dev.blazer.files.provider.DocUri
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,6 +37,25 @@ class DocUriTest {
         pair?.let { String(it.second, Charsets.UTF_8) }
 
     private fun fail(message: String): Nothing = throw AssertionError(message)
+
+    /** A published place's root, as the provider registers it. */
+    private fun publish(vararg places: Place) {
+        DocIds.setNetworkRoots(
+            places.map {
+                DocIds.Root(
+                    id = DocIds.netRootId(it.id),
+                    title = it.label,
+                    kind = DocIds.Kind.NETWORK,
+                    path = it.providerRootPath(),
+                )
+            }
+        )
+    }
+
+    @After
+    fun clearNetworkRoots() {
+        DocIds.resetNetworkRoots()
+    }
 
     // ------------------------------------------------------------ kinds/authority
 
@@ -173,7 +195,7 @@ class DocUriTest {
 
     @Test
     fun pathOfRejectsWhatWeDoNotPublish() {
-        assertNull("a network root is not a path root", DocUri.pathOf("comrade:"))
+        assertNull("no place is published without the store", DocUri.pathOf("comrade:"))
         assertNull("the apps root has no path", DocUri.pathOf("apps:"))
         assertNull("a package below apps", DocUri.pathOf(DocIds.encodeApps("com.termux", null)))
         assertNull("an unknown root", DocUri.pathOf("nope:"))
@@ -182,6 +204,59 @@ class DocUriTest {
         assertNull("one field", DocUri.pathOf("sd"))
         assertNull("empty", DocUri.pathOf(""))
         assertNull("a dot-dot relative path", DocUri.pathOf("sd:Li4"))
+    }
+
+    @Test
+    fun aPlaceDocumentHasNoLocalPath() {
+        publish(NetPlaces.COMRADE)
+        val id = DocIds.encodeNet(NetPlaces.PLACE_COMRADE, bytes("notes/x"))
+        // A place root's path is a *remote* one: handing it out as a local
+        // path would make the caller read the phone's `/notes/x`.
+        assertNull(DocUri.pathOf(id))
+        assertNull(DocUri.pathOf(DocIds.encodeNet(NetPlaces.PLACE_COMRADE, ByteArray(0))))
+    }
+
+    // ------------------------------------------------------------ network place
+
+    @Test
+    fun aPlaceRelativePathMapsToItsProviderRoot() {
+        val place = NetPlaces.COMRADE
+        publish(place)
+
+        val id = DocUri.netDocumentIdFor(place, bytes("notes/diary 2026.txt"))
+            ?: fail("no document id for a place document")
+        assertTrue("the id names the place: $id", id.startsWith("net${place.id}:"))
+        // Round-trip: the id decodes to the same place and the same relative path.
+        val doc = DocIds.decode(id).getOrElse { throw AssertionError("decode('$id') failed: $it", it) }
+        assertEquals(DocIds.netRootId(place.id), doc.rootId)
+        assertEquals("notes/diary 2026.txt", String(doc.rel, Charsets.UTF_8))
+        assertNull("a place document has no local path through this mapping", DocUri.pathOf(id))
+
+        // The place root itself is the empty relative path.
+        assertEquals("net${place.id}:", DocUri.netDocumentIdFor(place, ByteArray(0)))
+
+        // Raw bytes survive: the mapping does not go through a String.
+        val raw = byteArrayOf('a'.code.toByte(), 0xFF.toByte())
+        val rawId = DocUri.netDocumentIdFor(place, raw) ?: fail("no id for a raw name")
+        assertTrue(DocIds.decode(rawId).getOrThrow().rel.contentEquals(raw))
+    }
+
+    @Test
+    fun aPlaceDocumentCannotLeaveItsPlace() {
+        val place = NetPlaces.COMRADE
+        publish(place)
+        for (rel in listOf("../x", "a/../../etc/passwd", "/abs", "a\u0000b", ".", "..")) {
+            assertNull("'$rel' must not map", DocUri.netDocumentIdFor(place, bytes(rel)))
+        }
+    }
+
+    @Test
+    fun aPlaceThatWasNotPublishedGetsNoId() {
+        val place = NetPlaces.COMRADE
+        // Nothing has been read from the store, so `net1` names no root: an id
+        // we do not publish must not be handed out.
+        assertNull(DocUri.netDocumentIdFor(place, ByteArray(0)))
+        assertNull(DocUri.netDocumentIdFor(place.copy(id = 100), bytes("x")))
     }
 
     // ------------------------------------------------------------ primary volume

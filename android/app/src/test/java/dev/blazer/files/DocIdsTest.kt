@@ -1,6 +1,7 @@
 package dev.blazer.files
 
 import dev.blazer.files.provider.DocIds
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -34,12 +35,27 @@ class DocIdsTest {
 
     private fun pathDoc(rootId: String, rel: String): DocIds.Doc = decode(DocIds.encodePath(rootId, bytes(rel)))
 
+    /** One place as the provider registers it: `net<id>`, its label, its root. */
+    private fun netRoot(id: Int, title: String, path: String): DocIds.Root =
+        DocIds.Root(DocIds.netRootId(id), title, DocIds.Kind.NETWORK, path)
+
+    private fun comradeRoot(): DocIds.Root = netRoot(1, "comrade", "/")
+
+    /**
+     * The network roots are process state (the provider publishes them from the
+     * place store); a test that sets them must not leak them into another one.
+     */
+    @After
+    fun clearNetworkRoots() {
+        DocIds.resetNetworkRoots()
+    }
+
     // ------------------------------------------------------------------ roots
 
     @Test
     fun rootsAreTheClosedSetInOrder() {
         assertEquals(
-            listOf("sd", "dl", "termux", "apps", "root", "tmp", "comrade"),
+            listOf("sd", "dl", "termux", "apps", "root", "tmp"),
             DocIds.roots().map { it.id },
         )
         assertEquals("Internal storage", DocIds.roots()[0].title)
@@ -51,8 +67,61 @@ class DocIdsTest {
         assertNull("apps has no path", DocIds.roots()[3].path)
         assertEquals("/", DocIds.roots()[4].path)
         assertEquals("/data/local/tmp", DocIds.roots()[5].path)
-        assertNull("comrade is not a path", DocIds.roots()[6].path)
         assertNull(DocIds.root("nope"))
+        // `comrade` is a place now, not a hard-coded root: it is published only
+        // once the store has been read and told to the codec.
+        assertNull("no place is published by default", DocIds.root("comrade"))
+        assertNull(DocIds.root("net1"))
+    }
+
+    @Test
+    fun theProviderPublishesTheSixFixedRootsThenEachPlace() {
+        // `queryRoots` iterates exactly this list, so the order here is the
+        // order DocumentsUI shows: the six local roots first, then one row per
+        // network place (its own label and its own root path).
+        DocIds.setNetworkRoots(
+            listOf(
+                comradeRoot(),
+                netRoot(100, "nas", "/share"),
+            )
+        )
+        val rows = DocIds.publishedRoots()
+        assertEquals(
+            listOf("sd", "dl", "termux", "apps", "root", "tmp", "net1", "net100"),
+            rows.map { it.id },
+        )
+        assertEquals("comrade", rows[6].title)
+        assertEquals("/", rows[6].path)
+        assertEquals(DocIds.Kind.NETWORK, rows[6].kind)
+        assertEquals("nas", rows[7].title)
+        assertEquals("/share", rows[7].path)
+        // `roots()` stays the fixed six; the places are their own list.
+        assertEquals(listOf("net1", "net100"), DocIds.networkRoots().map { it.id })
+        assertEquals(DocIds.Kind.NETWORK, DocIds.root("net1")?.kind)
+    }
+
+    @Test
+    fun aMalformedNetworkRootIsRefused() {
+        for (bad in listOf(
+            DocIds.Root("net01", "leading zero", DocIds.Kind.NETWORK, "/"),
+            DocIds.Root("netx", "not a number", DocIds.Kind.NETWORK, "/"),
+            DocIds.Root("net-1", "negative", DocIds.Kind.NETWORK, "/"),
+            DocIds.Root("sd", "a fixed root id", DocIds.Kind.NETWORK, "/"),
+            DocIds.Root("net1", "wrong kind", DocIds.Kind.LOCAL, "/"),
+        )) {
+            try {
+                DocIds.setNetworkRoots(listOf(bad))
+                fail("'${bad.id}' as ${bad.kind} must be refused")
+            } catch (expected: IllegalArgumentException) {
+            }
+        }
+        // Two roots for one place would be two ids for one document.
+        try {
+            DocIds.setNetworkRoots(listOf(comradeRoot(), comradeRoot()))
+            fail("a duplicate place id must be refused")
+        } catch (expected: IllegalArgumentException) {
+        }
+        assertNull("a refused set publishes nothing", DocIds.root("net1"))
     }
 
     // -------------------------------------------------------------- round-trip
@@ -148,16 +217,101 @@ class DocIdsTest {
     }
 
     @Test
-    fun comradeIsKnownButNotAPathRoot() {
-        val e = failure("comrade:")
-        assertTrue("got $e", e is DocIds.NotAPathRoot)
-        val e2 = failure("comrade:${b64(bytes("/home/comrade"))}")
-        assertTrue("got $e2", e2 is DocIds.NotAPathRoot)
+    fun aNetworkRootIsNotAPathRoot() {
+        // A place's document id is relative to its own root and only valid
+        // through `encodeNet`; the path codec refuses the root id either way.
+        DocIds.setNetworkRoots(listOf(comradeRoot()))
+        for (rel in listOf("x", "")) {
+            try {
+                DocIds.encodePath("net1", bytes(rel))
+                fail("encodePath must refuse a network root")
+            } catch (expected: IllegalArgumentException) {
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- network places
+
+    @Test
+    fun aNetDocumentRoundTrips() {
+        DocIds.setNetworkRoots(listOf(comradeRoot()))
+
+        val id = DocIds.encodeNet(1, bytes("notes/a b.txt"))
+        assertTrue("the id names the place: $id", id.startsWith("net1:"))
+        val doc = decode(id)
+        assertEquals("net1", doc.rootId)
+        assertNull("a place document carries no package", doc.pkg)
+        assertEquals("notes/a b.txt", String(doc.rel, Charsets.UTF_8))
+        // The provider publishes ids with `encode`, so a place document must
+        // re-encode to the same string as any other form.
+        assertEquals(id, DocIds.encode(doc))
+
+        // The root document is the empty relative path.
+        val rootId = DocIds.encodeNet(1, ByteArray(0))
+        assertEquals("net1:", rootId)
+        val root = decode(rootId)
+        assertTrue(root.isRoot)
+        assertEquals("net1:", DocIds.encode(root))
+        assertEquals("the place's label", "comrade", DocIds.displayName(root))
+
+        // Raw bytes survive: a name that is not UTF-8 is still addressable.
+        val raw = byteArrayOf('a'.code.toByte(), 0xFF.toByte(), 'b'.code.toByte())
+        assertTrue(decode(DocIds.encodeNet(1, raw)).rel.contentEquals(raw))
+        assertEquals("a\uFFFDb", DocIds.displayName(decode(DocIds.encodeNet(1, raw))))
+    }
+
+    @Test
+    fun aNetDocumentCannotLeaveItsPlace() {
+        DocIds.setNetworkRoots(listOf(comradeRoot()))
+        for (rel in listOf("../x", "a/../../b", "/etc/passwd", "/", "a\u0000b", ".", "..", "a//b", "a/")) {
+            val e = failure("net1:" + b64(bytes(rel)))
+            assertTrue("'$rel' must be refused, got $e", e is DocIds.Malformed)
+            try {
+                DocIds.encodeNet(1, bytes(rel))
+                fail("encodeNet must refuse '$rel'")
+            } catch (expected: IllegalArgumentException) {
+            }
+        }
+        // A name that merely contains dots is a real file, not traversal.
+        assertEquals("a/.../b.txt", String(decode(DocIds.encodeNet(1, bytes("a/.../b.txt"))).rel, Charsets.UTF_8))
+    }
+
+    @Test
+    fun anUnknownPlaceFailsClosed() {
+        DocIds.setNetworkRoots(listOf(comradeRoot()))
+        val e = failure("net99:")
+        assertTrue("got $e", e is DocIds.UnknownRoot)
+        assertEquals("net99", (e as DocIds.UnknownRoot).rootId)
         try {
-            DocIds.encodePath("comrade", bytes("x"))
-            fail("encodePath must refuse a network root")
+            DocIds.encodeNet(99, ByteArray(0))
+            fail("encodeNet must refuse a place that was never published")
         } catch (expected: IllegalArgumentException) {
         }
+        // With no place published at all, even `net1` is unknown.
+        DocIds.resetNetworkRoots()
+        assertTrue(failure("net1:") is DocIds.UnknownRoot)
+    }
+
+    @Test
+    fun placesAreClosedOverTheirOwnRoot() {
+        // `net1` and `net10` are two places whose ids share a prefix: the id is
+        // the whole field, never the first characters of it.
+        DocIds.setNetworkRoots(listOf(comradeRoot(), netRoot(10, "ten", "/")))
+        val one = decode(DocIds.encodeNet(1, bytes("dir/x")))
+        val ten = decode(DocIds.encodeNet(10, bytes("dir/x")))
+        assertEquals("net1", one.rootId)
+        assertEquals("net10", ten.rootId)
+        assertFalse("net1 is not net10", DocIds.isChild(one, ten))
+        assertFalse("net10 is not net1", DocIds.isChild(decode(DocIds.encodeNet(10, ByteArray(0))), one))
+        assertTrue(DocIds.isChild(decode(DocIds.encodeNet(1, ByteArray(0))), one))
+        assertFalse(
+            "a document is not its own child",
+            DocIds.isChild(one, one),
+        )
+        // The path arithmetic is segment-aware, exactly as for local roots.
+        assertFalse(
+            DocIds.isChild(decode(DocIds.encodeNet(1, bytes("x"))), decode(DocIds.encodeNet(1, bytes("xy")))),
+        )
     }
 
     @Test

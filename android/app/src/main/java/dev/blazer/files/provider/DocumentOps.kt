@@ -1,8 +1,13 @@
 package dev.blazer.files.provider
 
+import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.Place
+
 /**
- * The rules of the provider's create / delete / rename / move operations (task
- * 3c), as plain Kotlin.
+ * The rules of the provider's document operations (task 3c), as plain Kotlin:
+ * create/delete/rename/move, the capability flags they are allowed to
+ * advertise, and the location of a document in a network place (task 3 of the
+ * network-roots plan).
  *
  * Nothing here touches an Android type, so the host tests pin every rule
  * without Robolectric, and [BlazerDocumentsProvider] is the only place that
@@ -29,6 +34,13 @@ internal object DocumentOps {
     const val CORE_EXISTS = 2
     const val CORE_NOT_EMPTY = 5
     const val CORE_CROSS_DEVICE = 8
+
+    /**
+     * `NotSupported`: what the core answers for every create/delete/rename on a
+     * network place, before it resolves a backend (`fsop.rs` `check_backend`),
+     * so a refusal never opens a connection.
+     */
+    const val CORE_NOT_SUPPORTED = 12
 
     /**
      * The op one create request means: `Document.MIME_TYPE_DIR` is the
@@ -111,21 +123,68 @@ internal object DocumentOps {
     }
 
     /**
+     * Why a delete or rename may not name [doc], or `null` when it may.
+     *
+     * A root document (an empty relative path: `termux:`, `apps:<pkg>`, and a
+     * place's own `net1:`) **is** the folder the rows live in.  Deleting
+     * `termux:` would delete Termux home, and deleting `net1:` would ask a
+     * server to remove the folder the provider root stands for; neither is
+     * refused by the backends, so the provider refuses first.  [action] is the
+     * verb of the message ("deleted", "renamed", "moved").
+     */
+    fun rootProblem(doc: DocIds.Doc, action: String): String? =
+        if (doc.rel.isEmpty()) "a root cannot be $action" else null
+
+    // ------------------------------------------------------- network places
+
+    /**
+     * The remote path of [rel] inside [place]: the place's root
+     * (`providerRootPath()`) plus [rel], byte for byte — never a `String`
+     * round-trip, because a name that is not UTF-8 is still a real name.
+     */
+    fun netPathOf(place: Place, rel: ByteArray): PathBytes {
+        val base = (place.providerRootPath().ifEmpty { "/" }).toByteArray(Charsets.UTF_8)
+        if (rel.isEmpty()) return PathBytes(base)
+        val needsSlash = base[base.size - 1] != SLASH
+        val out = ByteArray(base.size + (if (needsSlash) 1 else 0) + rel.size)
+        System.arraycopy(base, 0, out, 0, base.size)
+        var at = base.size
+        if (needsSlash) out[at++] = SLASH
+        System.arraycopy(rel, 0, out, at, rel.size)
+        return PathBytes(out)
+    }
+
+    /**
+     * The bridge location of a document of [place]: tag 3, the place's spec and
+     * the place root + [rel] ([netPathOf]).
+     *
+     * [hostIndex] must be the host the place was registered for on the same
+     * context: the bridge resolves credentials by root spec, so a location and
+     * its registration that name different hosts would be two places.
+     */
+    fun netLocationOf(place: Place, rel: ByteArray, hostIndex: Int = 0): ByteArray =
+        PathBytes.netLocationOf(place.spec(hostIndex), netPathOf(place, rel))
+
+    /**
      * [source] with its last segment replaced by [name], or `null` when the
      * codec refuses it ([source] is a root, or the name is not addressable).
      *
      * The parent is preserved byte for byte: a rename inside the same folder
-     * never changes the folder.
+     * never changes the folder.  A document inside a network place keeps its
+     * place (`net<id>`), so the new id decodes back into the same place.
      */
     fun withName(source: DocIds.Doc, name: String): DocIds.Doc? {
         val parent = parentRelOf(source.rel) ?: return null
         if (nameProblem(name) != null) return null
         val rel = childRelOf(parent, name.toByteArray(Charsets.UTF_8))
         val encoded = try {
-            if (source.pkg != null) {
-                DocIds.encodeApps(source.pkg, rel)
-            } else {
-                DocIds.encodePath(source.rootId, rel)
+            when {
+                source.pkg != null -> DocIds.encodeApps(source.pkg, rel)
+                DocIds.root(source.rootId)?.kind == DocIds.Kind.NETWORK -> {
+                    val placeId = DocIds.placeIdOf(source.rootId) ?: return null
+                    DocIds.encodeNet(placeId, rel)
+                }
+                else -> DocIds.encodePath(source.rootId, rel)
             }
         } catch (e: IllegalArgumentException) {
             return null

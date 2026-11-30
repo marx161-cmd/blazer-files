@@ -1,5 +1,10 @@
 package dev.blazer.files.provider
 
+import dev.blazer.files.logic.NetPlaces
+import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.Proto
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -122,6 +127,9 @@ class DocumentOpsTest {
         assertEquals(2, DocumentOps.CORE_EXISTS)
         assertEquals(5, DocumentOps.CORE_NOT_EMPTY)
         assertEquals(8, DocumentOps.CORE_CROSS_DEVICE)
+        // NotSupported: what the core answers for every create/delete/rename on
+        // a network place before it resolves a backend (fsop.rs check_backend).
+        assertEquals(12, DocumentOps.CORE_NOT_SUPPORTED)
     }
 
     @Test
@@ -316,6 +324,131 @@ class DocumentOpsTest {
         assertFalse(DocumentOps.isSameName(doc, lossy))
         // Nor does the ISO-8859-1 spelling re-encode to those bytes.
         assertFalse(DocumentOps.isSameName(doc, String(raw, Charsets.ISO_8859_1)))
+    }
+
+    // ---------------------------------------------------------- network places
+
+    /** The places as the provider registers them: one `net<id>` root each. */
+    private fun publish(vararg places: Place) {
+        DocIds.setNetworkRoots(
+            places.map {
+                DocIds.Root(
+                    id = DocIds.netRootId(it.id),
+                    title = it.label,
+                    kind = DocIds.Kind.NETWORK,
+                    path = it.providerRootPath(),
+                )
+            }
+        )
+    }
+
+    @After
+    fun clearNetworkRoots() {
+        DocIds.resetNetworkRoots()
+    }
+
+    @Test
+    fun aPlaceDocumentIsRelativeToThePlacesOwnRoot() {
+        // An SFTP place reaches the whole server: its root is `/`.
+        val sftp = NetPlaces.COMRADE
+        publish(sftp)
+        val doc = DocIds.decode(DocIds.encodeNet(sftp.id, bytes("notes/a.txt")))
+            .getOrElse { throw AssertionError("bad net id", it) }
+        assertArrayEquals(
+            "tag 3 location: the place's spec and its root + rel",
+            PathBytes.netLocationOf(sftp.spec(), PathBytes.of("/notes/a.txt")),
+            DocumentOps.netLocationOf(sftp, doc.rel),
+        )
+        // The root document is the place root itself.
+        val root = DocIds.decode(DocIds.encodeNet(sftp.id, ByteArray(0))).getOrThrow()
+        assertArrayEquals(
+            PathBytes.netLocationOf(sftp.spec(), PathBytes.of("/")),
+            DocumentOps.netLocationOf(sftp, root.rel),
+        )
+
+        // An SMB place cannot list a server root, so its root is the share:
+        // `share/notes` is the pane's start folder, `notes/a.txt` is relative
+        // to `/share`.
+        val smb = Place(
+            id = 100,
+            label = "nas",
+            proto = Proto.SMB,
+            user = "blazer",
+            hosts = listOf("nas.local"),
+            port = 445,
+            domain = "WORKGROUP",
+            relativePath = "share/notes",
+            subtitle = "SMB",
+        )
+        publish(sftp, smb)
+        assertArrayEquals(
+            PathBytes.netLocationOf(smb.spec(), PathBytes.of("/share/notes/a.txt")),
+            DocumentOps.netLocationOf(smb, bytes("notes/a.txt")),
+        )
+        assertArrayEquals(
+            PathBytes.netLocationOf(smb.spec(), PathBytes.of("/share")),
+            DocumentOps.netLocationOf(smb, ByteArray(0)),
+        )
+        // A raw name is never re-encoded through a String on the way.
+        val raw = byteArrayOf('a'.code.toByte(), 0xFF.toByte())
+        val expected = PathBytes.netLocationOf(smb.spec(), PathBytes.of("/share")) +
+            '/'.code.toByte() + raw
+        assertArrayEquals(expected, DocumentOps.netLocationOf(smb, raw))
+    }
+
+    @Test
+    fun aNetworkRootDocumentIsNeverDeletedRenamedOrMoved() {
+        publish(NetPlaces.COMRADE)
+        val root = DocIds.decode(DocIds.encodeNet(NetPlaces.PLACE_COMRADE, ByteArray(0))).getOrThrow()
+        // Deleting `net1:` would ask the server to remove its own root.
+        assertNotNull(DocumentOps.rootProblem(root, "deleted"))
+        assertTrue(DocumentOps.rootProblem(root, "renamed")!!.contains("renamed"))
+        assertNotNull(DocumentOps.rootProblem(DocIds.decode("termux:").getOrThrow(), "deleted"))
+        // A document inside the place is not a root.
+        val child = DocIds.decode(DocIds.encodeNet(NetPlaces.PLACE_COMRADE, bytes("x"))).getOrThrow()
+        assertNull(DocumentOps.rootProblem(child, "deleted"))
+    }
+
+    @Test
+    fun aRenameOfAPlaceDocumentKeepsThePlace() {
+        publish(NetPlaces.COMRADE)
+        val source = DocIds.decode(DocIds.encodeNet(NetPlaces.PLACE_COMRADE, bytes("dir/old.txt")))
+            .getOrThrow()
+        val renamed = DocumentOps.withName(source, "new name.txt")
+        assertNotNull(renamed)
+        assertEquals(DocIds.netRootId(NetPlaces.PLACE_COMRADE), renamed!!.rootId)
+        assertArrayEquals(bytes("dir/new name.txt"), renamed.rel)
+        assertEquals(
+            DocIds.encodeNet(NetPlaces.PLACE_COMRADE, bytes("dir/new name.txt")),
+            DocIds.encode(renamed),
+        )
+        // A place root itself has no name to change.
+        val root = DocIds.decode(DocIds.encodeNet(NetPlaces.PLACE_COMRADE, ByteArray(0))).getOrThrow()
+        assertNull(DocumentOps.withName(root, "x"))
+    }
+
+    @Test
+    fun onlyNetworkRootsArePublishedWithoutAWriteFlag() {
+        publish(NetPlaces.COMRADE)
+        val published = DocIds.publishedRoots()
+        // The six fixed roots first, the place last (see DocIdsTest).
+        assertEquals(DocIds.netRootId(NetPlaces.PLACE_COMRADE), published.last().id)
+        for (root in published) {
+            val flags = DocumentOps.rootFlags(root.kind)
+            if (root.kind == DocIds.Kind.NETWORK) {
+                assertEquals("a place promises no create", DocumentOps.ROOT_FLAG_LOCAL_ONLY, flags)
+                assertEquals(
+                    "a place advertises read flags only",
+                    0,
+                    flags and DocumentOps.ROOT_FLAG_SUPPORTS_CREATE,
+                )
+            } else if (root.kind != DocIds.Kind.SYNTHETIC) {
+                assertTrue(
+                    "${root.id} can create inside the root",
+                    flags and DocumentOps.ROOT_FLAG_SUPPORTS_CREATE != 0,
+                )
+            }
+        }
     }
 
     // ---------------------------------------------------------------- helpers

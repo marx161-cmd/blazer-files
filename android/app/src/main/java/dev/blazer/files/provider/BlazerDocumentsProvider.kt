@@ -9,6 +9,8 @@ import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
 import android.webkit.MimeTypeMap
 import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.PlaceStore
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -17,13 +19,15 @@ import java.nio.file.LinkOption
 import java.util.Locale
 
 /**
- * Our own DocumentsProvider (plan `2026-11-29-documents-provider`, phases 1-3).
+ * Our own DocumentsProvider (plan `2026-11-29-documents-provider`, phases 1-3;
+ * network roots in plan `2026-11-30-network-places`, task 3).
  *
- * Six roots are published: `sd` and `dl` are read with `java.io.File` exactly as
- * in phase 1; `termux`, `apps`, `root` and `tmp` are served by the Rust core
- * through `blazer-rootd` (uid 0) on the provider's own native session
- * ([ProviderIo]).  `comrade` (network) is a known root id but is not published
- * yet.
+ * The six fixed roots are published first: `sd` and `dl` are read with
+ * `java.io.File` exactly as in phase 1; `termux`, `apps`, `root` and `tmp` are
+ * served by the Rust core through `blazer-rootd` (uid 0) on the provider's own
+ * native session ([ProviderIo]).  Then one row per network place: `net<id>`,
+ * read from the place store on every `queryRoots`, with the place's label and
+ * its own root (`/` for SFTP, `/<share>` for SMB).
  *
  * Read and write (phase 3b): files advertise `Document.FLAG_SUPPORTS_WRITE`
  * where a write can actually be served, and `openDocument` accepts all six
@@ -32,18 +36,29 @@ import java.util.Locale
  *
  * Create / delete / rename / move (phase 3c): one directory can take new
  * children where create is implemented (`FLAG_DIR_SUPPORTS_CREATE`), every
- * published root advertises `Root.FLAG_SUPPORTS_CREATE`, and a document is
+ * writable root advertises `Root.FLAG_SUPPORTS_CREATE`, and a document is
  * deleted, renamed or moved only when that operation can actually be served.
  * Removal is single-node (a non-empty folder is refused, never walked) and a
  * move never crosses roots (that is a copy, a job-engine task).  A network
- * place advertises none of these and is refused.
+ * place advertises read flags only and every write on it is refused by the
+ * core before it connects (task 6 enables the write path).
  *
- * A docId is decoded by [DocIds] and anything
- * outside the published roots fails with `FileNotFoundException`, so the
- * default `DocumentsProvider` behaviour cannot leak a root we did not intend to
- * publish.
+ * A docId is decoded by [DocIds] and anything outside the published roots fails
+ * with `FileNotFoundException`, so the default `DocumentsProvider` behaviour
+ * cannot leak a root we did not intend to publish.  A place document's path is
+ * relative to the place root and is only ever turned into a network location
+ * (tag 3), never into a local path.
  */
 class BlazerDocumentsProvider : DocumentsProvider() {
+
+    /**
+     * The places this provider has read from the store, by root id (`net<id>`).
+     * Replaced by every [reloadPlaces]; a provider process can be asked for a
+     * place document before it ever served `queryRoots` (a restored URI, a tree
+     * grant), so [published] reads the store once when this is still empty.
+     */
+    @Volatile
+    private var netPlaces: Map<String, Place> = emptyMap()
 
     override fun onCreate(): Boolean {
         // Cheap: the native session and the daemon extraction happen on the
@@ -60,29 +75,60 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         // would have to be intersected with the columns we actually fill, and
         // a fixed superset is what the framework reads anyway.
         // A picker refresh is also the moment a newly installed package may
-        // appear: rebuild the label sweep on the next apps query.
+        // appear (rebuild the label sweep) and a place may have been added or
+        // removed in the pane (re-read the store).
         invalidateLabels()
+        reloadPlaces()
         val cursor = MatrixCursor(ROOT_COLUMNS)
-        for (rootId in PUBLISHED_ROOTS) {
-            val root = DocIds.root(rootId) ?: continue
+        for (root in DocIds.publishedRoots()) {
             val docId = rootDocId(root)
             val row = cursor.newRow()
             row.add(Root.COLUMN_ROOT_ID, docId)
             row.add(Root.COLUMN_DOCUMENT_ID, docId)
             row.add(Root.COLUMN_TITLE, root.title)
             // Local files only; create inside the root is advertised where it
-            // is implemented (the `apps:` root lists packages, so it is not).
+            // is implemented (the `apps:` root lists packages, and a network
+            // place is read-only, so neither advertises it).
             row.add(Root.COLUMN_FLAGS, DocumentOps.rootFlags(root.kind))
         }
         return cursor
     }
 
-    private fun rootDocId(root: DocIds.Root): String =
-        if (root.kind == DocIds.Kind.SYNTHETIC) {
-            DocIds.encodeApps(null, null)
-        } else {
-            DocIds.encodePath(root.id, ByteArray(0))
+    /**
+     * Re-read the place store: publish `net<id>` roots to [DocIds] (which every
+     * place docId decodes through) and remember this provider's own view of
+     * each place.
+     *
+     * The place table is read here and nowhere else, so a place added or
+     * removed in the pane appears on the next picker refresh and a docId of a
+     * place that is gone stops decoding.
+     */
+    private fun reloadPlaces() {
+        val app = context ?: return
+        val places = PlaceStore.places(app)
+        val byRoot = LinkedHashMap<String, Place>(places.size * 2)
+        val roots = ArrayList<DocIds.Root>(places.size)
+        for (place in places) {
+            val rootId = DocIds.netRootId(place.id)
+            // A store line cannot repeat an id, but a duplicate must not become
+            // two roots for one place either.
+            if (byRoot.containsKey(rootId)) continue
+            byRoot[rootId] = place
+            roots.add(DocIds.Root(rootId, place.label, DocIds.Kind.NETWORK, place.providerRootPath()))
         }
+        netPlaces = byRoot
+        DocIds.setNetworkRoots(roots)
+    }
+
+    private fun rootDocId(root: DocIds.Root): String = when (root.kind) {
+        DocIds.Kind.SYNTHETIC -> DocIds.encodeApps(null, null)
+        DocIds.Kind.NETWORK -> DocIds.encodeNet(
+            DocIds.placeIdOf(root.id)
+                ?: throw FileNotFoundException("not a network root: ${root.id}"),
+            ByteArray(0),
+        )
+        DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT -> DocIds.encodePath(root.id, ByteArray(0))
+    }
 
     // -------------------------------------------------------------- documents
 
@@ -100,18 +146,18 @@ class BlazerDocumentsProvider : DocumentsProvider() {
                     // The synthetic root itself: a directory with no path.
                     addRow(cursor, doc, DocIds.displayName(doc), Document.MIME_TYPE_DIR, null, null)
                 } else {
-                    addRootRow(cursor, doc)
+                    addStatRow(cursor, doc, rootLocation(doc))
                 }
             }
-            DocIds.Kind.SYSTEM_ROOT -> addRootRow(cursor, doc)
-            DocIds.Kind.NETWORK -> throw FileNotFoundException("root not published: ${doc.rootId}")
+            DocIds.Kind.SYSTEM_ROOT -> addStatRow(cursor, doc, rootLocation(doc))
+            DocIds.Kind.NETWORK -> addStatRow(cursor, doc, netLocation(doc))
         }
         return cursor
     }
 
-    /** One document of a root kind: stat through the core, never `File`. */
-    private fun addRootRow(cursor: MatrixCursor, doc: DocIds.Doc) {
-        val result = ProviderIo.stat(rootLocation(doc))
+    /** One document of a core-served root: stat through the core, never `File`. */
+    private fun addStatRow(cursor: MatrixCursor, doc: DocIds.Doc, location: ByteArray) {
+        val result = ProviderIo.stat(location)
         val record = result.value
             ?: throw FileNotFoundException(
                 "no document: ${DocIds.encode(doc)}${result.reason}${sessionNote()}"
@@ -136,9 +182,9 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             DocIds.Kind.LOCAL -> childOfLocal(parent)
             // `apps:` lists the packages; `apps:<pkg>` lists inside the package.
             DocIds.Kind.SYNTHETIC ->
-                if (parent.pkg == null) appsChildren() else rootChildren(parent)
-            DocIds.Kind.SYSTEM_ROOT -> rootChildren(parent)
-            DocIds.Kind.NETWORK -> throw FileNotFoundException("root not published: ${parent.rootId}")
+                if (parent.pkg == null) appsChildren() else coreChildren(parent, rootLocation(parent))
+            DocIds.Kind.SYSTEM_ROOT -> coreChildren(parent, rootLocation(parent))
+            DocIds.Kind.NETWORK -> coreChildren(parent, netLocation(parent))
         }
     }
 
@@ -221,9 +267,9 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         return cursor
     }
 
-    /** Children of a root-kind directory, listed through the core. */
-    private fun rootChildren(parent: DocIds.Doc): Cursor {
-        val listing = ProviderIo.list(rootLocation(parent), SORT_NAME, false, true)
+    /** Children of a core-served directory, listed through the core. */
+    private fun coreChildren(parent: DocIds.Doc, location: ByteArray): Cursor {
+        val listing = ProviderIo.list(location, SORT_NAME, false, true)
         val model = listing.value
             ?: throw FileNotFoundException(
                 "cannot list: ${DocIds.encode(parent)}${listing.reason}${sessionNote()}"
@@ -266,10 +312,10 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             DocIds.Kind.LOCAL -> openLocal(doc, documentId, open)
             DocIds.Kind.SYNTHETIC -> {
                 if (doc.pkg == null) throw FileNotFoundException("not a file: $documentId")
-                openRoot(doc, open)
+                openCore(doc, rootLocation(doc), open)
             }
-            DocIds.Kind.SYSTEM_ROOT -> openRoot(doc, open)
-            DocIds.Kind.NETWORK -> throw FileNotFoundException("root not published: ${doc.rootId}")
+            DocIds.Kind.SYSTEM_ROOT -> openCore(doc, rootLocation(doc), open)
+            DocIds.Kind.NETWORK -> openCore(doc, netLocation(doc), open)
         }
     }
 
@@ -307,12 +353,11 @@ class BlazerDocumentsProvider : DocumentsProvider() {
     }
 
     /**
-     * A root-kind file: one stat (a directory has no bytes to serve, and the
+     * A core-served file: one stat (a directory has no bytes to serve, and the
      * caller should hear that as `FileNotFoundException`, not as a failing fd),
      * then a seekable proxy fd over the core's document handle.
      */
-    private fun openRoot(doc: DocIds.Doc, mode: OpenMode): ParcelFileDescriptor {
-        val location = rootLocation(doc)
+    private fun openCore(doc: DocIds.Doc, location: ByteArray, mode: OpenMode): ParcelFileDescriptor {
         val stat = ProviderIo.stat(location)
         val record = stat.value
             ?: throw FileNotFoundException(
@@ -329,9 +374,11 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      * closed on anything we do not publish.
      */
     override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
+        // A tree grant can be asked before this process served `queryRoots`.
+        ensurePlaces()
         val parent = DocIds.decode(parentDocumentId).getOrNull() ?: return false
         val child = DocIds.decode(documentId).getOrNull() ?: return false
-        if (parent.rootId !in PUBLISHED_ROOTS || child.rootId !in PUBLISHED_ROOTS) return false
+        if (!isPublished(parent.rootId) || !isPublished(child.rootId)) return false
         return DocIds.isChild(parent, child)
     }
 
@@ -363,16 +410,18 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         }
         val directory = mimeType == Document.MIME_TYPE_DIR
         return when (kindOf(parent)) {
-            DocIds.Kind.NETWORK ->
-                throw FileNotFoundException("root not published: ${parent.rootId}")
+            // A place is read-only until the write path has run against a
+            // server (task 6); the core refuses before it connects, and the
+            // refusal is reported as "not supported", not as "not found".
+            DocIds.Kind.NETWORK -> createThrough(parent, displayName, directory) { netLocation(it) }
             // `apps:` itself lists packages; it is not a folder to create in,
             // even though its children (packages) are.
             DocIds.Kind.SYNTHETIC -> {
                 requireFolder(parent)
-                createRoot(parent, displayName, directory)
+                createThrough(parent, displayName, directory) { rootLocation(it) }
             }
             DocIds.Kind.LOCAL -> createLocal(parent, displayName, directory)
-            DocIds.Kind.SYSTEM_ROOT -> createRoot(parent, displayName, directory)
+            DocIds.Kind.SYSTEM_ROOT -> createThrough(parent, displayName, directory) { rootLocation(it) }
         }
     }
 
@@ -411,22 +460,28 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             ?: throw FileNotFoundException("cannot address the new document '$name'")
     }
 
-    /** A root-kind folder: one `mkdir`/exclusive create through the core. */
-    private fun createRoot(parent: DocIds.Doc, name: String, directory: Boolean): String {
+    /**
+     * A core-served folder: one `mkdir`/exclusive create through the core.
+     * [locationOf] is where the new child is served from — a root location, or
+     * a network location for a place (which also registers the place).
+     */
+    private fun createThrough(
+        parent: DocIds.Doc,
+        name: String,
+        directory: Boolean,
+        locationOf: (DocIds.Doc) -> ByteArray,
+    ): String {
         val encoded = childDocId(parent, name.toByteArray(Charsets.UTF_8))
             ?: throw FileNotFoundException("cannot address '$name' in ${DocIds.encode(parent)}")
         val child = DocIds.decode(encoded).getOrElse {
             throw FileNotFoundException("cannot address '$name' in ${DocIds.encode(parent)}")
         }
-        val location = rootLocation(child)
-        val result = ProviderIo.create(location, directory)
+        val result = ProviderIo.create(locationOf(child), directory)
         if (!result.ok) {
             if (result.code == DocumentOps.CORE_EXISTS) {
                 throw FileNotFoundException("already exists: $name")
             }
-            throw FileNotFoundException(
-                "cannot create '$name' in ${DocIds.encode(parent)}${result.reason}${sessionNote()}"
-            )
+            throwRefused(result, "cannot create '$name' in ${DocIds.encode(parent)}")
         }
         return encoded
     }
@@ -437,18 +492,15 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      * A non-empty directory is `UnsupportedOperationException("folder is not
      * empty")` — never a recursive delete: a document provider has no conflict
      * question to ask, so a tree delete here would be unrecoverable.  A root
-     * document (`termux:`, `apps:<pkg>`) is refused outright.
+     * document (`termux:`, `apps:<pkg>`, `net1:`) is refused outright.
      */
     override fun deleteDocument(documentId: String) {
         val doc = published(documentId)
-        if (doc.rel.isEmpty()) {
-            throw UnsupportedOperationException("a root cannot be deleted")
-        }
+        DocumentOps.rootProblem(doc, "deleted")?.let { throw UnsupportedOperationException(it) }
         when (kindOf(doc)) {
-            DocIds.Kind.NETWORK ->
-                throw FileNotFoundException("root not published: ${doc.rootId}")
+            DocIds.Kind.NETWORK -> deleteThrough(doc, netLocation(doc))
             DocIds.Kind.LOCAL -> deleteLocal(doc)
-            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> deleteRoot(doc)
+            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> deleteThrough(doc, rootLocation(doc))
         }
     }
 
@@ -473,17 +525,15 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         if (!deleted) throw FileNotFoundException("cannot delete: ${DocIds.encode(doc)}")
     }
 
-    private fun deleteRoot(doc: DocIds.Doc) {
-        val result = ProviderIo.remove(rootLocation(doc))
+    private fun deleteThrough(doc: DocIds.Doc, location: ByteArray) {
+        val result = ProviderIo.remove(location)
         if (result.ok) return
         // The daemon's rmdir answer for a folder with entries: the only error
         // that must reach the caller as "not empty" rather than as a failure.
         if (result.code == DocumentOps.CORE_NOT_EMPTY) {
             throw UnsupportedOperationException("folder is not empty")
         }
-        throw FileNotFoundException(
-            "cannot delete ${DocIds.encode(doc)}${result.reason}${sessionNote()}"
-        )
+        throwRefused(result, "cannot delete ${DocIds.encode(doc)}")
     }
 
     /**
@@ -497,9 +547,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      */
     override fun renameDocument(documentId: String, displayName: String): String {
         val source = published(documentId)
-        if (source.rel.isEmpty()) {
-            throw UnsupportedOperationException("a root cannot be renamed")
-        }
+        DocumentOps.rootProblem(source, "renamed")?.let { throw UnsupportedOperationException(it) }
         DocumentOps.nameProblem(displayName)?.let {
             throw FileNotFoundException("cannot rename to '$displayName': $it")
         }
@@ -511,10 +559,10 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         val target = DocumentOps.withName(source, displayName)
             ?: throw FileNotFoundException("cannot address '$displayName'")
         return when (kindOf(source)) {
-            DocIds.Kind.NETWORK ->
-                throw FileNotFoundException("root not published: ${source.rootId}")
+            DocIds.Kind.NETWORK -> moveThrough(source, target) { netLocation(it) }
             DocIds.Kind.LOCAL -> moveLocal(source, target)
-            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> moveRoot(source, target)
+            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC ->
+                moveThrough(source, target) { rootLocation(it) }
         }
     }
 
@@ -537,9 +585,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         val source = published(sourceDocumentId)
         val fromParent = published(sourceParentDocumentId)
         val toParent = published(targetParentDocumentId)
-        if (source.rel.isEmpty()) {
-            throw UnsupportedOperationException("a root cannot be moved")
-        }
+        DocumentOps.rootProblem(source, "moved")?.let { throw UnsupportedOperationException(it) }
         if (!isInParent(source, fromParent)) {
             throw FileNotFoundException("no document in that folder: $sourceDocumentId")
         }
@@ -555,10 +601,10 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             )
         if (target.rel.contentEquals(source.rel)) return sourceDocumentId
         return when (kindOf(source)) {
-            DocIds.Kind.NETWORK ->
-                throw FileNotFoundException("root not published: ${source.rootId}")
+            DocIds.Kind.NETWORK -> moveThrough(source, target) { netLocation(it) }
             DocIds.Kind.LOCAL -> moveLocal(source, target)
-            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> moveRoot(source, target)
+            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC ->
+                moveThrough(source, target) { rootLocation(it) }
         }
     }
 
@@ -601,9 +647,17 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         return DocIds.encode(target)
     }
 
-    /** One root-kind rename through the core; a cross-backend move is typed. */
-    private fun moveRoot(source: DocIds.Doc, target: DocIds.Doc): String {
-        val result = ProviderIo.rename(rootLocation(source), rootLocation(target))
+    /**
+     * One core-served rename through the core; a cross-backend move is typed.
+     * [locationOf] resolves both documents — a root location, or a network
+     * location for a place.
+     */
+    private fun moveThrough(
+        source: DocIds.Doc,
+        target: DocIds.Doc,
+        locationOf: (DocIds.Doc) -> ByteArray,
+    ): String {
+        val result = ProviderIo.rename(locationOf(source), locationOf(target))
         if (result.ok) return DocIds.encode(target)
         if (result.code == DocumentOps.CORE_EXISTS) {
             throw FileNotFoundException("already exists: ${DocIds.displayName(target)}")
@@ -613,9 +667,9 @@ class BlazerDocumentsProvider : DocumentsProvider() {
                 "moving a document between two filesystems needs a copy and is not supported yet"
             )
         }
-        throw FileNotFoundException(
-            "cannot move ${DocIds.encode(source)} to '${DocIds.displayName(target)}'" +
-                result.reason + sessionNote()
+        throwRefused(
+            result,
+            "cannot move ${DocIds.encode(source)} to '${DocIds.displayName(target)}'",
         )
     }
 
@@ -712,13 +766,59 @@ class BlazerDocumentsProvider : DocumentsProvider() {
 
     /** Decode a docId and refuse anything outside the published roots. */
     private fun published(documentId: String): DocIds.Doc {
+        // The network roots are only known once the store has been read, and a
+        // provider process can be asked for a place document before any
+        // `queryRoots` (a restored URI, a tree grant, a child query).
+        ensurePlaces()
         val doc = DocIds.decode(documentId).getOrElse { error ->
             throw FileNotFoundException("bad document id: ${error.message}")
         }
-        if (doc.rootId !in PUBLISHED_ROOTS) {
+        if (!isPublished(doc.rootId)) {
             throw FileNotFoundException("root not published: ${doc.rootId}")
         }
         return doc
+    }
+
+    /** Read the place store once per provider process before the first place use. */
+    private fun ensurePlaces() {
+        if (netPlaces.isEmpty()) reloadPlaces()
+    }
+
+    /** True for the six fixed roots and for a place the store currently lists. */
+    private fun isPublished(rootId: String): Boolean =
+        rootId in FIXED_ROOTS || netPlaces.containsKey(rootId)
+
+    /**
+     * The bridge location of a network document, with its place registered on
+     * this provider's own session first.
+     *
+     * The provider serves the place's **first** host.  The pane's fallback (the
+     * numeric address) is its own session, and the bridge looks credentials up
+     * by root spec, so a location and its registration must name the same host:
+     * a place that only answers on the second address lists here as failing
+     * rather than silently listing something else.
+     */
+    private fun netLocation(doc: DocIds.Doc): ByteArray {
+        val app = context ?: throw FileNotFoundException("the provider was not initialised")
+        val place = netPlaces[doc.rootId]
+            ?: throw FileNotFoundException("root not published: ${doc.rootId}")
+        val ensured = ProviderIo.ensureNetPlace(place, place.spec(0), PlaceStore.secret(app, place.id))
+        if (ensured.value == null) {
+            throw FileNotFoundException("the place is not available: ${place.label}${ensured.reason}")
+        }
+        return DocumentOps.netLocationOf(place, doc.rel)
+    }
+
+    /**
+     * Throw for one refused core operation: a place is read-only until the
+     * write path has run against a server (task 6), which the core reports as
+     * `NotSupported`; everything else is "not found" for the caller.
+     */
+    private fun throwRefused(result: ProviderIo.OpResult, message: String): Nothing {
+        if (result.code == DocumentOps.CORE_NOT_SUPPORTED) {
+            throw UnsupportedOperationException("a network place is read-only")
+        }
+        throw FileNotFoundException("$message${result.reason}${sessionNote()}")
     }
 
     /**
@@ -746,7 +846,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
                 val base = DATA_DATA_PREFIX + pkg.toByteArray(Charsets.UTF_8)
                 if (doc.rel.isEmpty()) base else joinPath(base, doc.rel)
             }
-            DocIds.Kind.NETWORK -> throw FileNotFoundException("root not published: ${doc.rootId}")
+            DocIds.Kind.NETWORK -> throw FileNotFoundException("not a path root: ${doc.rootId}")
             DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT -> {
                 val path = root.path
                     ?: throw FileNotFoundException("not a path root: ${doc.rootId}")
@@ -756,7 +856,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         }
     }
 
-    /** The bridge location of a root-kind document: tag 2 plus the path bytes. */
+    /** The bridge location of a fixed-root document: tag 2 plus the path bytes. */
     private fun rootLocation(doc: DocIds.Doc): ByteArray =
         PathBytes.rootLocationOf(PathBytes.of(absPathBytes(doc)))
 
@@ -767,6 +867,10 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             pkg != null -> DocIds.encodeApps(pkg, childRel(parent.rel, name))
             kindOf(parent) == DocIds.Kind.SYNTHETIC ->
                 DocIds.encodeApps(String(name, Charsets.UTF_8), null)
+            kindOf(parent) == DocIds.Kind.NETWORK -> {
+                val placeId = DocIds.placeIdOf(parent.rootId)
+                if (placeId == null) null else DocIds.encodeNet(placeId, childRel(parent.rel, name))
+            }
             else -> DocIds.encodePath(parent.rootId, childRel(parent.rel, name))
         }
     } catch (e: IllegalArgumentException) {
@@ -790,7 +894,12 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      */
     private fun fileFor(doc: DocIds.Doc, followFinalLink: Boolean = true): File {
         val root = DocIds.root(doc.rootId)
-        val base = root?.path ?: throw FileNotFoundException("not a path root: ${doc.rootId}")
+        // A place's root is a path *on the server*: it must never become a
+        // `File` on this device.
+        if (root == null || root.kind == DocIds.Kind.NETWORK || root.path == null) {
+            throw FileNotFoundException("not a path root: ${doc.rootId}")
+        }
+        val base = root.path
         val baseBytes = base.toByteArray(Charsets.UTF_8)
         val pathBytes = if (doc.rel.isEmpty()) baseBytes else joinPath(baseBytes, doc.rel)
         val name = String(pathBytes, Charsets.UTF_8)
@@ -925,8 +1034,8 @@ class BlazerDocumentsProvider : DocumentsProvider() {
     private val labelCache = LabelCache()
 
     private companion object {
-        /** Published in this order; `comrade` is not published yet. */
-        val PUBLISHED_ROOTS = listOf("sd", "dl", "termux", "apps", "root", "tmp")
+        /** The six local roots, published first; network places follow them. */
+        val FIXED_ROOTS = listOf("sd", "dl", "termux", "apps", "root", "tmp")
 
         val DATA_DATA_PREFIX = "/data/data/".toByteArray(Charsets.UTF_8)
 

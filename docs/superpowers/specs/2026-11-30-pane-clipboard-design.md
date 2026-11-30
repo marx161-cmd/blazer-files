@@ -94,8 +94,9 @@ meaning (New folder, only when `pickerAllowsNewFolder()`).
 ## Verification
 
 - Host: `FileClipboard` unit tests (put replaces, generation bumps, clear,
-  move flag, snapshot copy is not aliased). Whole gradle suite per flavor, whole
-  rust workspace, rust-jni.
+  move flag; the snapshot copies the entry and source lists, while the inner
+  byte arrays are shared and never mutated by callers). Whole gradle suite per
+  flavor, whole rust workspace, rust-jni.
 - Device: New file in `sd:` and in `Termux home`; copy between two roots in a
   single pane; cut + paste; cut to the same folder refused; cut fails (e.g.
   read-only target) keeps the clipboard; strip item appears/disappears.

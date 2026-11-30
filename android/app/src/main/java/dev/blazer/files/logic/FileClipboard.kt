@@ -31,7 +31,10 @@ object FileClipboard {
     @Synchronized
     fun put(entries: List<SelectionEntry>, sources: List<ByteArray>, move: Boolean): Long {
         generation++
-        current = Snapshot(entries.toList(), sources.toList(), move, generation)
+        // Compact rows only: the clipboard never reads the listing model or
+        // row index, and holding them would pin a whole listing buffer.
+        val compact = entries.map { SelectionEntry(it.parent, it.nameBytes, it.isDir, null, -1, it.kind) }
+        current = Snapshot(compact, sources.toList(), move, generation)
         return generation
     }
 

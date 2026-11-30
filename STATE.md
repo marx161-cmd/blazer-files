@@ -195,6 +195,11 @@ plan `docs/superpowers/plans/2026-11-30-pane-clipboard.md`, ledger and reports i
 
 ## Known open defects (chosen not to fix so far)
 
+- A cut can survive a paste that completed while the pane was stopped (the job
+  is evicted before the pane sees it); the next paste then fails visibly.
+- Same-folder and self-nesting refusals compare path bytes, so an alias spelling
+  (`/sdcard/...` vs `/storage/emulated/0/...`) is caught by the core's inode
+  check instead of pre-submit.
 - fsync per extracted file (slow), no size cap on decompression, a possible
   `.blazer-bak-*` leftover after a dropped SFTP fallback rename.
 - `android/README.md` still says the dev flavor is debug-signed; it is

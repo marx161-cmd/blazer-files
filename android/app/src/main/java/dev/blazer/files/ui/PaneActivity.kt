@@ -244,8 +244,6 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     protected fun panes(): List<PaneFragment> = listOf(paneA, paneB)
 
-    fun otherFragment(): PaneFragment = if (activePane == 0) paneB else paneA
-
     // ------------------------------------------------------------------
     // runtime permissions (review R5)
 
@@ -389,7 +387,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 } else {
                     val location = source.currentLocation()
                     val path = location.child(name.toByteArray(Charsets.UTF_8))
-                    refuseIfHardBlocked(listOf(path)) {
+                    refuseIfHardBlocked(
+                        listOf(path),
+                        if (directory) R.string.action_new_folder else R.string.action_new_file,
+                    ) {
                         // The second argument is the native target: the NEW
                         // entry's own location, never its parent directory.
                         val job = if (directory) {
@@ -426,7 +427,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val name = input.text.toString().trim()
-                if (name.isEmpty() || name.contains('/') || name == "." || name == "..") {
+                if (!EntryNames.isValid(name)) {
                     input.error = getString(R.string.error_generic)
                     return@setOnClickListener
                 }
@@ -539,7 +540,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         step(0)
     }
 
-    private fun refuseIfHardBlocked(paths: List<dev.blazer.files.logic.PaneLocation>, then: () -> Unit) {
+    private fun refuseIfHardBlocked(
+        paths: List<dev.blazer.files.logic.PaneLocation>,
+        positiveRes: Int = R.string.action_delete,
+        then: () -> Unit,
+    ) {
         val hard = paths.filter { hardBlocked(it.path.display) }
         if (hard.isEmpty()) {
             then()
@@ -549,7 +554,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         dangerConfirm(
             R.string.root_confirm_title,
             "This is a system path. Changing it can break the phone:\n\n$names",
-            R.string.action_delete,
+            positiveRes,
             then,
         )
     }
@@ -615,7 +620,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .setPositiveButton(verb) { _, _ ->
                 val go: () -> Unit = {
                     if (hardBlocked(dest.path.display)) {
-                        refuseIfHardBlocked(listOf(dest)) {
+                        refuseIfHardBlocked(
+                            listOf(dest),
+                            if (move) R.string.action_move else R.string.action_copy,
+                        ) {
                             startTransfer(source, targets, dest, move)
                         }
                     } else {
@@ -708,14 +716,14 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             }
         }
         // Same shape as confirmTransfer: a system destination asks first.
+        val verb = if (snap.move) R.string.action_move else R.string.action_copy
         val go: () -> Unit = {
             if (hardBlocked(place.path.display)) {
-                refuseIfHardBlocked(listOf(place)) { submit() }
+                refuseIfHardBlocked(listOf(place), verb) { submit() }
             } else {
                 submit()
             }
         }
-        val verb = if (snap.move) R.string.action_move else R.string.action_copy
         AlertDialog.Builder(this)
             .setTitle(verb)
             .setMessage(transferMessage(snap.entries, place))

@@ -176,16 +176,22 @@ impl CredentialProvider for NetPlaces {
         match &place.root {
             // SMB always logs in with a password; a key file is meaningless
             // there and a missing password is a typed auth error, never a
-            // guess at guest access.
-            RootSpec::Smb { user, .. } => {
+            // guess at guest access.  `smb-rs` has no separate domain
+            // parameter: NTLM reads `DOMAIN\user` from the user name, so the
+            // domain rides along there.
+            RootSpec::Smb { user, domain, .. } => {
                 let Some(password) = place.secret.clone() else {
                     return Err(FsError::with_message(
                         FsErrorKind::AuthFailed,
                         "no password is configured for this SMB place",
                     ));
                 };
+                let username = match domain {
+                    Some(d) if !d.trim().is_empty() => format!("{}\\{}", d.trim(), user),
+                    _ => user.clone(),
+                };
                 Ok(Credentials {
-                    username: user.clone(),
+                    username,
                     secret: Secret::Password(password),
                 })
             }
@@ -624,7 +630,7 @@ mod tests {
             }
         );
         let c = places.credentials(&root).unwrap();
-        assert_eq!(c.username, "alice");
+        assert_eq!(c.username, "WORKGROUP\\alice", "the domain rides in the user name");
         assert!(matches!(c.secret, Secret::Password(_)));
         assert!(!format!("{:?}", c.secret).contains("test-secret"));
         assert!(!format!("{:?}", places.for_root(&root).unwrap()).contains("test-secret"));
@@ -699,6 +705,35 @@ mod tests {
         places.disconnect(8).unwrap();
         assert!(places.forget(8));
         assert!(places.spec(8).is_err());
+    }
+
+    #[test]
+    fn an_smb_domain_rides_along_in_the_login_name() {
+        // smb-rs has no domain parameter: NTLM takes it in the user name.
+        let places = NetPlaces::new();
+        places
+            .configure(
+                11,
+                "smb://WORKGROUP\\alice@nas:445",
+                None,
+                None,
+                None,
+                Some("test-secret"),
+            )
+            .unwrap();
+        let c = places.credentials(&places.spec(11).unwrap()).unwrap();
+        assert_eq!(c.username, "WORKGROUP\\alice");
+        assert!(matches!(c.secret, Secret::Password(_)));
+        assert!(!format!("{:?}", c).contains("test-secret"));
+
+        // No domain keeps the bare user, as before.
+        places
+            .configure(12, "smb://bob@nas2:445", None, None, None, Some("test-secret"))
+            .unwrap();
+        let c = places.credentials(&places.spec(12).unwrap()).unwrap();
+        assert_eq!(c.username, "bob");
+        assert!(matches!(c.secret, Secret::Password(_)));
+        assert!(!format!("{:?}", c).contains("test-secret"));
     }
 
     #[test]

@@ -159,6 +159,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         Transfers.addListener(this)
         NetSession.addListener(this)
         if (!isPicker()) NetSession.warmUp()
+        // A paste job can finish and be evicted while this screen is stopped;
+        // then no replay can match it, so drop a marker whose job is gone.
+        FileClipboard.releaseStalePaste { Transfers.find(it)?.isActive == true }
         updatePasteVisibility()
     }
 
@@ -338,12 +341,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         source.jobSourcesAsync(targets) { sources ->
             if (sources == null) return@jobSourcesAsync
             FileClipboard.put(targets, sources, move)
-            toast(
-                getString(
-                    if (move) R.string.clipboard_cut else R.string.clipboard_copied,
-                    targets.size,
-                )
-            )
+            val count = if (move) R.plurals.clipboard_cut else R.plurals.clipboard_copied
+            toast(resources.getQuantityString(count, targets.size, targets.size))
             source.clearSelection()
             updatePasteVisibility()
         }
@@ -685,7 +684,12 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         if (FileClipboard.hasPendingPaste()) {
             toast(getString(R.string.clipboard_paste_busy)); return
         }
-        val snap = FileClipboard.snapshot() ?: return
+        val snap = FileClipboard.snapshot()
+        if (snap == null) {
+            // Nothing to paste: make sure the item is not left showing.
+            updatePasteVisibility()
+            return
+        }
         val place = dest.currentLocation()
         if (snap.move && FileClipboard.allLiveIn(place.path)) {
             toast(getString(R.string.clipboard_already_here)); return

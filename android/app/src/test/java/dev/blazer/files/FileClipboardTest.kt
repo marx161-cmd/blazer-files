@@ -92,6 +92,27 @@ class FileClipboardTest {
         assertFalse(FileClipboard.hasPendingPaste())
     }
 
+    @Test fun releaseStalePaste_clears_a_finished_job() {
+        val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.markPasteSubmitted(13L, g)
+        assertTrue(FileClipboard.releaseStalePaste { false })
+        assertFalse(FileClipboard.hasPendingPaste())
+        // The cut itself is untouched: only the pending marker is dropped.
+        assertNotNull(FileClipboard.snapshot())
+    }
+
+    @Test fun releaseStalePaste_keeps_a_live_job() {
+        val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.markPasteSubmitted(13L, g)
+        assertFalse(FileClipboard.releaseStalePaste { true })
+        assertTrue(FileClipboard.hasPendingPaste())
+    }
+
+    @Test fun releaseStalePaste_ignores_an_idle_slot() {
+        assertFalse(FileClipboard.releaseStalePaste { false })
+        assertFalse(FileClipboard.hasPendingPaste())
+    }
+
     @Test fun hasPendingPaste_tracks_a_submitted_paste() {
         assertFalse(FileClipboard.hasPendingPaste())
         val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)

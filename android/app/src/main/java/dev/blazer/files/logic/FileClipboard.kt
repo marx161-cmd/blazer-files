@@ -73,6 +73,22 @@ object FileClipboard {
     fun hasPendingPaste(): Boolean = pendingJobId != 0L
 
     /**
+     * Drops a pending paste whose job no longer exists or is no longer active.
+     *
+     * The finish is normally seen by walking `Transfers.allJobs()`, but a
+     * terminal job is evicted shortly after it ends — including while this
+     * activity was stopped and not listening — so a marker could otherwise
+     * wedge Paste until the process dies.
+     */
+    @Synchronized
+    fun releaseStalePaste(isLive: (Long) -> Boolean): Boolean {
+        if (pendingJobId == 0L || isLive(pendingJobId)) return false
+        pendingJobId = 0
+        pendingGeneration = 0
+        return true
+    }
+
+    /**
      * A job reached a terminal state.  Only the job a paste was submitted as
      * matters: `DONE` clears the *cut* it came from — a copy stays on the
      * clipboard so it can be pasted again — and a failure or cancellation

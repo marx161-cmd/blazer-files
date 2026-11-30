@@ -378,10 +378,12 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     val location = source.currentLocation()
                     val path = location.child(name.toByteArray(Charsets.UTF_8))
                     refuseIfHardBlocked(listOf(path)) {
+                        // The second argument is the native target: the NEW
+                        // entry's own location, never its parent directory.
                         val job = if (directory) {
-                            Transfers.mkdir(this, location.toBridge(), path.path)
+                            Transfers.mkdir(this, path.toBridge(), path.path)
                         } else {
-                            Transfers.createFile(this, location.toBridge(), path.path)
+                            Transfers.createFile(this, path.toBridge(), path.path)
                         }
                         if (job <= 0) toast(Core.lastError()) else showProgress()
                     }

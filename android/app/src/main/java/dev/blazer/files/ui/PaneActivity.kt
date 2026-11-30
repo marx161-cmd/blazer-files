@@ -27,6 +27,7 @@ import dev.blazer.files.Core
 import dev.blazer.files.Format
 import dev.blazer.files.R
 import dev.blazer.files.logic.Answers
+import dev.blazer.files.logic.EntryNames
 import dev.blazer.files.logic.GlassPalette
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.NetStates
@@ -335,13 +336,35 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         confirmTransfer(source, destPane, targets, destPane.currentLocation(), move)
     }
 
+    /**
+     * The New button: in a picker it keeps its one old meaning (a folder, only
+     * when the pick allows one); elsewhere it first asks which kind of entry.
+     */
     override fun onNewFolderRequested(source: PaneFragment) {
-        if (isPicker() && !pickerAllowsNewFolder()) return
+        if (isPicker()) {
+            if (!pickerAllowsNewFolder()) return
+            promptNewEntry(source, directory = true)
+            return
+        }
+        val items = arrayOf(
+            getString(R.string.action_new_folder),
+            getString(R.string.action_new_file),
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.action_new)
+            .setItems(items) { _, which -> promptNewEntry(source, directory = which == 0) }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    /** Asks for one name and starts the mkdir / create-file job for it. */
+    private fun promptNewEntry(source: PaneFragment, directory: Boolean) {
+        val titleRes = if (directory) R.string.action_new_folder else R.string.action_new_file
         val input = EditText(this)
-        input.hint = getString(R.string.action_new_folder)
+        input.hint = getString(titleRes)
         input.setSingleLine(true)
         val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.action_new_folder)
+            .setTitle(titleRes)
             .setView(input)
             .setPositiveButton(R.string.action_ok, null)
             .setNegativeButton(R.string.action_cancel, null)
@@ -349,13 +372,17 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val name = input.text.toString().trim()
-                if (name.isEmpty() || name.contains('/') || name == "." || name == "..") {
+                if (!EntryNames.isValid(name)) {
                     input.error = getString(R.string.error_generic)
                 } else {
                     val location = source.currentLocation()
-                    val path = location.child(name.toByteArray())
+                    val path = location.child(name.toByteArray(Charsets.UTF_8))
                     refuseIfHardBlocked(listOf(path)) {
-                        val job = Transfers.mkdir(this, location.toBridge(), path.path)
+                        val job = if (directory) {
+                            Transfers.mkdir(this, location.toBridge(), path.path)
+                        } else {
+                            Transfers.createFile(this, location.toBridge(), path.path)
+                        }
                         if (job <= 0) toast(Core.lastError()) else showProgress()
                     }
                     dialog.dismiss()

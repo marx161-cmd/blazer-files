@@ -258,7 +258,7 @@ Expected: FAIL — unresolved reference `EntryNames`.
 
 In `PaneActivity`:
 - `onNewFolderRequested(source)`: if `isPicker()`, keep today's behaviour (`pickerAllowsNewFolder()` gate → prompt for a folder). Otherwise show an `AlertDialog` titled `R.string.action_new` with two items (`action_new_folder`, `action_new_file`) and call `promptNewEntry(source, directory = which == 0)`.
-- Extract the existing dialog into `private fun promptNewEntry(source: PaneFragment, directory: Boolean)`: title and hint are `action_new_folder`/`action_new_file`; on positive, trim, `EntryNames.isValid` → error or continue; `location.child(name.toByteArray(Charsets.UTF_8))`; `refuseIfHardBlocked(listOf(path))`; inside, `Transfers.mkdir(...)` or `Transfers.createFile(...)` (same `showProgress()` / `Core.lastError()` handling as today); `dialog.dismiss()`.
+- Extract the existing dialog into `private fun promptNewEntry(source: PaneFragment, directory: Boolean)`: title and hint are `action_new_folder`/`action_new_file`; on positive, trim, `EntryNames.isValid` → error or continue; `val path = location.child(name.toByteArray(Charsets.UTF_8))`; `refuseIfHardBlocked(listOf(path))`; inside, `Transfers.mkdir(this, path.toBridge(), path.path)` or `Transfers.createFile(this, path.toBridge(), path.path)` — the bridge target is the **new entry**, never `location.toBridge()` (that would target the parent folder); same `showProgress()` / `Core.lastError()` handling as today; `dialog.dismiss()`.
 
 - [ ] **Step 4: Run the tests and build**
 

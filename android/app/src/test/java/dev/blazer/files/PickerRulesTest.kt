@@ -7,6 +7,7 @@ import dev.blazer.files.logic.Proto
 import dev.blazer.files.logic.ProviderTrust
 import dev.blazer.files.provider.DocIds
 import dev.blazer.files.provider.DocUri
+import dev.blazer.files.provider.DocumentOps
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -343,5 +344,58 @@ class PickerRulesTest {
         // initial URI can never navigate above the root.
         assertNull(DocUri.netPathOf(place, bytes("/abs")))
         assertNull("a place without a provider root has no path", DocUri.netPathOf(smb(""), ByteArray(0)))
+    }
+
+    /**
+     * The pane names a place for a path only while that path is inside the
+     * place's **provider root** — the rule the question "is this folder in
+     * comrade?" must use.  A place's start folder is not a prefix (SMB's is
+     * share-relative), and guessing a place hands out a valid id for the wrong
+     * server's file.
+     */
+    @Test
+    fun aPathAboveTheProviderRootIsNotInThePlace() {
+        val sfp = NetPlaces.COMRADE
+        // SFTP is rooted at `/`: every absolute path is inside it.
+        assertTrue(DocUri.netContains(sfp, bytes("/")))
+        assertTrue(DocUri.netContains(sfp, bytes("/home")))
+        assertTrue(DocUri.netContains(sfp, bytes("/home/comrade/x")))
+        // ... but only absolute, canonical paths.
+        assertFalse(DocUri.netContains(sfp, bytes("home/comrade")))
+        assertFalse(DocUri.netContains(sfp, bytes("/home/../etc")))
+
+        val nas = smb("ddrxt4")
+        assertTrue(DocUri.netContains(nas, bytes("/ddrxt4")))
+        assertTrue(DocUri.netContains(nas, bytes("/ddrxt4/media/x")))
+        assertFalse("the server root is not the share", DocUri.netContains(nas, bytes("/")))
+        assertFalse("a sibling share", DocUri.netContains(nas, bytes("/ddrxt42")))
+        assertFalse(DocUri.netContains(nas, bytes("/ddrxt42/x")))
+        // A place with no provider root contains nothing.
+        assertFalse(DocUri.netContains(smb(""), bytes("/")))
+    }
+
+    /**
+     * The picker's New button (§fix round 1): a folder and a file are one rule,
+     * and it is the provider root's create flag — the folder dialog used to
+     * bypass the create gate and `mkdir` on the server.
+     */
+    @Test
+    fun aNewEntryIsOfferedOnlyWhereTheRootAdvertisesCreate() {
+        val place = NetPlaces.COMRADE
+        publish(place)
+        assertFalse("a new folder inside a place", DocUri.netCreateAllowed(place))
+        assertFalse("a new file inside a place", DocUri.netCreateAllowed(place))
+        // The rule is the flag's arithmetic, not a picker-local choice, so task 6
+        // flipping the flag flips this guard with it.
+        assertFalse(DocumentOps.rootSupportsCreate(0))
+        assertFalse(DocumentOps.rootSupportsCreate(DocumentOps.ROOT_FLAG_LOCAL_ONLY))
+        assertTrue(DocumentOps.rootSupportsCreate(DocumentOps.ROOT_FLAG_SUPPORTS_CREATE))
+        assertTrue(
+            DocumentOps.rootSupportsCreate(
+                DocumentOps.ROOT_FLAG_LOCAL_ONLY or DocumentOps.ROOT_FLAG_SUPPORTS_CREATE
+            )
+        )
+        // A local root still advertises create: the guard is a place rule only.
+        assertTrue(DocumentOps.rootSupportsCreate(DocumentOps.rootFlags(DocIds.Kind.LOCAL)))
     }
 }

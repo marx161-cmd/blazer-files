@@ -36,6 +36,7 @@ import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceStore
 import dev.blazer.files.logic.SelectionEntry
+import dev.blazer.files.provider.DocUri
 import dev.blazer.files.ui.holo.HoloMode
 import dev.blazer.files.wire.JobSnapshot
 import dev.blazer.files.wire.PropertiesRecord
@@ -353,10 +354,15 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     /**
      * The New button: in a picker it keeps its one old meaning (a folder, only
      * when the pick allows one); elsewhere it first asks which kind of entry.
+     *
+     * A network place is read-only until the write path exists (task 6), so both
+     * kinds are refused there — see [refuseNewEntryInPlace], which also guards the
+     * job submission itself.
      */
     override fun onNewFolderRequested(source: PaneFragment) {
         if (isPicker()) {
             if (!pickerAllowsNewFolder()) return
+            if (refuseNewEntryInPlace(source)) return
             promptNewEntry(source, directory = true)
             return
         }
@@ -369,6 +375,25 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .setItems(items) { _, which -> promptNewEntry(source, directory = which == 0) }
             .setNegativeButton(R.string.action_cancel, null)
             .show()
+    }
+
+    /**
+     * True (and told) when a new entry may not be made where [source] stands.
+     *
+     * The picker's New button used to bypass the create gate: `mkdir` on a
+     * network location is a real directory on the server, and a place has no
+     * provider root that advertises create until task 6.  The test is the
+     * location's kind (a place path can look exactly like a local one) plus the
+     * place's published create flag, asked at the point the job would be
+     * submitted — so a folder and a file cannot diverge, and no dialog is the only
+     * guard.
+     */
+    private fun refuseNewEntryInPlace(source: PaneFragment): Boolean {
+        if (source.currentLocation().kind != Core.KIND_NET) return false
+        val place = source.currentPlace()
+        if (place != null && DocUri.netCreateAllowed(place)) return false
+        toast(getString(R.string.error_generic))
+        return true
     }
 
     /** Asks for one name and starts the mkdir / create-file job for it. */
@@ -388,6 +413,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 val name = input.text.toString().trim()
                 if (!EntryNames.isValid(name)) {
                     input.error = getString(R.string.error_generic)
+                } else if (refuseNewEntryInPlace(source)) {
+                    // The place became read-only under us (or this dialog was
+                    // opened before the check): nothing is submitted.
+                    dialog.dismiss()
                 } else {
                     val location = source.currentLocation()
                     val path = location.child(name.toByteArray(Charsets.UTF_8))

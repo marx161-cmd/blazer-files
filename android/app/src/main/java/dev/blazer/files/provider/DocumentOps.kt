@@ -277,15 +277,24 @@ internal object DocumentOps {
     }
 
     /**
+     * True when a root's published flags say "create inside me works".
+     *
+     * The one arithmetic both the picker's create path and the New button use,
+     * so a place is never treated as writable in one place and read-only in
+     * another.
+     */
+    fun rootSupportsCreate(flags: Int): Boolean = flags and ROOT_FLAG_SUPPORTS_CREATE != 0
+
+    /**
      * True when a network root's published flags say "create inside me works".
      *
-     * The picker offers a Create in a place only when this answers true, so the
-     * flag stays the single statement of what the write path can serve: it is
-     * `false` for `rootFlags(NETWORK) = 0` today and turns true by itself when
-     * task 6 advertises create for a transport that passed its round-trip.
+     * The picker offers a Create (and a New folder/file) in a place only when
+     * this answers true, so the flag stays the single statement of what the write
+     * path can serve: it is `false` for `rootFlags(NETWORK) = 0` today and turns
+     * true by itself when task 6 advertises create for a transport that passed
+     * its round-trip.
      */
-    fun netRootSupportsCreate(): Boolean =
-        rootFlags(DocIds.Kind.NETWORK) and ROOT_FLAG_SUPPORTS_CREATE != 0
+    fun netRootSupportsCreate(): Boolean = rootSupportsCreate(rootFlags(DocIds.Kind.NETWORK))
 
     private const val SLASH: Byte = '/'.code.toByte()
 }

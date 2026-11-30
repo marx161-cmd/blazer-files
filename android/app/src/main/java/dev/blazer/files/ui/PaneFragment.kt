@@ -37,6 +37,7 @@ import dev.blazer.files.logic.PathRules
 import dev.blazer.files.logic.Selection
 import dev.blazer.files.logic.SelectionEntry
 import dev.blazer.files.logic.TreeBuilder
+import dev.blazer.files.provider.DocUri
 import dev.blazer.files.wire.BytesKey
 import dev.blazer.files.wire.ListingModel
 import dev.blazer.files.wire.PropertiesRecord
@@ -298,21 +299,28 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         sources = offered(localSources())
         // A pane restored inside a root folder must stay a root pane (R15).
         if (pendingKindRestore >= 0) {
-            // A picker restores a NET folder only into a place it still offers:
-            // its rows are filtered, and a NET kind for every path would list a
-            // place that is not on screen (review F2's rule, the restore path).
+            // A restored NET folder is attached to the place whose **provider
+            // root** contains it (longest root wins), and to none other: a place's
+            // start folder is not a prefix (SMB's is share-relative), and the old
+            // `?: places.firstOrNull()` handed an SMB folder to comrade — a valid
+            // id for the wrong server's file.
             val restoredPlace = if (pendingKindRestore == Core.KIND_NET) {
-                NetSession.places.firstOrNull { currentDir.startsWith(PathBytes.of(it.relativePath)) }
-                    ?: NetSession.places.firstOrNull()
+                placeContaining(currentDir)
             } else {
                 null
             }
             val offered = netPlaceIds
-            val blocked = offered != null && (restoredPlace == null || restoredPlace.id !in offered)
-            val kind = if (blocked) 0 else pendingKindRestore
+            val kind = when {
+                pendingKindRestore != Core.KIND_NET -> pendingKindRestore
+                // No place claims the folder: read it as LOCAL so it fails
+                // visibly instead of naming another place's document.
+                restoredPlace == null -> 0
+                offered != null && restoredPlace.id !in offered -> 0
+                else -> pendingKindRestore
+            }
             openedRootKind[currentRootFor(currentDir)] = kind
             // A restored network path may be above its start folder (`/home`),
-            // so pick the matching place as the net context in that case.
+            // so the place is carried as the net context, not re-derived.
             if (kind == Core.KIND_NET) netPlace = restoredPlace
             pendingKindRestore = -1
         }
@@ -395,17 +403,51 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     // ------------------------------------------------------------------
     // sources and tree
 
-    /** Which place a network root opens (the net context, else the longest root). */
+    /**
+     * Which place a network root opens (the net context, else the longest root).
+     *
+     * The net context is only this pane's place while the path is inside its
+     * **provider root**: above it (the server root of an SMB place) the place is
+     * not named, or a pick would address another folder of that server.
+     */
     private fun placeFor(path: PathBytes): Place? {
-        netPlace?.let { return it }
-        var best: RootItem? = null
-        for (root in sources) {
-            if (root.kind != Core.KIND_NET || root.placeId == null) continue
-            if (!path.startsWith(root.pathBytes)) continue
-            if (best == null || root.pathBytes.bytes.size > best!!.pathBytes.bytes.size) best = root
-        }
-        return best?.let { r -> NetSession.place(r.placeId) }
+        netPlace?.let { place -> return if (netRootContains(place, path)) place else null }
+        // Only a path the pane already reads as a network location may be
+        // resolved to a place by text: a local path can have the same bytes as a
+        // remote one (review F2), so the kind decides, never the spelling.
+        if (kindOf(path) != Core.KIND_NET) return null
+        return placeContaining(path)
     }
+
+    /**
+     * The place whose provider root contains [path], longest root first — an SMB
+     * share (`/ddrxt4`) beats an SFTP place rooted at `/`.  `null` when no
+     * offered place contains it, so a caller can never silently get "some
+     * place": the fallback used to be `places.firstOrNull()`, which attached an
+     * SMB folder to comrade.
+     */
+    private fun placeContaining(path: PathBytes): Place? {
+        var best: Place? = null
+        var bestLength = -1
+        for (place in offeredPlaces()) {
+            if (!netRootContains(place, path)) continue
+            val length = DocUri.netRootPathOf(place)?.size ?: 0
+            if (length > bestLength) {
+                best = place
+                bestLength = length
+            }
+        }
+        return best
+    }
+
+    /** The places whose root row this pane offers (a picker offers fewer). */
+    private fun offeredPlaces(): List<Place> = sources
+        .filter { it.kind == Core.KIND_NET && it.placeId != null }
+        .mapNotNull { NetSession.place(it.placeId!!) }
+
+    /** True when [path] is inside [place]'s provider root (segment-aware). */
+    private fun netRootContains(place: Place, path: PathBytes): Boolean =
+        DocUri.netContains(place, path.bytes)
 
     /**
      * The bridge bytes for one location.  A network place carries its SFTP spec

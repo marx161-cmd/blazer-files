@@ -147,6 +147,22 @@ object DocUri {
     fun netTreeDocumentIdAt(place: Place, path: ByteArray): String? = netDocumentIdAt(place, path)
 
     /**
+     * True when [path] is inside [place]'s provider root, segment-aware
+     * (`/ddrxt4` does not contain `/ddrxt42`, and an SMB place's share is not
+     * the server root).
+     *
+     * This is the rule the pane asks before it names a place for a path: a
+     * place's *start folder* is not a prefix (SMB's is share-relative), and
+     * attaching a folder to the wrong place hands out a valid id for another
+     * server's file.
+     */
+    fun netContains(place: Place, path: ByteArray): Boolean {
+        val root = netRootPathOf(place) ?: return false
+        val canonical = PathRules.canonicalizeBytes(path) ?: return false
+        return isPrefix(root, canonical)
+    }
+
+    /**
      * The absolute remote path of [rel] inside [place] — the inverse of
      * [netDocumentIdAt], used for `EXTRA_INITIAL_URI` (`net<id>:<rel>`).
      *

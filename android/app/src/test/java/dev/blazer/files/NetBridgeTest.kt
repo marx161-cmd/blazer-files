@@ -25,6 +25,7 @@ class NetBridgeTest {
         ctx: Long,
         id: Int = 7,
         spec: String = "sftp://test@127.0.0.1:1",
+        secret: ByteArray? = null,
     ): Boolean {
         val rc = NativeBridge.nativeNetPlaceSet(
             ctx,
@@ -32,6 +33,7 @@ class NetBridgeTest {
             spec.toByteArray(),
             "/nonexistent/id_ed25519".toByteArray(),
             "/nonexistent/known_hosts".toByteArray(),
+            secret,
         )
         return rc == 0
     }
@@ -53,19 +55,35 @@ class NetBridgeTest {
     }
 
     @Test
-    fun aBadSpecIsATypedError() {
+    fun aForeignSchemeIsATypedErrorAndSmbIsAPlace() {
         HostTestSupport.requireLibrary()
         val ctx = HostTestSupport.context()
         try {
             val rc = NativeBridge.nativeNetPlaceSet(
                 ctx,
                 9,
-                "smb://u@h".toByteArray(),
+                "ftp://u@h".toByteArray(),
                 ByteArray(0),
                 ByteArray(0),
+                null,
             )
-            assertTrue("smb must not be accepted as an sftp place", rc < 0)
+            assertTrue("only sftp:// and smb:// are places", rc < 0)
             assertEquals(12, NativeBridge.nativeLastErrorCode()) // not-supported
+            // Since the transports task an smb:// spec is a place, with its
+            // password handed over separately (a literal fake here).
+            assertEquals(
+                "smb place: ${NativeBridge.nativeLastError()}",
+                0,
+                NativeBridge.nativeNetPlaceSet(
+                    ctx,
+                    10,
+                    "smb://WORKGROUP\\alice@nas:445".toByteArray(),
+                    null,
+                    "/nonexistent/known_hosts".toByteArray(),
+                    "test-secret".toByteArray(),
+                ),
+            )
+            assertEquals(0, NativeBridge.nativeNetPlaceClear(ctx, 10))
         } finally {
             NativeBridge.nativeContextFree(ctx)
         }
@@ -176,6 +194,7 @@ class NetBridgeTest {
                 "sftp://$user@127.0.0.1:22".toByteArray(),
                 key.absolutePath.toByteArray(),
                 known.absolutePath.toByteArray(),
+                null,
             )
             assertEquals("place: ${NativeBridge.nativeLastError()}", 0, rc)
             val location = PathBytes.netLocationOf("sftp://$user@127.0.0.1:22", PathBytes.of(home))

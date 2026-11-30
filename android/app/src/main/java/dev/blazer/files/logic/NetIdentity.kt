@@ -13,7 +13,6 @@ object NetIdentity {
 
     const val TERMUX_HOME = "/data/data/com.termux/files/home"
     const val DEFAULT_KEY = "$TERMUX_HOME/.ssh/id_ed25519"
-    const val KNOWN_HOSTS = "$TERMUX_HOME/.ssh/known_hosts"
 
     data class Block(
         val patterns: List<String>,
@@ -112,7 +111,10 @@ object NetIdentity {
         )
     }
 
-    /** Where Termux keeps its known_hosts; reused so an already-trusted
-     *  desktop is not asked about again. */
-    fun knownHosts(home: String = TERMUX_HOME): String = "$home/.ssh/known_hosts"
+    /**
+     * Where the app keeps its host keys: its own files dir, so the accepted
+     * keys belong to this app (and to its backup) rather than to Termux's
+     * ssh.  Host keys stay checked; only the file moved.
+     */
+    fun knownHosts(appFiles: String): String = "$appFiles/known_hosts"
 }

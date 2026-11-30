@@ -41,6 +41,10 @@ object NetSession {
     private val registered = ConcurrentHashMap<Int, String>()
     private val listeners = CopyOnWriteArrayList<Listener>()
 
+    /** The app context [load] was given; its files dir holds known_hosts. */
+    @Volatile
+    private var context: Context? = null
+
     @Volatile
     private var warmed = false
 
@@ -76,6 +80,7 @@ object NetSession {
      * removed place's "connected (IP)" can never show up on another place.
      */
     fun load(context: Context) {
+        this.context = context.applicationContext
         val loaded = PlaceStore.places(context)
         places = loaded
         val ids = loaded.mapTo(HashSet()) { it.id }
@@ -94,23 +99,35 @@ object NetSession {
     /**
      * Register every place with the bridge once (idempotent per spec).  The
      * identity is resolved exactly as the phone's ssh would: the ssh_config
-     * block for the host, else `~/.ssh/id_ed25519`; the known_hosts file is
-     * Termux's, so an already-trusted desktop is not asked about again.
+     * block for the host, else `~/.ssh/id_ed25519`.  The spec is the host that
+     * last answered ([specFor]); known_hosts is the app's own file.
+     *
+     * A place's password comes from [PlaceStore] here and nowhere else: it is
+     * never part of a spec, a docId, a label or a log line.  A place *with* a
+     * secret is registered on every call — the editor can change the password
+     * without the spec changing, and a registration is a table insert, not a
+     * connection.
      */
     fun configure() {
+        val app = context ?: return
         val config = readSshConfig()
+        val knownHosts = NetIdentity.knownHosts(app.filesDir.absolutePath)
         for (place in places) {
-            val id = NetIdentity.resolve(place.host(), config)
-            val spec = place.spec()
-            if (registered[place.id] == spec) continue
+            val spec = specFor(place)
+            val secret = PlaceStore.secret(app, place.id)
+            if (secret == null && registered[place.id] == spec) continue
+            val id = NetIdentity.resolve(place.host(hostIndex(place)), config)
             val rc = NativeBridge.nativeNetPlaceSet(
                 Core.ctx,
                 place.id,
                 spec.toByteArray(Charsets.UTF_8),
                 id.identityFile.toByteArray(Charsets.UTF_8),
-                NetIdentity.knownHosts().toByteArray(Charsets.UTF_8),
+                knownHosts.toByteArray(Charsets.UTF_8),
+                secret?.toByteArray(Charsets.UTF_8),
             )
-            if (rc == 0) registered[place.id] = spec
+            if (rc == 0) {
+                if (secret == null) registered[place.id] = spec else registered.remove(place.id)
+            }
         }
     }
 
@@ -191,13 +208,15 @@ object NetSession {
     private fun probe(place: Place, spec: String, hostIndex: Int): Boolean {
         val probeId = if (hostIndex == 0) place.id else 1000 + place.id
         if (hostIndex != 0) {
+            val app = context ?: return false
             val rc = NativeBridge.nativeNetPlaceSet(
                 Core.ctx,
                 probeId,
                 spec.toByteArray(Charsets.UTF_8),
                 NetIdentity.resolve(place.host(hostIndex), readSshConfig()).identityFile
                     .toByteArray(Charsets.UTF_8),
-                NetIdentity.knownHosts().toByteArray(Charsets.UTF_8),
+                NetIdentity.knownHosts(app.filesDir.absolutePath).toByteArray(Charsets.UTF_8),
+                PlaceStore.secret(app, place.id)?.toByteArray(Charsets.UTF_8),
             )
             if (rc != 0) return false
         }

@@ -778,6 +778,7 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeNetPlaceSet(
     spec: jbyteArray,
     identity: jbyteArray,
     known_hosts: jbyteArray,
+    secret: jbyteArray,
 ) -> jint {
     jguard(-22, || {
         let Some(spec) = read_byte_array(&env, spec) else {
@@ -785,6 +786,7 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeNetPlaceSet(
         };
         let identity = read_byte_array(&env, identity).unwrap_or_default();
         let known = read_byte_array(&env, known_hosts).unwrap_or_default();
+        let secret = read_byte_array(&env, secret).unwrap_or_default();
         blazer_net_place_set(
             ctx as *mut Ctx,
             id as u32,
@@ -794,6 +796,8 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeNetPlaceSet(
             identity.len(),
             known.as_ptr(),
             known.len(),
+            secret.as_ptr(),
+            secret.len(),
         )
     })
 }

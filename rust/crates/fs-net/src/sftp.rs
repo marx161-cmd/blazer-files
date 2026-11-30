@@ -71,6 +71,46 @@ fn map_russh(err: russh::Error) -> FsError {
     }
 }
 
+/// One step of the SSH login sequence.  `none` is tried first: Tailscale SSH
+/// accepts it for the owner's user on the phone, so a place there needs no
+/// stored secret at all; a server that wants one simply refuses the attempt.
+enum AuthAttempt<'a> {
+    None,
+    Password(&'a str),
+    Key {
+        path: &'a Path,
+        passphrase: Option<&'a str>,
+    },
+}
+
+// Never printed with the secret in it: it can reach a log through a panic
+// message or a future `{:?}` site.
+impl std::fmt::Debug for AuthAttempt<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthAttempt::None => f.write_str("None"),
+            AuthAttempt::Password(_) => f.write_str("Password(<redacted>)"),
+            AuthAttempt::Key { path, passphrase } => f
+                .debug_struct("Key")
+                .field("path", path)
+                .field("passphrase", &passphrase.is_some())
+                .finish(),
+        }
+    }
+}
+
+/// The login order for a configured secret: `none` first, then the secret.
+fn auth_order(secret: &Secret) -> [AuthAttempt<'_>; 2] {
+    let configured = match secret {
+        Secret::Password(p) => AuthAttempt::Password(p),
+        Secret::KeyFile { path, passphrase } => AuthAttempt::Key {
+            path,
+            passphrase: passphrase.as_deref(),
+        },
+    };
+    [AuthAttempt::None, configured]
+}
+
 /// Whether a failure means the cached session is no longer usable.
 fn session_lost(err: &FsError) -> bool {
     match &err.kind {
@@ -467,49 +507,16 @@ impl SftpBackend {
             Err(e) => return Err(host_key_error(&state).unwrap_or_else(|| map_russh(e))),
         };
 
-        let auth = match creds.secret {
-            Secret::Password(p) => self
-                .runtime
-                .block_on(async {
-                    tokio::time::timeout(
-                        self.config.op_timeout,
-                        session.authenticate_password(username.clone(), p),
-                    )
-                    .await
-                })
-                .map_err(|_| FsError::with_message(FsErrorKind::Timeout, "SSH auth timed out"))?
-                .map_err(map_russh)?,
-            Secret::KeyFile { path, passphrase } => {
-                let key: russh::keys::PrivateKey =
-                    russh::keys::load_secret_key(&path, passphrase.as_deref()).map_err(|e| {
-                        FsError::with_message(FsErrorKind::AuthFailed, e.to_string())
-                    })?;
-                self.runtime
-                    .block_on(async {
-                        tokio::time::timeout(
-                            self.config.op_timeout,
-                            session.authenticate_publickey(
-                                username.clone(),
-                                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None),
-                            ),
-                        )
-                        .await
-                    })
-                    .map_err(|_| {
-                        FsError::with_message(FsErrorKind::Timeout, "SSH auth timed out")
-                    })?
-                    .map_err(map_russh)?
-            }
-        };
-        if !auth.success() {
-            // A failed handshake may be a host-key refusal.
+        let [none, configured] = auth_order(&creds.secret);
+        if self.authenticate_once(&mut session, &username, none).is_err() {
+            // A failed handshake may be a host-key refusal, which is not an
+            // auth-method problem and must surface as itself.
             if let Some(e) = host_key_error(&state) {
                 return Err(e);
             }
-            return Err(FsError::with_message(
-                FsErrorKind::AuthFailed,
-                "SSH authentication failed",
-            ));
+            // The configured method's error is what the user sees: the `none`
+            // attempt only reports that the server wanted a secret.
+            self.authenticate_once(&mut session, &username, configured)?;
         }
 
         let channel = self
@@ -559,6 +566,58 @@ impl SftpBackend {
             posix,
             posix_rename,
         })
+    }
+
+    /// Run one authentication method under the operation timeout.  `Err` means
+    /// this method did not log in (refusal, timeout, or a key that cannot be
+    /// read); the caller decides which error reaches the user.
+    fn authenticate_once(
+        &self,
+        session: &mut russh::client::Handle<HostKeyHandler>,
+        username: &str,
+        attempt: AuthAttempt<'_>,
+    ) -> Result<(), FsError> {
+        let result = match attempt {
+            AuthAttempt::None => self.runtime.block_on(async {
+                tokio::time::timeout(
+                    self.config.op_timeout,
+                    session.authenticate_none(username.to_string()),
+                )
+                .await
+            }),
+            AuthAttempt::Password(password) => self.runtime.block_on(async {
+                tokio::time::timeout(
+                    self.config.op_timeout,
+                    session.authenticate_password(username.to_string(), password.to_string()),
+                )
+                .await
+            }),
+            AuthAttempt::Key { path, passphrase } => {
+                let key: russh::keys::PrivateKey = russh::keys::load_secret_key(path, passphrase)
+                    .map_err(|e| {
+                        FsError::with_message(FsErrorKind::AuthFailed, e.to_string())
+                    })?;
+                let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None);
+                self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        self.config.op_timeout,
+                        session.authenticate_publickey(username.to_string(), key),
+                    )
+                    .await
+                })
+            }
+        };
+        let auth = result
+            .map_err(|_| FsError::with_message(FsErrorKind::Timeout, "SSH auth timed out"))?
+            .map_err(map_russh)?;
+        if auth.success() {
+            Ok(())
+        } else {
+            Err(FsError::with_message(
+                FsErrorKind::AuthFailed,
+                "SSH authentication failed",
+            ))
+        }
     }
 
     fn open_raw(
@@ -1701,6 +1760,42 @@ mod tests {
             crate::known_hosts::check_text(&text, "example.com", 2222, &key),
             crate::known_hosts::Verdict::Known
         );
+    }
+
+    #[test]
+    fn the_login_order_tries_none_before_the_configured_secret() {
+        // A server that accepts `none` (Tailscale SSH for the owner's user)
+        // must be logged into without a secret; a server that wants one simply
+        // refuses the first attempt.
+        let password = Secret::Password("test-secret".into());
+        let order = auth_order(&password);
+        assert_eq!(order.len(), 2);
+        assert!(matches!(order[0], AuthAttempt::None));
+        assert!(matches!(order[1], AuthAttempt::Password(p) if p == "test-secret"));
+
+        let key = Secret::KeyFile {
+            path: PathBuf::from("/home/u/.ssh/id_ed25519"),
+            passphrase: None,
+        };
+        let order = auth_order(&key);
+        assert!(matches!(order[0], AuthAttempt::None));
+        assert!(matches!(
+            order[1],
+            AuthAttempt::Key { path, passphrase: None }
+                if path == Path::new("/home/u/.ssh/id_ed25519")
+        ));
+
+        let key = Secret::KeyFile {
+            path: PathBuf::from("/k"),
+            passphrase: Some("test-passphrase".into()),
+        };
+        let order = auth_order(&key);
+        assert!(matches!(
+            order[1],
+            AuthAttempt::Key { passphrase: Some(p), .. } if p == "test-passphrase"
+        ));
+        // Nothing prints a secret, even through the attempt record.
+        assert!(!format!("{:?}", order[1]).contains("test-passphrase"));
     }
 
     #[test]

@@ -24,13 +24,16 @@ object NativeBridge {
     /** The typed error code behind [nativeLastError] (see logic/NetStates). */
     external fun nativeLastErrorCode(): Int
 
-    // network places (SFTP); all of these are off the main thread
+    // network places (SFTP and SMB); all of these are off the main thread.
+    // `secret` is a password, or null when the place has none; it is never
+    // logged and never part of `spec`.
     external fun nativeNetPlaceSet(
         ctx: Long,
         id: Int,
         spec: ByteArray,
         identity: ByteArray?,
         knownHosts: ByteArray?,
+        secret: ByteArray?,
     ): Int
     external fun nativeNetPlaceClear(ctx: Long, id: Int): Int
     external fun nativeNetProbe(ctx: Long, id: Int, timeoutMs: Long): Int

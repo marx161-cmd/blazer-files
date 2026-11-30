@@ -1,13 +1,15 @@
-//! Network places for the bridge (SFTP through `fs-net`).
+//! Network places for the bridge (SFTP and SMB through `fs-net`).
 //!
 //! This module is additive: the local and root backends are untouched.  A
-//! "place" is a number the app chooses (stable for the life of the app) plus an
-//! SFTP root spec (`sftp://user@host:port`), the private-key file the app can
-//! read (Termux's own identity), and the known_hosts file to check against.
+//! "place" is a number the app chooses (stable for the life of the app) plus a
+//! root spec (`sftp://user@host:port` or `smb://[domain\]user@host:port`), the
+//! private-key file the app can read (Termux's own identity), the known_hosts
+//! file to check against, and - for a place that needs one - a password.
 //!
 //! Two things are deliberately *not* here:
-//! - key material never enters this crate's error text or any buffer; the
-//!   identity is a path, and fs-net's `Secret::KeyFile` is what reads it;
+//! - a secret never enters this crate's error text or any buffer, and
+//!   `Place`'s `Debug` only says whether it holds one; `fs-net`'s
+//!   `Secret::KeyFile`/`Secret::Password` is what reads it;
 //! - no host-key decision is made on the app's behalf: `accept` only takes an
 //!   *unknown* key, `replace` only a *changed* one (fs-net enforces both).
 
@@ -16,13 +18,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use fs_backend::{Backend, Registry};
-use fs_net::{Credentials, CredentialProvider, NetConfig, Secret, SftpBackend};
+use fs_net::{Credentials, CredentialProvider, NetConfig, Secret, SftpBackend, SmbBackend};
 use fs_types::{FsError, FsErrorKind, RootSpec};
 
 /// Timeouts chosen for a Tailscale link: a handshake that takes longer than this
 /// is refused instead of parking a pane.  Operations get the fs-net default.
 pub const NET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub const NET_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Default port when a spec names none: SMB on 445 (SFTP's default 22 lives in
+/// `parse_sftp_spec`).
+const SMB_PORT: u16 = 445;
 
 /// What the app told us about one place.
 #[derive(Clone)]
@@ -31,6 +37,8 @@ struct Place {
     identity: Option<PathBuf>,
     passphrase: Option<String>,
     known_hosts: Option<PathBuf>,
+    /// A password (SMB, or an SFTP place that stores one).  Never printed.
+    secret: Option<String>,
 }
 
 impl std::fmt::Debug for Place {
@@ -40,19 +48,24 @@ impl std::fmt::Debug for Place {
             .field("identity", &self.identity)
             .field("passphrase", &self.passphrase.is_some())
             .field("known_hosts", &self.known_hosts)
+            .field("secret", &self.secret.is_some())
             .finish()
     }
 }
 
-/// The place table.  Shared with the SFTP factory and the credential provider,
-/// so a place added after the context exists is visible to both immediately.
+/// The place table.  Shared with the backend factories and the credential
+/// provider, so a place added after the context exists is visible to both
+/// immediately.
 #[derive(Default)]
 pub struct NetPlaces {
     by_id: RwLock<HashMap<u32, Place>>,
-    /// Live backend per root, so `pending_host_offer` / accept / replace can
-    /// reach the instance that just failed a handshake.  Weak: the registry
+    /// Live SFTP backend per root, so `pending_host_offer` / accept / replace
+    /// can reach the instance that just failed a handshake.  Weak: the registry
     /// owns it; a place removed or evicted simply forgets it.
     backends: Mutex<HashMap<RootSpec, Weak<SftpBackend>>>,
+    /// Live SMB backends, kept only so `disconnect` can drop a cached client.
+    /// SMB has no host-key flow.
+    smb_backends: Mutex<HashMap<RootSpec, Weak<SmbBackend>>>,
 }
 
 impl NetPlaces {
@@ -76,6 +89,10 @@ impl NetPlaces {
             .remove(&id);
         if let Some(p) = &removed {
             self.backends
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&p.root);
+            self.smb_backends
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&p.root);
@@ -131,6 +148,21 @@ impl NetPlaces {
         registry.get(root)?;
         self.backend(root)
     }
+
+    fn note_smb_backend(&self, root: &RootSpec, backend: &Arc<SmbBackend>) {
+        self.smb_backends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(root.clone(), Arc::downgrade(backend));
+    }
+
+    fn smb_backend(&self, root: &RootSpec) -> Option<Arc<SmbBackend>> {
+        self.smb_backends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(root)
+            .and_then(|w| w.upgrade())
+    }
 }
 
 impl CredentialProvider for NetPlaces {
@@ -141,33 +173,122 @@ impl CredentialProvider for NetPlaces {
                 "no network place is configured for this location",
             )
         })?;
-        let user = match &place.root {
-            RootSpec::Sftp { user, .. } => user.clone(),
-            _ => String::new(),
-        };
-        let Some(path) = place.identity.clone() else {
-            return Err(FsError::with_message(
+        match &place.root {
+            // SMB always logs in with a password; a key file is meaningless
+            // there and a missing password is a typed auth error, never a
+            // guess at guest access.
+            RootSpec::Smb { user, .. } => {
+                let Some(password) = place.secret.clone() else {
+                    return Err(FsError::with_message(
+                        FsErrorKind::AuthFailed,
+                        "no password is configured for this SMB place",
+                    ));
+                };
+                Ok(Credentials {
+                    username: user.clone(),
+                    secret: Secret::Password(password),
+                })
+            }
+            // SFTP: `none` is tried first by fs-net; a stored password is the
+            // fallback, otherwise the identity key.
+            RootSpec::Sftp { user, .. } => {
+                if let Some(password) = place.secret.clone() {
+                    return Ok(Credentials {
+                        username: user.clone(),
+                        secret: Secret::Password(password),
+                    });
+                }
+                let Some(path) = place.identity.clone() else {
+                    return Err(FsError::with_message(
+                        FsErrorKind::AuthFailed,
+                        "no SSH identity is configured for this place",
+                    ));
+                };
+                Ok(Credentials {
+                    username: user.clone(),
+                    secret: Secret::KeyFile {
+                        path,
+                        passphrase: place.passphrase.clone(),
+                    },
+                })
+            }
+            _ => Err(FsError::with_message(
                 FsErrorKind::AuthFailed,
-                "no SSH identity is configured for this place",
-            ));
-        };
-        Ok(Credentials {
-            username: user,
-            secret: Secret::KeyFile {
-                path,
-                passphrase: place.passphrase.clone(),
-            },
-        })
+                "this place has no network credentials",
+            )),
+        }
     }
 
     fn known_hosts_path(&self) -> Option<PathBuf> {
-        // One known_hosts file for the context (Termux's own); places share it.
+        // One known_hosts file for the context (the app's own files dir);
+        // places share it.  Host keys stay checked against it.
         self.by_id
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .find_map(|p| p.known_hosts.clone())
     }
+}
+
+/// Parse a place spec: `sftp://user@host:port` or
+/// `smb://[domain\]user@host:port` (the scheme of each is also accepted
+/// without `://` for SFTP, as before).  IPv6 literals are not needed for this
+/// app and are refused instead of guessed.
+pub fn parse_net_spec(spec: &str) -> Result<RootSpec, FsError> {
+    let spec = spec.trim();
+    match spec.strip_prefix("smb://") {
+        Some(authority) => parse_smb_spec(authority),
+        None => parse_sftp_spec(spec),
+    }
+}
+
+/// `[domain\]user@host[:port]` behind `smb://`.  The domain is the Windows
+/// domain in front of the user, as MaterialFiles writes it; the start folder
+/// never belongs in the spec.
+pub fn parse_smb_spec(authority: &str) -> Result<RootSpec, FsError> {
+    let (user_part, hostport) = authority.split_once('@').ok_or_else(|| {
+        FsError::with_message(
+            FsErrorKind::InvalidName,
+            "an SMB place needs [domain\\]user@host:port",
+        )
+    })?;
+    let (domain, user) = match user_part.split_once('\\') {
+        Some((domain, user)) => (Some(domain.trim()), user.trim()),
+        None => (None, user_part.trim()),
+    };
+    if user.is_empty() {
+        return Err(FsError::with_message(
+            FsErrorKind::InvalidName,
+            "an SMB place needs a user name",
+        ));
+    }
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => {
+            let port: u16 = p.trim().parse().map_err(|_| {
+                FsError::with_message(FsErrorKind::InvalidName, "the SMB port is not a number")
+            })?;
+            (h.trim(), port)
+        }
+        None => (hostport.trim(), SMB_PORT),
+    };
+    if host.is_empty() || host.contains('/') || host.contains('\\') {
+        return Err(FsError::with_message(
+            FsErrorKind::InvalidName,
+            "an SMB place needs a host name",
+        ));
+    }
+    if port == 0 {
+        return Err(FsError::with_message(
+            FsErrorKind::InvalidName,
+            "the SMB port is not a number",
+        ));
+    }
+    Ok(RootSpec::Smb {
+        host: host.to_string(),
+        port,
+        user: user.to_string(),
+        domain: domain.filter(|d| !d.is_empty()).map(str::to_string),
+    })
 }
 
 /// Parse `sftp://user@host:port` (also accepts `user@host:port`).  IPv6
@@ -212,8 +333,9 @@ pub fn parse_sftp_spec(spec: &str) -> Result<RootSpec, FsError> {
 }
 
 impl NetPlaces {
-    /// Register or replace a place.  `passphrase` is optional; an empty byte
-    /// slice means "none".  None of these values are ever logged.
+    /// Register or replace a place.  `identity`, `passphrase`, `known_hosts`
+    /// and `secret` are optional.  None of these values are ever logged; the
+    /// secret is kept only to hand it to `fs-net` as a `Secret`.
     pub fn configure(
         &self,
         id: u32,
@@ -221,15 +343,17 @@ impl NetPlaces {
         identity: Option<&str>,
         passphrase: Option<&str>,
         known_hosts: Option<&str>,
+        secret: Option<&str>,
     ) -> Result<(), FsError> {
-        let root = parse_sftp_spec(spec)?;
+        let root = parse_net_spec(spec)?;
         self.set(
             id,
             Place {
                 root,
-                identity: identity.map(PathBuf::from),
-                passphrase: passphrase.map(str::to_string),
-                known_hosts: known_hosts.map(PathBuf::from),
+                identity: identity.filter(|s| !s.is_empty()).map(PathBuf::from),
+                passphrase: passphrase.filter(|s| !s.is_empty()).map(str::to_string),
+                known_hosts: known_hosts.filter(|s| !s.is_empty()).map(PathBuf::from),
+                secret: secret.filter(|s| !s.is_empty()).map(str::to_string),
             },
         );
         Ok(())
@@ -246,16 +370,36 @@ pub fn net_config() -> NetConfig {
     }
 }
 
-/// Register the SFTP factory.  Same shape as `fs_net::register_sftp`, plus the
-/// Weak that host-key calls need.
+/// Register the backend factories: SFTP (plus the Weak that host-key calls
+/// need) and SMB (password places).  Both read the same place table.
 pub fn register(registry: &Registry, places: Arc<NetPlaces>) {
     let config = net_config();
-    registry.register_factory("sftp", move |spec| {
-        let backend = Arc::new(
-            SftpBackend::new(spec.clone(), Arc::clone(&places) as Arc<dyn CredentialProvider>, config.clone())
+    {
+        let places = Arc::clone(&places);
+        let config = config.clone();
+        registry.register_factory("sftp", move |spec| {
+            let backend = Arc::new(
+                SftpBackend::new(
+                    spec.clone(),
+                    Arc::clone(&places) as Arc<dyn CredentialProvider>,
+                    config.clone(),
+                )
                 .ok()?,
+            );
+            places.note_backend(spec, &backend);
+            Some(backend as Arc<dyn Backend>)
+        });
+    }
+    registry.register_factory("smb", move |spec| {
+        let backend = Arc::new(
+            SmbBackend::new(
+                spec.clone(),
+                Arc::clone(&places) as Arc<dyn CredentialProvider>,
+                config.clone(),
+            )
+            .ok()?,
         );
-        places.note_backend(spec, &backend);
+        places.note_smb_backend(spec, &backend);
         Some(backend as Arc<dyn Backend>)
     });
 }
@@ -311,8 +455,17 @@ impl NetPlaces {
 
     pub fn disconnect(&self, id: u32) -> Result<(), FsError> {
         let root = self.spec(id)?;
-        if let Some(b) = self.backend(&root) {
-            b.disconnect();
+        match &root {
+            RootSpec::Smb { .. } => {
+                if let Some(b) = self.smb_backend(&root) {
+                    b.disconnect();
+                }
+            }
+            _ => {
+                if let Some(b) = self.backend(&root) {
+                    b.disconnect();
+                }
+            }
         }
         Ok(())
     }
@@ -351,7 +504,7 @@ pub fn decode_net_location(bytes: &[u8]) -> Result<fs_types::Location, FsError> 
     let spec = std::str::from_utf8(&bytes[2..2 + len]).map_err(|_| {
         FsError::with_message(FsErrorKind::InvalidName, "the place spec is not UTF-8")
     })?;
-    let root = parse_sftp_spec(spec)?;
+    let root = parse_net_spec(spec)?;
     Ok(fs_types::Location::new(
         root,
         fs_types::BPath::parse(&bytes[2 + len..])?,
@@ -414,6 +567,141 @@ mod tests {
     }
 
     #[test]
+    fn net_spec_parse_accepts_sftp_and_smb() {
+        assert_eq!(
+            parse_net_spec("sftp://comrade@h:22").unwrap(),
+            RootSpec::Sftp { host: "h".into(), port: 22, user: "comrade".into() }
+        );
+        assert_eq!(
+            parse_net_spec("smb://WORKGROUP\\alice@nas:445").unwrap(),
+            RootSpec::Smb {
+                host: "nas".into(),
+                port: 445,
+                user: "alice".into(),
+                domain: Some("WORKGROUP".into())
+            }
+        );
+        assert_eq!(
+            parse_net_spec("smb://bob@nas").unwrap(),
+            RootSpec::Smb {
+                host: "nas".into(),
+                port: 445,
+                user: "bob".into(),
+                domain: None
+            }
+        );
+        // Malformed input is refused, never guessed.
+        assert!(parse_net_spec("smb://nas").is_err(), "a name is not a user");
+        assert!(parse_net_spec("smb://u@").is_err(), "no host");
+        assert!(parse_net_spec("smb://u@h:notaport").is_err());
+        assert!(parse_net_spec("smb://u@h/sha re").is_err());
+        assert!(parse_net_spec("ftp://u@h:21").is_err());
+        assert!(parse_net_spec("sftp://nohostport").is_err());
+        assert!(parse_sftp_spec("smb://u@h").is_err(), "the SFTP branch stays SFTP");
+    }
+
+    #[test]
+    fn smb_places_use_a_password_and_refuse_without_one() {
+        let places = NetPlaces::new();
+        places
+            .configure(
+                2,
+                "smb://WORKGROUP\\alice@nas:445",
+                None,
+                None,
+                None,
+                Some("test-secret"),
+            )
+            .unwrap();
+        let root = places.spec(2).unwrap();
+        assert_eq!(
+            root,
+            RootSpec::Smb {
+                host: "nas".into(),
+                port: 445,
+                user: "alice".into(),
+                domain: Some("WORKGROUP".into())
+            }
+        );
+        let c = places.credentials(&root).unwrap();
+        assert_eq!(c.username, "alice");
+        assert!(matches!(c.secret, Secret::Password(_)));
+        assert!(!format!("{:?}", c.secret).contains("test-secret"));
+        assert!(!format!("{:?}", places.for_root(&root).unwrap()).contains("test-secret"));
+
+        // No stored password is an auth error, and the text never names one.
+        places
+            .configure(3, "smb://alice@nas", None, None, None, None)
+            .unwrap();
+        let root = places.spec(3).unwrap();
+        let err = places.credentials(&root).unwrap_err();
+        assert!(matches!(err.kind, FsErrorKind::AuthFailed), "{err}");
+        assert!(!err.to_string().contains("test-secret"));
+
+        // A key file is never handed to SMB: an identity is ignored there.
+        places
+            .configure(4, "smb://alice@nas4", Some("/home/u/.ssh/id_ed25519"), None, None, None)
+            .unwrap();
+        let root = places.spec(4).unwrap();
+        let err = places.credentials(&root).unwrap_err();
+        assert!(matches!(err.kind, FsErrorKind::AuthFailed), "{err}");
+    }
+
+    #[test]
+    fn an_sftp_place_with_a_stored_password_uses_it() {
+        let places = NetPlaces::new();
+        places
+            .configure(
+                5,
+                "sftp://comrade@h:22",
+                Some("/home/comrade/.ssh/id_ed25519"),
+                None,
+                Some("/files/known_hosts"),
+                Some("test-secret"),
+            )
+            .unwrap();
+        let root = places.spec(5).unwrap();
+        let c = places.credentials(&root).unwrap();
+        assert_eq!(c.username, "comrade");
+        assert!(matches!(c.secret, Secret::Password(_)));
+        assert!(!format!("{:?}", c.secret).contains("test-secret"));
+
+        // Without one it is the key file, as before.  (A distinct host: the
+        // place table resolves credentials by root, so two places with the
+        // same authority would share one answer.)
+        places
+            .configure(6, "sftp://comrade@h6:22", Some("/k"), None, None, None)
+            .unwrap();
+        let root = places.spec(6).unwrap();
+        assert!(matches!(
+            places.credentials(&root).unwrap().secret,
+            Secret::KeyFile { .. }
+        ));
+        // An SFTP place with neither is still refused.
+        places.configure(7, "sftp://comrade@h7:22", None, None, None, None).unwrap();
+        let root = places.spec(7).unwrap();
+        assert!(places.credentials(&root).is_err());
+    }
+
+    #[test]
+    fn a_smb_place_gets_an_smb_backend_and_no_host_key_flow() {
+        let registry = Registry::new();
+        let places = Arc::new(NetPlaces::new());
+        register(&registry, Arc::clone(&places));
+        places
+            .configure(8, "smb://alice@nas:445", None, None, None, Some("test-secret"))
+            .unwrap();
+        let root = places.spec(8).unwrap();
+        assert!(registry.get(&root).is_some(), "the smb factory must serve smb roots");
+        // SMB has no host-key decision; the SFTP-only calls stay typed errors.
+        assert!(places.accept_key(&registry, 8, "SHA256:x").is_err());
+        assert!(places.replace_key(&registry, 8, "SHA256:x").is_err());
+        places.disconnect(8).unwrap();
+        assert!(places.forget(8));
+        assert!(places.spec(8).is_err());
+    }
+
+    #[test]
     fn a_place_is_a_credential_source() {
         let places = NetPlaces::new();
         places
@@ -423,6 +711,7 @@ mod tests {
                 Some("/home/comrade/.ssh/id_ed25519"),
                 None,
                 Some("/home/comrade/.ssh/known_hosts"),
+                None,
             )
             .unwrap();
         let root = places.spec(1).unwrap();

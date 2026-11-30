@@ -109,9 +109,10 @@ class NetPlaceRulesTest {
         """.trimIndent()
         val resolved = NetIdentity.resolve("comrade.taile6163a.ts.net", config)
         assertEquals("/data/data/com.termux/files/home/.ssh/id_ed25519", resolved.identityFile)
+        // Host keys are the app's own: an app files dir, never Termux's.
         assertEquals(
-            "/data/data/com.termux/files/home/.ssh/known_hosts",
-            NetIdentity.knownHosts(),
+            "/data/user/0/dev.blazer.files/files/known_hosts",
+            NetIdentity.knownHosts("/data/user/0/dev.blazer.files/files"),
         )
         assertNull(resolved.user)
 

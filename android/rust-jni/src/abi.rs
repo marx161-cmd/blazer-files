@@ -1238,6 +1238,8 @@ pub extern "C" fn blazer_net_place_set(
     identity_len: usize,
     known_hosts: *const u8,
     known_hosts_len: usize,
+    secret: *const u8,
+    secret_len: usize,
 ) -> i32 {
     guarded!(-FsErrorKind::Internal.code(), {
         clear_last_error();
@@ -1254,7 +1256,10 @@ pub extern "C" fn blazer_net_place_set(
         };
         let identity = std::str::from_utf8(bytes_in(identity, identity_len)).ok();
         let known = std::str::from_utf8(bytes_in(known_hosts, known_hosts_len)).ok();
-        match ctx.net.configure(id, spec, identity, None, known) {
+        // A secret is never echoed into an error: an empty buffer means
+        // "none", and undecodable bytes are simply no secret.
+        let secret = std::str::from_utf8(bytes_in(secret, secret_len)).ok();
+        match ctx.net.configure(id, spec, identity, None, known, secret) {
             Ok(()) => 0,
             Err(e) => {
                 set_fs_error(&e);

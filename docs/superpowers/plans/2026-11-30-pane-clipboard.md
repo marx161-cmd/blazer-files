@@ -193,12 +193,11 @@ Expected: PASS (9 tests).
 
 ```bash
 git add android/app/src/main/java/dev/blazer/files/logic/FileClipboard.kt \
-        android/app/src/test/java/dev/blazer/files/FileClipboardTest.kt \
-        .superpowers/sdd/pane-clipboard/progress.md
+        android/app/src/test/java/dev/blazer/files/FileClipboardTest.kt
 git commit -m "feat: pane clipboard store with cut generation tracking"
 ```
 
-Create `.superpowers/sdd/pane-clipboard/progress.md` first: header naming this plan, then the task row with the test result.
+The controller writes the ledger row after review; do not create or edit `.superpowers/sdd/pane-clipboard/progress.md`.
 
 ---
 
@@ -268,13 +267,12 @@ Expected: `EntryNamesTest` PASS, `BUILD SUCCESSFUL`.
 
 - [ ] **Step 5: Commit**
 
-Append the task row to `.superpowers/sdd/pane-clipboard/progress.md`, then:
+Append the task row to `.superpowers/sdd/pane-clipboard/progress.md` after the review; the controller owns that file. Then:
 
 ```bash
 git add android/app/src/main/java/dev/blazer/files/logic/EntryNames.kt \
         android/app/src/test/java/dev/blazer/files/EntryNamesTest.kt \
-        android/app/src/main/java/dev/blazer/files/ui/PaneActivity.kt \
-        .superpowers/sdd/pane-clipboard/progress.md
+        android/app/src/main/java/dev/blazer/files/ui/PaneActivity.kt
 git commit -m "feat: New file action in the pane"
 ```
 
@@ -387,13 +385,12 @@ Expected: `BUILD SUCCESSFUL`, 0 test failures in both flavors (was 207/flavor be
 
 - [ ] **Step 6: Commit**
 
-Append the task row with the APK size and md5 (`md5sum app/build/outputs/apk/system/release/app-system-release.apk`), then:
+Append the task row with the APK size and md5 (`md5sum app/build/outputs/apk/system/release/app-system-release.apk`); the controller owns the ledger. Then:
 
 ```bash
 git add android/app/src/main/res/layout/action_strip.xml \
         android/app/src/main/res/values/strings.xml \
-        android/app/src/main/java/dev/blazer/files/ui/PaneActivity.kt \
-        .superpowers/sdd/pane-clipboard/progress.md
+        android/app/src/main/java/dev/blazer/files/ui/PaneActivity.kt
 git commit -m "feat: copy/cut/paste in the pane"
 ```
 
@@ -447,3 +444,5 @@ Write `.superpowers/sdd/pane-clipboard/task-4-report.md` with each command and i
 git add STATE.md .superpowers/sdd/pane-clipboard/task-4-report.md
 git commit -m "docs: record pane clipboard device verification"
 ```
+
+The ledger row is the controller's.

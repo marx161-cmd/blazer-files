@@ -1,0 +1,162 @@
+package dev.blazer.files
+
+/**
+ * The whole JNI surface.  One method per bridge call, all coarse: buffers in
+ * the 7.5 wire formats, jobs polled, questions answered by id.
+ *
+ * Do not add per-entry methods here.  The Kotlin side reads the listing buffer
+ * by index instead (see `wire.ListingModel`).
+ */
+object NativeBridge {
+
+    init {
+        System.loadLibrary("blazer_fs_core")
+    }
+
+    external fun nativeAbiVersion(): Int
+    external fun nativeContextNew(workers: Int): Long
+    external fun nativeContextFree(ctx: Long)
+
+    /** Where the shipped root daemon was extracted to (see RootSupport). */
+    external fun nativeSetRootdPath(ctx: Long, path: ByteArray): Int
+    external fun nativeLastError(): String?
+
+    /** The typed error code behind [nativeLastError] (see logic/NetStates). */
+    external fun nativeLastErrorCode(): Int
+
+    // network places (SFTP); all of these are off the main thread
+    external fun nativeNetPlaceSet(
+        ctx: Long,
+        id: Int,
+        spec: ByteArray,
+        identity: ByteArray?,
+        knownHosts: ByteArray?,
+    ): Int
+    external fun nativeNetPlaceClear(ctx: Long, id: Int): Int
+    external fun nativeNetProbe(ctx: Long, id: Int, timeoutMs: Long): Int
+    external fun nativeNetHostKeyOffer(ctx: Long, id: Int): ByteArray?
+    external fun nativeNetHostKeyAccept(ctx: Long, id: Int, fingerprint: ByteArray): Int
+    external fun nativeNetHostKeyReplace(ctx: Long, id: Int, fingerprint: ByteArray): Int
+    external fun nativeNetDisconnect(ctx: Long, id: Int): Int
+
+    // listings
+    external fun nativeList(
+        ctx: Long,
+        location: ByteArray,
+        sort: Int,
+        reverse: Boolean,
+        showHidden: Boolean,
+    ): Long
+    external fun nativeListBytes(ctx: Long, listing: Long): ByteArray?
+    external fun nativeResort(
+        ctx: Long,
+        listing: Long,
+        sort: Int,
+        reverse: Boolean,
+        showHidden: Boolean,
+    ): IntArray?
+    external fun nativeListFree(ctx: Long, listing: Long): Int
+    external fun nativeMimeTable(ctx: Long): ByteArray?
+
+    // properties / capacity / caps
+    external fun nativeProperties(ctx: Long, location: ByteArray, recursive: Boolean): ByteArray?
+    external fun nativeStatfs(ctx: Long, location: ByteArray): ByteArray?
+    external fun nativeCaps(ctx: Long, location: ByteArray): Long
+
+    // document handles (provider IO; read and write since phase 3b)
+    /**
+     * Handle id (> 0), or a negative typed error code.  [mode] is one of the
+     * `OpenMode.NATIVE_*` codes (0 read, 1 write+truncate, 2 read+write,
+     * 3 append, 4 read+write+truncate).  Creating a document is not part of an
+     * open: a write mode on a missing document is `NotFound`.
+     */
+    external fun nativeDocOpen(ctx: Long, location: ByteArray, mode: Int): Long
+
+    /** Fills [buf] from [offset]; bytes read (0 at EOF), negative on error. */
+    external fun nativeDocRead(handle: Long, offset: Long, buf: ByteArray): Int
+
+    /** Writes [buf] at [offset]; the whole array written, negative on error. */
+    external fun nativeDocWrite(handle: Long, offset: Long, buf: ByteArray): Int
+
+    /** Flushes without closing (a read-only handle refuses); 0 or negative. */
+    external fun nativeDocFsync(handle: Long): Int
+
+    /**
+     * Truncates the handle's document to 0 bytes; 0 or a negative typed code (a
+     * read-only handle refuses).
+     *
+     * Separate from [nativeDocOpen] on purpose: the provider opens **without**
+     * truncating, creates the proxy fd, and only then truncates, so a failure
+     * before this call (including a refused fd) leaves the file intact.
+     */
+    external fun nativeDocTruncate(handle: Long): Int
+
+    /** The size a proxy fd reports, or -1 when unknown (check the error code). */
+    external fun nativeDocSize(handle: Long): Long
+
+    /**
+     * 0, or a negative typed error code (a second close is a typed error).
+     * Closing a write handle finishes it: the flush the caller asked for, or
+     * would have asked for had it not crashed.
+     */
+    external fun nativeDocClose(handle: Long): Int
+
+    // one-shot filesystem operations (provider create / delete / rename)
+    /**
+     * One operation on one location: `op` is `DocumentOps.FS_OP_*` (1 mkdir,
+     * 2 exclusive empty file, 3 remove a file or empty directory, 4 rename),
+     * `other` is the rename destination (null otherwise), `mode` is creation
+     * mode bits (0 = default).  Returns 0, or a negative typed error code that
+     * `documentOps` maps; the text is in [nativeLastError].
+     *
+     * Every one of these is refused for a network place before any connection
+     * is opened, and a rename never replaces an existing name.
+     */
+    external fun nativeFsOp(
+        ctx: Long,
+        op: Int,
+        location: ByteArray,
+        other: ByteArray?,
+        mode: Int,
+    ): Int
+
+    // live refresh
+    external fun nativeWatchStart(ctx: Long, location: ByteArray): Long
+    external fun nativeWatchPoll(handle: Long): ByteArray?
+    external fun nativeWatchEnded(handle: Long): Boolean
+    external fun nativeWatchStop(handle: Long)
+
+    // search
+    external fun nativeSearchStart(ctx: Long, root: ByteArray, query: ByteArray, maxResults: Int): Long
+    external fun nativeSearchPoll(ctx: Long, handle: Long): ByteArray?
+    external fun nativeSearchDone(handle: Long): Boolean
+    external fun nativeSearchCancel(handle: Long)
+    external fun nativeSearchError(handle: Long): ByteArray?
+    external fun nativeSearchFree(handle: Long)
+
+    // jobs
+    external fun nativeJobSubmit(
+        ctx: Long,
+        kind: Int,
+        target: ByteArray,
+        sources: Array<ByteArray>,
+        extra: ByteArray?,
+    ): Long
+    external fun nativeJobSnapshot(ctx: Long, job: Long): ByteArray?
+    external fun nativeJobSnapshots(ctx: Long): ByteArray?
+    external fun nativeJobQuestion(ctx: Long, job: Long): ByteArray?
+    external fun nativeJobAnswer(
+        ctx: Long,
+        job: Long,
+        questionId: Int,
+        bit: Int,
+        all: Boolean,
+        name: ByteArray?,
+    ): Int
+    external fun nativeJobPause(ctx: Long, job: Long): Int
+    external fun nativeJobResume(ctx: Long, job: Long): Int
+    external fun nativeJobCancel(ctx: Long, job: Long): Int
+    external fun nativeJobResults(ctx: Long, job: Long): ByteArray?
+    external fun nativeJobError(ctx: Long, job: Long): ByteArray?
+    external fun nativeJobForget(ctx: Long, job: Long): Int
+}

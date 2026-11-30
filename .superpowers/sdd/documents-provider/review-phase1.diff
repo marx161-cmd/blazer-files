@@ -1,0 +1,1023 @@
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase1/android/app/src/main/AndroidManifest.xml ./android/app/src/main/AndroidManifest.xml
+--- /tmp/opencode/snap-phase1/android/app/src/main/AndroidManifest.xml	2026-11-27 22:38:22.976139170 +0100
++++ ./android/app/src/main/AndroidManifest.xml	2026-11-29 21:17:15.787404067 +0100
+@@ -32,6 +32,17 @@
+             android:exported="false" />
+ 
+         <provider
++            android:name=".provider.BlazerDocumentsProvider"
++            android:authorities="${applicationId}.doc"
++            android:exported="true"
++            android:grantUriPermissions="true"
++            android:permission="android.permission.MANAGE_DOCUMENTS">
++            <intent-filter>
++                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
++            </intent-filter>
++        </provider>
++
++        <provider
+             android:name="androidx.core.content.FileProvider"
+             android:authorities="${applicationId}.files"
+             android:exported="false"
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase1/android/app/src/main/java/dev/blazer/files/host/HostRegistry.kt ./android/app/src/main/java/dev/blazer/files/host/HostRegistry.kt
+--- /tmp/opencode/snap-phase1/android/app/src/main/java/dev/blazer/files/host/HostRegistry.kt	2026-11-27 21:35:52.699363103 +0100
++++ ./android/app/src/main/java/dev/blazer/files/host/HostRegistry.kt	2026-11-29 21:17:22.451725813 +0100
+@@ -21,6 +21,13 @@
+ 
+     const val PREFIX = "/__host/"
+ 
++    /**
++     * Our own DocumentsProvider is `${applicationId}.doc` (plan
++     * 2026-11-29-documents-provider).  Listing our own roots as hosts would
++     * show every root twice and recurse through our own provider.
++     */
++    private const val DOC_AUTHORITY_SUFFIX = ".doc"
++
+     class Ref(
+         val id: Int,
+         val authority: String,
+@@ -87,12 +94,14 @@
+ 
+     private fun discover(context: Context) {
+         val resolver = context.contentResolver
++        val ownAuthority = context.packageName + DOC_AUTHORITY_SUFFIX
+ 
+         // 1. Persisted tree grants we already hold.
+         for (perm in resolver.persistedUriPermissions) {
+             val uri = perm.uri
+             if (!perm.isReadPermission || !DocumentsContract.isTreeUri(uri)) continue
+             val authority = uri.authority ?: continue
++            if (authority == ownAuthority) continue
+             val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: continue
+             if (refs.values.any { it.treeUri == uri }) continue
+             val label = titleOf(context, authority, docId) ?: authority
+@@ -110,6 +119,8 @@
+         for (info in providers) {
+             val provider = info.providerInfo ?: continue
+             if (provider.packageName == context.packageName) continue
++            val authority = provider.authority ?: continue
++            if (authority == ownAuthority) continue
+             if (!ProviderTrust.trusted(
+                     exported = provider.exported,
+                     grantUriPermissions = provider.grantUriPermissions,
+@@ -119,7 +130,6 @@
+             ) {
+                 continue
+             }
+-            val authority = provider.authority ?: continue
+             val roots = runCatching { queryProviderRoots(context, authority) }.getOrDefault(emptyList())
+             for (root in roots) {
+                 val already = refs.values.any { it.authority == authority && it.rootDocId == root.docId && it.treeUri == null }
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase1/android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt ./android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt
+--- /tmp/opencode/snap-phase1/android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt	2026-11-29 21:20:24.568379924 +0100
+@@ -0,0 +1,282 @@
++package dev.blazer.files.provider
++
++import android.database.Cursor
++import android.database.MatrixCursor
++import android.os.CancellationSignal
++import android.os.ParcelFileDescriptor
++import android.provider.DocumentsContract.Document
++import android.provider.DocumentsContract.Root
++import android.provider.DocumentsProvider
++import android.webkit.MimeTypeMap
++import java.io.File
++import java.io.FileNotFoundException
++import java.io.IOException
++import java.util.Locale
++
++/**
++ * Our own DocumentsProvider, phase 1 (plan `2026-11-29-documents-provider`).
++ *
++ * Only the two local roots (`sd`, `dl`) are published.  No create, no write, no
++ * thumbnail, no search, no network: every docId is decoded by [DocIds] and
++ * anything outside the published roots fails with `FileNotFoundException`, so
++ * the default `DocumentsProvider` behaviour cannot leak a root we did not
++ * intend to publish.
++ *
++ * Document ids name a path relative to a root, never an absolute path: the
++ * provider is the trust boundary for what a caller can open.
++ */
++class BlazerDocumentsProvider : DocumentsProvider() {
++
++    override fun onCreate(): Boolean = true
++
++    // ------------------------------------------------------------------ roots
++
++    override fun queryRoots(projection: Array<out String>?): Cursor {
++        // The projection is deliberately ignored: a caller-supplied projection
++        // would have to be intersected with the columns we actually fill, and
++        // a fixed superset is what the framework reads anyway.
++        val cursor = MatrixCursor(ROOT_COLUMNS)
++        for (rootId in PUBLISHED_ROOTS) {
++            val root = DocIds.root(rootId) ?: continue
++            val docId = DocIds.encodePath(rootId, ByteArray(0))
++            val row = cursor.newRow()
++            row.add(Root.COLUMN_ROOT_ID, docId)
++            row.add(Root.COLUMN_DOCUMENT_ID, docId)
++            row.add(Root.COLUMN_TITLE, root.title)
++            // Local filesystem only; phase 1 has no create and no thumbnails.
++            row.add(Root.COLUMN_FLAGS, Root.FLAG_LOCAL_ONLY)
++        }
++        return cursor
++    }
++
++    // -------------------------------------------------------------- documents
++
++    override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
++        val doc = published(documentId)
++        val file = fileFor(doc)
++        if (!file.exists()) throw FileNotFoundException("no document: $documentId")
++        val cursor = MatrixCursor(DOCUMENT_COLUMNS, 1)
++        addDocumentRow(cursor, doc, file)
++        return cursor
++    }
++
++    override fun queryChildDocuments(
++        parentDocumentId: String,
++        projection: Array<out String>?,
++        sortOrder: String?,
++    ): Cursor {
++        val parent = published(parentDocumentId)
++        val dir = fileFor(parent)
++        if (!dir.isDirectory) throw FileNotFoundException("not a directory: $parentDocumentId")
++
++        val children = try {
++            dir.listFiles()
++        } catch (e: SecurityException) {
++            throw FileNotFoundException("cannot list: $parentDocumentId")
++        } ?: throw FileNotFoundException("cannot list: $parentDocumentId")
++
++        children.sortWith(CHILD_ORDER)
++
++        val cursor = MatrixCursor(DOCUMENT_COLUMNS, children.size)
++        for (child in children) {
++            val name = child.name.toByteArray(Charsets.UTF_8)
++            val rel = childRel(parent.rel, name)
++            val encoded = try {
++                DocIds.encodePath(parent.rootId, rel)
++            } catch (e: IllegalArgumentException) {
++                // A name the codec refuses cannot be published; skip it rather
++                // than list a document id that would fail on open.
++                continue
++            }
++            val doc = DocIds.decode(encoded).getOrNull() ?: continue
++            addDocumentRow(cursor, doc, child)
++        }
++        return cursor
++    }
++
++    override fun openDocument(
++        documentId: String,
++        mode: String,
++        cancellationSignal: CancellationSignal?,
++    ): ParcelFileDescriptor {
++        // Phase 1 is read-only; phase 3 replaces this with the core handles.
++        if (mode != "r") throw FileNotFoundException("writing is not enabled yet")
++        val doc = published(documentId)
++        val file = fileFor(doc)
++        if (!file.exists()) throw FileNotFoundException("no document: $documentId")
++        if (file.isDirectory) throw FileNotFoundException("not a file: $documentId")
++        return try {
++            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
++        } catch (e: FileNotFoundException) {
++            throw e
++        } catch (e: SecurityException) {
++            throw FileNotFoundException("cannot open: $documentId")
++        } catch (e: IOException) {
++            throw FileNotFoundException("cannot open: $documentId")
++        }
++    }
++
++    /**
++     * The framework uses this when it hands out tree grants; it asks whether a
++     * document is a descendant of the granted tree.  Delegate to the codec so
++     * the answer is segment-aware (`x` is not the parent of `xy`) and fails
++     * closed on anything we do not publish.
++     */
++    override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
++        val parent = DocIds.decode(parentDocumentId).getOrNull() ?: return false
++        val child = DocIds.decode(documentId).getOrNull() ?: return false
++        if (parent.rootId !in PUBLISHED_ROOTS || child.rootId !in PUBLISHED_ROOTS) return false
++        return DocIds.isChild(parent, child)
++    }
++
++    // ------------------------------------------------------------------ paths
++
++    /** Decode a docId and refuse anything outside the published roots. */
++    private fun published(documentId: String): DocIds.Doc {
++        val doc = DocIds.decode(documentId).getOrElse { error ->
++            throw FileNotFoundException("bad document id: ${error.message}")
++        }
++        if (doc.rootId !in PUBLISHED_ROOTS) {
++            throw FileNotFoundException("root not published: ${doc.rootId}")
++        }
++        if (doc.pkg != null) throw FileNotFoundException("synthetic roots are not published")
++        return doc
++    }
++
++    /**
++     * Root path + relative bytes as a [File].
++     *
++     * Phase 1 limitation: `java.io.File` takes a String and Android encodes it
++     * back to bytes as (modified) UTF-8, so a name with invalid UTF-8 bytes
++     * cannot be addressed and ISO-8859-1 is *not* reversible there.  Such a
++     * name fails closed instead of silently resolving to a different file.
++     *
++     * The result is canonicalised and checked to stay inside the root, so a
++     * symlink cannot be used to read outside it.
++     */
++    private fun fileFor(doc: DocIds.Doc): File {
++        val root = DocIds.root(doc.rootId)
++        val base = root?.path ?: throw FileNotFoundException("not a path root: ${doc.rootId}")
++        val baseBytes = base.toByteArray(Charsets.UTF_8)
++        val pathBytes = if (doc.rel.isEmpty()) baseBytes else joinPath(baseBytes, doc.rel)
++        val name = String(pathBytes, Charsets.UTF_8)
++        if (!name.toByteArray(Charsets.UTF_8).contentEquals(pathBytes)) {
++            throw FileNotFoundException("name is not valid UTF-8 (phase 1 cannot address it)")
++        }
++        val file = File(name)
++        val baseCanonical = try {
++            File(base).canonicalFile
++        } catch (e: IOException) {
++            throw FileNotFoundException("bad root path: $base")
++        }
++        val canonical = try {
++            file.canonicalFile
++        } catch (e: IOException) {
++            throw FileNotFoundException("bad path: $doc")
++        }
++        val inside = baseCanonical.path == "/" ||
++            canonical.path == baseCanonical.path ||
++            canonical.path.startsWith(baseCanonical.path + File.separator)
++        if (!inside) throw FileNotFoundException("outside the root: $doc")
++        return canonical
++    }
++
++    /** `<base>` or `<base>/<rel>`; `base` is `/` at most once. */
++    private fun joinPath(base: ByteArray, rel: ByteArray): ByteArray {
++        val needsSlash = base.isNotEmpty() && base[base.size - 1] != SLASH
++        val out = ByteArray(base.size + (if (needsSlash) 1 else 0) + rel.size)
++        System.arraycopy(base, 0, out, 0, base.size)
++        var at = base.size
++        if (needsSlash) out[at++] = SLASH
++        System.arraycopy(rel, 0, out, at, rel.size)
++        return out
++    }
++
++    /** `parentRel` + `/` + `name`, or just `name` below the root. */
++    private fun childRel(parentRel: ByteArray, name: ByteArray): ByteArray {
++        if (parentRel.isEmpty()) return name
++        val out = ByteArray(parentRel.size + 1 + name.size)
++        System.arraycopy(parentRel, 0, out, 0, parentRel.size)
++        out[parentRel.size] = SLASH
++        System.arraycopy(name, 0, out, parentRel.size + 1, name.size)
++        return out
++    }
++
++    // ----------------------------------------------------------------- column
++
++    private fun addDocumentRow(cursor: MatrixCursor, doc: DocIds.Doc, file: File) {
++        val row = cursor.newRow()
++        row.add(Document.COLUMN_DOCUMENT_ID, documentIdOf(doc))
++        row.add(Document.COLUMN_DISPLAY_NAME, DocIds.displayName(doc))
++        row.add(Document.COLUMN_MIME_TYPE, mimeOf(file))
++        // No create, no delete, no rename, no thumbnails in phase 1.
++        row.add(Document.COLUMN_FLAGS, 0)
++        row.add(Document.COLUMN_LAST_MODIFIED, file.lastModified())
++        if (!file.isDirectory) row.add(Document.COLUMN_SIZE, file.length())
++    }
++
++    private fun documentIdOf(doc: DocIds.Doc): String =
++        if (doc.pkg == null) {
++            DocIds.encodePath(doc.rootId, doc.rel)
++        } else {
++            DocIds.encodeApps(doc.pkg, doc.rel)
++        }
++
++    private fun mimeOf(file: File): String {
++        if (file.isDirectory) return Document.MIME_TYPE_DIR
++        val name = file.name
++        val dot = name.lastIndexOf('.')
++        if (dot <= 0 || dot == name.length - 1) return OCTET_STREAM
++        val ext = name.substring(dot + 1).lowercase(Locale.ROOT)
++        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: OCTET_STREAM
++    }
++
++    private companion object {
++        /** Phase 1 publishes exactly the two local roots. */
++        val PUBLISHED_ROOTS = listOf("sd", "dl")
++
++        val ROOT_COLUMNS = arrayOf(
++            Root.COLUMN_ROOT_ID,
++            Root.COLUMN_DOCUMENT_ID,
++            Root.COLUMN_TITLE,
++            Root.COLUMN_FLAGS,
++        )
++
++        val DOCUMENT_COLUMNS = arrayOf(
++            Document.COLUMN_DOCUMENT_ID,
++            Document.COLUMN_DISPLAY_NAME,
++            Document.COLUMN_MIME_TYPE,
++            Document.COLUMN_FLAGS,
++            Document.COLUMN_LAST_MODIFIED,
++            Document.COLUMN_SIZE,
++        )
++
++        const val OCTET_STREAM = "application/octet-stream"
++
++        val SLASH: Byte = '/'.code.toByte()
++
++        /** Directories first, then byte-wise name order; hidden files included. */
++        val CHILD_ORDER: Comparator<File> = Comparator { a, b ->
++            val aDir = a.isDirectory
++            val bDir = b.isDirectory
++            if (aDir != bDir) {
++                if (aDir) -1 else 1
++            } else {
++                compareBytes(
++                    a.name.toByteArray(Charsets.UTF_8),
++                    b.name.toByteArray(Charsets.UTF_8),
++                )
++            }
++        }
++
++        fun compareBytes(a: ByteArray, b: ByteArray): Int {
++            val n = minOf(a.size, b.size)
++            for (i in 0 until n) {
++                val x = a[i].toInt() and 0xFF
++                val y = b[i].toInt() and 0xFF
++                if (x != y) return x - y
++            }
++            return a.size - b.size
++        }
++    }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase1/android/app/src/main/java/dev/blazer/files/provider/DocIds.kt ./android/app/src/main/java/dev/blazer/files/provider/DocIds.kt
+--- /tmp/opencode/snap-phase1/android/app/src/main/java/dev/blazer/files/provider/DocIds.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/DocIds.kt	2026-11-29 21:16:12.607817043 +0100
+@@ -0,0 +1,289 @@
++package dev.blazer.files.provider
++
++import java.util.Base64
++
++/**
++ * The document id codec of our own DocumentsProvider (plan
++ * `2026-11-29-documents-provider`).
++ *
++ * A docId names a document by (root, raw relative path), never by a resolved
++ * absolute path a caller could steer elsewhere.  Everything here is bytes and
++ * pure Kotlin — no Android imports — so the host tests run without
++ * Robolectric, and so the same rules can be shared with the picker later.
++ *
++ * Form (base64url, no padding, over raw bytes):
++ *
++ * - path roots: `<rootId>:<b64(rel)>`; the root document itself is `<rootId>:`
++ * - `apps`: `apps:`, `apps:<b64(pkg)>`, `apps:<b64(pkg)>:<b64(rel)>`
++ * - `comrade` is a known root id but not a path root: [decode] rejects it.
++ *
++ * The decoder is the provider's trust boundary.  It fails closed on an unknown
++ * root, malformed base64, and any relative path that starts with `/`, has a
++ * `.`/`..` segment or a NUL byte.  It never throws: everything is a [Result].
++ */
++object DocIds {
++
++    private const val SLASH: Byte = '/'.code.toByte()
++    private const val DOT: Byte = '.'.code.toByte()
++    private const val NUL: Byte = 0
++
++    /** How a root is reachable.  Phase 1 only publishes [LOCAL]. */
++    enum class Kind {
++        /** Normal storage, readable by the app itself. */
++        LOCAL,
++
++        /** Needs the root backend (uid 0).  Decoded like a path, not served yet. */
++        SYSTEM_ROOT,
++
++        /** Synthetic tree (`apps`). */
++        SYNTHETIC,
++
++        /** A network place.  Not a path root at all. */
++        NETWORK,
++    }
++
++    /**
++     * @property path absolute UTF-8 path for [Kind.LOCAL]/[Kind.SYSTEM_ROOT],
++     *   `null` for synthetic and network roots.
++     */
++    data class Root(val id: String, val title: String, val kind: Kind, val path: String?)
++
++    /**
++     * A decoded document id.  [rel] is the raw path relative to the root
++     * (empty for the root itself); [pkg] is set only below `apps`.
++     */
++    class Doc internal constructor(
++        val rootId: String,
++        val rel: ByteArray,
++        val pkg: String?,
++    ) {
++        val isRoot: Boolean get() = rel.isEmpty()
++
++        override fun equals(other: Any?): Boolean =
++            other is Doc && rootId == other.rootId && pkg == other.pkg && rel.contentEquals(other.rel)
++
++        override fun hashCode(): Int =
++            (rootId.hashCode() * 31 + (pkg?.hashCode() ?: 0)) * 31 + rel.contentHashCode()
++
++        override fun toString(): String =
++            "Doc($rootId, pkg=$pkg, rel=${rel.size} bytes)"
++    }
++
++    // ------------------------------------------------------------------ errors
++
++    /** A decode failure a caller turns into `FileNotFoundException`. */
++    sealed class DocIdError(message: String) : Exception(message)
++
++    class UnknownRoot(val rootId: String) : DocIdError("unknown root id: $rootId")
++
++    /** The root exists but has no path form yet (`comrade`). */
++    class NotAPathRoot(val rootId: String) : DocIdError("not a path root: $rootId")
++
++    /** Bad base64, wrong field count, or an unsafe relative path. */
++    class Malformed(message: String) : DocIdError(message)
++
++    // ------------------------------------------------------------------- roots
++
++    private val ROOTS: List<Root> = listOf(
++        Root("sd", "Internal storage", Kind.LOCAL, "/storage/emulated/0"),
++        Root("dl", "Download", Kind.LOCAL, "/storage/emulated/0/Download"),
++        Root("termux", "Termux home", Kind.SYSTEM_ROOT, "/data/data/com.termux/files/home"),
++        Root("apps", "Apps", Kind.SYNTHETIC, null),
++        Root("root", "Device root (uid 0)", Kind.SYSTEM_ROOT, "/"),
++        Root("tmp", "tmp", Kind.SYSTEM_ROOT, "/data/local/tmp"),
++        Root("comrade", "comrade", Kind.NETWORK, null),
++    )
++
++    private val byId: Map<String, Root> = ROOTS.associateBy { it.id }
++
++    /** The closed set, in this order. */
++    fun roots(): List<Root> = ROOTS
++
++    fun root(id: String): Root? = byId[id]
++
++    // ------------------------------------------------------------------ encode
++
++    /**
++     * @throws IllegalArgumentException for an unknown root, a root that is not
++     *   a path root, or an unsafe relative path (this is a caller bug, not
++     *   untrusted input).
++     */
++    fun encodePath(rootId: String, rel: ByteArray): String {
++        val root = byId[rootId] ?: throw IllegalArgumentException("unknown root id: $rootId")
++        if (root.kind == Kind.SYNTHETIC || root.kind == Kind.NETWORK) {
++            throw IllegalArgumentException("not a path root: $rootId")
++        }
++        relProblem(rel)?.let { throw IllegalArgumentException(it) }
++        return "$rootId:${b64(rel)}"
++    }
++
++    /**
++     * @param pkg `null` for the apps root, otherwise the package name.
++     * @param rel `null` or empty for the package root.
++     * @throws IllegalArgumentException for an unsafe package name or path.
++     */
++    fun encodeApps(pkg: String?, rel: ByteArray?): String {
++        if (pkg == null) {
++            require(rel == null || rel.isEmpty()) { "the apps root has no relative path" }
++            return "apps:"
++        }
++        pkgProblem(pkg)?.let { throw IllegalArgumentException(it) }
++        val encodedPkg = b64(pkg.toByteArray(Charsets.UTF_8))
++        if (rel == null || rel.isEmpty()) return "apps:$encodedPkg"
++        relProblem(rel)?.let { throw IllegalArgumentException(it) }
++        return "apps:$encodedPkg:${b64(rel)}"
++    }
++
++    // ------------------------------------------------------------------ decode
++
++    /** Never throws: every failure is the `Result`'s exception. */
++    fun decode(docId: String): Result<Doc> = runCatching { decodeOrThrow(docId) }
++
++    private fun decodeOrThrow(docId: String): Doc {
++        val fields = splitFields(docId)
++        val rootId = fields[0]
++        val root = byId[rootId] ?: throw UnknownRoot(rootId)
++        return when (root.kind) {
++            Kind.SYNTHETIC -> decodeApps(fields)
++            Kind.NETWORK -> throw NotAPathRoot(rootId)
++            Kind.LOCAL, Kind.SYSTEM_ROOT -> {
++                if (fields.size != 2) throw Malformed("path docId needs exactly two fields")
++                val rel = b64decode(fields[1])
++                relProblem(rel)?.let { throw Malformed(it) }
++                Doc(rootId, rel, null)
++            }
++        }
++    }
++
++    private fun decodeApps(fields: List<String>): Doc {
++        if (fields.size == 2 && fields[1].isEmpty()) return Doc("apps", ByteArray(0), null)
++        if (fields.size == 2) return Doc("apps", ByteArray(0), decodePkg(fields[1]))
++        if (fields.size == 3) {
++            val pkg = decodePkg(fields[1])
++            val rel = b64decode(fields[2])
++            // `apps:<pkg>:` would be a second encoding of the package root.
++            if (rel.isEmpty()) throw Malformed("apps: the three-field form needs a relative path")
++            relProblem(rel)?.let { throw Malformed(it) }
++            return Doc("apps", rel, pkg)
++        }
++        throw Malformed("apps docId needs two or three fields")
++    }
++
++    private fun decodePkg(encoded: String): String {
++        val raw = b64decode(encoded)
++        if (raw.isEmpty()) throw Malformed("apps: empty package name")
++        val pkg = String(raw, Charsets.UTF_8)
++        if (!pkg.toByteArray(Charsets.UTF_8).contentEquals(raw)) {
++            throw Malformed("apps: package name is not valid UTF-8")
++        }
++        pkgProblem(pkg)?.let { throw Malformed(it) }
++        return pkg
++    }
++
++    // ------------------------------------------------------------------- names
++
++    /** Last path segment, UTF-8 with replacement characters for invalid bytes. */
++    fun displayName(doc: Doc): String {
++        if (doc.pkg != null && doc.rel.isEmpty()) return doc.pkg
++        if (doc.rel.isEmpty()) return byId[doc.rootId]?.title ?: doc.rootId
++        return String(lastSegment(doc.rel), Charsets.UTF_8)
++    }
++
++    /**
++     * True when [child] is below [parent] in the same root.  Path comparison is
++     * byte-level and on segment boundaries, so `x` is not the parent of `xy`
++     * and `/data/local/tmp` does not contain `/data/local/tmpfoo`.
++     */
++    fun isChild(parent: Doc, child: Doc): Boolean {
++        if (parent.rootId != child.rootId) return false
++        if (parent.rootId == "apps") {
++            if (parent.pkg == null) return child.pkg != null
++            if (child.pkg != parent.pkg) return false
++        }
++        return relChild(parent.rel, child.rel)
++    }
++
++    private fun relChild(parentRel: ByteArray, childRel: ByteArray): Boolean {
++        if (parentRel.isEmpty()) return childRel.isNotEmpty()
++        if (childRel.size <= parentRel.size) return false
++        for (i in parentRel.indices) if (parentRel[i] != childRel[i]) return false
++        return childRel[parentRel.size] == SLASH
++    }
++
++    private fun lastSegment(rel: ByteArray): ByteArray {
++        var start = rel.size - 1
++        while (start >= 0 && rel[start] != SLASH) start--
++        return rel.copyOfRange(start + 1, rel.size)
++    }
++
++    // ------------------------------------------------------------- validation
++
++    /** `null` when [rel] is a safe relative path, otherwise the reason. */
++    private fun relProblem(rel: ByteArray): String? {
++        if (rel.isEmpty()) return null
++        if (rel[0] == SLASH) return "relative path starts with '/'"
++        for (b in rel) if (b == NUL) return "relative path contains a NUL byte"
++        var start = 0
++        for (i in 0..rel.size) {
++            if (i == rel.size || rel[i] == SLASH) {
++                val len = i - start
++                if (len == 0) {
++                    return if (i == rel.size) "relative path ends with '/'" else "relative path has an empty segment"
++                }
++                if (len == 1 && rel[start] == DOT) return "'.' segment"
++                if (len == 2 && rel[start] == DOT && rel[start + 1] == DOT) return "'..' segment"
++                start = i + 1
++            }
++        }
++        return null
++    }
++
++    private fun pkgProblem(pkg: String): String? {
++        if (pkg.isEmpty()) return "empty package name"
++        if (pkg == "." || pkg == "..") return "package name is a directory step"
++        for (c in pkg) {
++            if (c == '/') return "package name contains '/'"
++            if (c == '\u0000') return "package name contains a NUL byte"
++        }
++        return null
++    }
++
++    // ------------------------------------------------------------- base64url
++
++    private val encoder: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
++    private val decoder: Base64.Decoder = Base64.getUrlDecoder()
++
++    private fun b64(bytes: ByteArray): String = encoder.encodeToString(bytes)
++
++    private fun b64decode(text: String): ByteArray {
++        // Only the canonical alphabet: no '+', '/', '=' or whitespace.
++        for (c in text) {
++            val ok = c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '-' || c == '_'
++            if (!ok) throw Malformed("base64url expected, found '$c'")
++        }
++        return try {
++            decoder.decode(text)
++        } catch (e: IllegalArgumentException) {
++            throw Malformed("malformed base64url")
++        }
++    }
++
++    /**
++     * Split on every ':' and keep empty fields: `"apps:"` must stay two fields,
++     * not become `["apps"]`.
++     */
++    private fun splitFields(docId: String): List<String> {
++        val out = ArrayList<String>(3)
++        var start = 0
++        while (true) {
++            val idx = docId.indexOf(':', start)
++            if (idx < 0) {
++                out.add(docId.substring(start))
++                return out
++            }
++            out.add(docId.substring(start, idx))
++            start = idx + 1
++            if (out.size >= 4) return out
++        }
++    }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase1/android/app/src/test/java/dev/blazer/files/DocIdsTest.kt ./android/app/src/test/java/dev/blazer/files/DocIdsTest.kt
+--- /tmp/opencode/snap-phase1/android/app/src/test/java/dev/blazer/files/DocIdsTest.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/test/java/dev/blazer/files/DocIdsTest.kt	2026-11-29 21:16:24.246174365 +0100
+@@ -0,0 +1,370 @@
++package dev.blazer.files
++
++import dev.blazer.files.provider.DocIds
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Assert.fail
++import org.junit.Test
++
++/**
++ * The docId codec (plan 2026-11-29-documents-provider, phase 1).
++ *
++ * Pure Kotlin: no Robolectric, no Android APIs, so this runs on the host JVM.
++ * The provider is the trust boundary for every path it hands out, so the
++ * codec's job is to be byte-exact on the way in and to reject anything that
++ * could address a different file than the one the caller asked for.
++ */
++class DocIdsTest {
++
++    private fun bytes(s: String): ByteArray = s.toByteArray(Charsets.UTF_8)
++
++    private fun b64(raw: ByteArray): String =
++        java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
++
++    private fun decode(id: String): DocIds.Doc =
++        DocIds.decode(id).getOrElse { throw AssertionError("decode('$id') failed: $it", it) }
++
++    private fun failure(id: String): Throwable {
++        val result = DocIds.decode(id)
++        assertTrue("expected '$id' to be rejected", result.isFailure)
++        return result.exceptionOrNull()!!
++    }
++
++    private fun pathDoc(rootId: String, rel: String): DocIds.Doc = decode(DocIds.encodePath(rootId, bytes(rel)))
++
++    // ------------------------------------------------------------------ roots
++
++    @Test
++    fun rootsAreTheClosedSetInOrder() {
++        assertEquals(
++            listOf("sd", "dl", "termux", "apps", "root", "tmp", "comrade"),
++            DocIds.roots().map { it.id },
++        )
++        assertEquals("Internal storage", DocIds.roots()[0].title)
++        assertEquals("/storage/emulated/0", DocIds.roots()[0].path)
++        assertEquals("Download", DocIds.roots()[1].title)
++        assertEquals("/storage/emulated/0/Download", DocIds.roots()[1].path)
++        assertEquals("Termux home", DocIds.roots()[2].title)
++        assertEquals("/data/data/com.termux/files/home", DocIds.roots()[2].path)
++        assertNull("apps has no path", DocIds.roots()[3].path)
++        assertEquals("/", DocIds.roots()[4].path)
++        assertEquals("/data/local/tmp", DocIds.roots()[5].path)
++        assertNull("comrade is not a path", DocIds.roots()[6].path)
++        assertNull(DocIds.root("nope"))
++    }
++
++    // -------------------------------------------------------------- round-trip
++
++    @Test
++    fun roundTripPerPathRoot() {
++        val rels = listOf(
++            "",
++            "a",
++            "a/b/c",
++            "Download/x y.txt",
++            "nested/🦅.txt",
++        )
++        for (rootId in listOf("sd", "dl", "termux", "root", "tmp")) {
++            for (rel in rels) {
++                val id = DocIds.encodePath(rootId, bytes(rel))
++                val doc = decode(id)
++                assertEquals("root of $id", rootId, doc.rootId)
++                assertNull("path roots carry no package", doc.pkg)
++                assertEquals("rel of $id", rel, String(doc.rel, Charsets.UTF_8))
++                assertTrue(doc.rel.contentEquals(bytes(rel)))
++            }
++        }
++    }
++
++    @Test
++    fun roundTripRootDocumentsHaveEmptyRel() {
++        for (rootId in listOf("sd", "dl", "termux", "root", "tmp")) {
++            val id = DocIds.encodePath(rootId, ByteArray(0))
++            assertEquals("$rootId:", id)
++            val doc = decode(id)
++            assertEquals(rootId, doc.rootId)
++            assertEquals(0, doc.rel.size)
++        }
++    }
++
++    @Test
++    fun roundTripRootNestedPath() {
++        // `root` is where deep nesting is the normal case, not an edge case.
++        val rel = "data/local/tmp/blazer/run-1.out"
++        val doc = decode(DocIds.encodePath("root", bytes(rel)))
++        assertEquals("root", doc.rootId)
++        assertEquals(rel, String(doc.rel, Charsets.UTF_8))
++    }
++
++    @Test
++    fun roundTripPreservesInvalidUtf8Bytes() {
++        val raw = byteArrayOf('a'.code.toByte(), 0xFF.toByte(), 0xFE.toByte(), 'b'.code.toByte())
++        val doc = decode(DocIds.encodePath("sd", raw))
++        assertTrue("bytes survived the codec", doc.rel.contentEquals(raw))
++        // ... and the codec does not silently re-encode them.
++        assertEquals(DocIds.encodePath("sd", raw), DocIds.encodePath("sd", doc.rel))
++    }
++
++    @Test
++    fun roundTripPreservesNonAsciiNames() {
++        for (rel in listOf("naïve.txt", "🦅", "🦅/🦅.png", "two  spaces", "-_")) {
++            val doc = decode(DocIds.encodePath("sd", bytes(rel)))
++            assertEquals(rel, String(doc.rel, Charsets.UTF_8))
++        }
++    }
++
++    @Test
++    fun encodedIdsUseBase64UrlAlphabetOnly() {
++        // 0xFB and 0xFF produce '+' and '/' in standard base64; the codec must
++        // not emit either, nor padding.
++        val raw = byteArrayOf(0xFB.toByte(), 0xFF.toByte(), 0xBF.toByte(), 0xF0.toByte())
++        val id = DocIds.encodePath("sd", raw)
++        val encoded = id.substringAfter(':')
++        assertFalse("no '+' in $id", encoded.contains('+'))
++        assertFalse("no '/' in $id", encoded.contains('/'))
++        assertFalse("no padding in $id", encoded.contains('='))
++        assertTrue("bytes survived", decode(id).rel.contentEquals(raw))
++
++        for (rel in listOf("a/b", "a/b c", "🦅/x", "..." )) {
++            val encodedPart = DocIds.encodePath("sd", bytes(rel)).substringAfter(':')
++            assertFalse(encodedPart.contains('+'))
++            assertFalse(encodedPart.contains('/'))
++            assertFalse(encodedPart.contains('='))
++        }
++    }
++
++    // -------------------------------------------------------------- rejections
++
++    @Test
++    fun unknownRootIsAFailure() {
++        val e = failure("zz:")
++        assertTrue("got $e", e is DocIds.UnknownRoot)
++        val e2 = failure("SD:")
++        assertTrue("root ids are case sensitive, got $e2", e2 is DocIds.UnknownRoot)
++        val e3 = failure("")
++        assertTrue("got $e3", e3 is DocIds.UnknownRoot)
++    }
++
++    @Test
++    fun comradeIsKnownButNotAPathRoot() {
++        val e = failure("comrade:")
++        assertTrue("got $e", e is DocIds.NotAPathRoot)
++        val e2 = failure("comrade:${b64(bytes("/home/comrade"))}")
++        assertTrue("got $e2", e2 is DocIds.NotAPathRoot)
++        try {
++            DocIds.encodePath("comrade", bytes("x"))
++            fail("encodePath must refuse a network root")
++        } catch (expected: IllegalArgumentException) {
++        }
++    }
++
++    @Test
++    fun malformedBase64IsAFailure() {
++        for (id in listOf("sd:!!!!", "sd:a", "sd:abcde", "sd:ab=c", "sd:a b", "sd:+/8")) {
++            val e = failure(id)
++            assertTrue("'$id' should be malformed, got $e", e is DocIds.Malformed)
++        }
++        // Wrong number of fields on a path root.
++        for (id in listOf("sd", "sd::", "sd:${b64(bytes("a"))}:${b64(bytes("b"))}")) {
++            val e = failure(id)
++            assertTrue("'$id' should be malformed, got $e", e is DocIds.Malformed)
++        }
++    }
++
++    @Test
++    fun absoluteRelativePathIsRejected() {
++        for (rel in listOf("/etc/passwd", "/")) {
++            val e = failure("sd:" + b64(bytes(rel)))
++            assertTrue("'$rel' should be rejected, got $e", e is DocIds.Malformed)
++            try {
++                DocIds.encodePath("sd", bytes(rel))
++                fail("encodePath must reject '$rel'")
++            } catch (expected: IllegalArgumentException) {
++            }
++        }
++    }
++
++    @Test
++    fun dotAndDotDotSegmentsAreRejected() {
++        for (rel in listOf(".", "..", "a/./b", "a/../b", "../a", "a/..", "a/.")) {
++            val e = failure("sd:" + b64(bytes(rel)))
++            assertTrue("'$rel' should be rejected, got $e", e is DocIds.Malformed)
++            try {
++                DocIds.encodePath("sd", bytes(rel))
++                fail("encodePath must reject '$rel'")
++            } catch (expected: IllegalArgumentException) {
++            }
++        }
++        // A name that merely contains dots is a real file, not traversal.
++        val ok = pathDoc("sd", "a/.../b.txt")
++        assertEquals("a/.../b.txt", String(ok.rel, Charsets.UTF_8))
++    }
++
++    @Test
++    fun nulByteIsRejected() {
++        val rel = "a\u0000b"
++        val e = failure("sd:" + b64(bytes(rel)))
++        assertTrue("NUL should be rejected, got $e", e is DocIds.Malformed)
++        try {
++            DocIds.encodePath("sd", bytes(rel))
++            fail("encodePath must reject a NUL byte")
++        } catch (expected: IllegalArgumentException) {
++        }
++    }
++
++    @Test
++    fun emptyRelIsRejectedWhereAPathIsRequired() {
++        // The apps three-field form always carries a real relative path.
++        val pkg = b64(bytes("com.termux"))
++        val e = failure("apps:$pkg:")
++        assertTrue("'apps:<pkg>:' should be rejected, got $e", e is DocIds.Malformed)
++        // And an empty package field has no meaning in either form.
++        for (id in listOf("apps::", "apps::${b64(bytes("x"))}")) {
++            val e2 = failure(id)
++            assertTrue("'$id' should be rejected, got $e2", e2 is DocIds.Malformed)
++        }
++        // The two-field form is the package root, not an empty path.
++        val root = decode("apps:$pkg")
++        assertEquals("com.termux", root.pkg)
++        assertEquals(0, root.rel.size)
++    }
++
++    @Test
++    fun encodePathRejectsUnknownRoot() {
++        try {
++            DocIds.encodePath("zz", bytes("a"))
++            fail("encodePath must reject an unknown root")
++        } catch (expected: IllegalArgumentException) {
++        }
++    }
++
++    // ------------------------------------------------------------------ isChild
++
++    @Test
++    fun isChildIsSegmentAware() {
++        val x = pathDoc("sd", "x")
++        val xy = pathDoc("sd", "xy")
++        val xSlash = pathDoc("sd", "x/y")
++        val xSibling = pathDoc("sd", "x/z")
++        assertFalse("x is not a child of xy", DocIds.isChild(xy, x))
++        assertFalse("xy is not a child of x", DocIds.isChild(x, xy))
++        assertTrue(DocIds.isChild(x, xSlash))
++        assertTrue(DocIds.isChild(x, pathDoc("sd", "x/y/z")))
++        assertFalse("siblings", DocIds.isChild(xSlash, xSibling))
++        assertFalse("a document is not its own child", DocIds.isChild(x, x))
++
++        // Same rule at a different root: tmp vs tmpfoo.
++        val tmp = pathDoc("root", "tmp")
++        assertFalse(DocIds.isChild(tmp, pathDoc("root", "tmpfoo")))
++        assertFalse(DocIds.isChild(pathDoc("root", "tmpfoo"), tmp))
++        assertTrue(DocIds.isChild(tmp, pathDoc("root", "tmp/a")))
++    }
++
++    @Test
++    fun isChildRejectsCrossRootAndRootBoundary() {
++        val sdRoot = pathDoc("sd", "")
++        assertTrue(DocIds.isChild(sdRoot, pathDoc("sd", "a")))
++        assertFalse("different roots", DocIds.isChild(sdRoot, pathDoc("dl", "a")))
++        assertFalse("root of another root", DocIds.isChild(sdRoot, pathDoc("dl", "")))
++        assertFalse("empty is not a child", DocIds.isChild(sdRoot, sdRoot))
++    }
++
++    @Test
++    fun isChildOfAppsRootIsAPackage() {
++        val appsRoot = decode("apps:")
++        val pkg = decode(DocIds.encodeApps("com.termux", null))
++        val inside = decode(DocIds.encodeApps("com.termux", bytes("files")))
++        val otherPkg = decode(DocIds.encodeApps("com.android.shell", null))
++        assertTrue(DocIds.isChild(appsRoot, pkg))
++        assertTrue(DocIds.isChild(appsRoot, inside))
++        assertTrue(DocIds.isChild(pkg, inside))
++        assertFalse("different packages", DocIds.isChild(otherPkg, inside))
++        assertFalse(DocIds.isChild(pkg, otherPkg))
++        assertFalse(DocIds.isChild(appsRoot, appsRoot))
++    }
++
++    // -------------------------------------------------------------------- apps
++
++    @Test
++    fun appsThreeFormsDecodeCorrectly() {
++        val root = decode("apps:")
++        assertEquals("apps", root.rootId)
++        assertNull(root.pkg)
++        assertEquals(0, root.rel.size)
++
++        val pkgId = DocIds.encodeApps("com.termux", null)
++        val pkgDoc = decode(pkgId)
++        assertEquals("com.termux", pkgDoc.pkg)
++        assertEquals(0, pkgDoc.rel.size)
++
++        val relId = DocIds.encodeApps("com.termux", bytes("files/home"))
++        val relDoc = decode(relId)
++        assertEquals("com.termux", relDoc.pkg)
++        assertEquals("files/home", String(relDoc.rel, Charsets.UTF_8))
++
++        // Colon in a package name cannot break the field split: it is base64,
++        // so the two-field form still has exactly one separator.
++        val colonPkg = DocIds.encodeApps("weird:pkg", null)
++        assertEquals(1, colonPkg.count { it == ':' })
++        assertEquals("weird:pkg", decode(colonPkg).pkg)
++    }
++
++    @Test
++    fun appsRelCannotEscapeThePackage() {
++        val pkg = b64(bytes("com.termux"))
++        for (rel in listOf("../../etc/passwd", "/data", "a/../../b", ".", "..")) {
++            val e = failure("apps:$pkg:${b64(bytes(rel))}")
++            assertTrue("'$rel' should be rejected, got $e", e is DocIds.Malformed)
++        }
++        try {
++            DocIds.encodeApps("com.termux", bytes("../../etc"))
++            fail("encodeApps must reject an escaping rel")
++        } catch (expected: IllegalArgumentException) {
++        }
++        // A package name that would itself climb a directory is not a name.
++        for (bad in listOf("", ".", "..", "a/b")) {
++            try {
++                DocIds.encodeApps(bad, null)
++                fail("encodeApps must reject package '$bad'")
++            } catch (expected: IllegalArgumentException) {
++            }
++        }
++    }
++
++    @Test
++    fun appsPackageBytesMustBeUtf8() {
++        val badPkg = b64(byteArrayOf(0xFF.toByte()))
++        val e = failure("apps:$badPkg")
++        assertTrue("got $e", e is DocIds.Malformed)
++    }
++
++    // ------------------------------------------------------------- displayName
++
++    @Test
++    fun displayNameOfRootDocumentsUsesTheTitle() {
++        for (rootId in listOf("sd", "dl", "termux", "root", "tmp")) {
++            val expected = DocIds.roots().first { it.id == rootId }.title
++            assertEquals(expected, DocIds.displayName(pathDoc(rootId, "")))
++        }
++        assertEquals("Apps", DocIds.displayName(decode("apps:")))
++    }
++
++    @Test
++    fun displayNameOfNestedFileIsTheLastSegment() {
++        assertEquals("c.txt", DocIds.displayName(pathDoc("sd", "a/b/c.txt")))
++        assertEquals("🦅.txt", DocIds.displayName(pathDoc("sd", "nested/🦅.txt")))
++        assertEquals("naïve.txt", DocIds.displayName(pathDoc("sd", "Download/naïve.txt")))
++        assertEquals("com.termux", DocIds.displayName(decode(DocIds.encodeApps("com.termux", null))))
++        assertEquals("home", DocIds.displayName(decode(DocIds.encodeApps("com.termux", bytes("files/home")))))
++    }
++
++    @Test
++    fun displayNameReplacesInvalidUtf8() {
++        val raw = byteArrayOf('a'.code.toByte(), 0xFF.toByte(), 'b'.code.toByte())
++        assertEquals("a\uFFFDb", DocIds.displayName(decode(DocIds.encodePath("sd", raw))))
++        // The replacement is display-only: the stored bytes stay untouched.
++        assertTrue(decode(DocIds.encodePath("sd", raw)).rel.contentEquals(raw))
++    }
++}

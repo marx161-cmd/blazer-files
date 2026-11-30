@@ -1,0 +1,282 @@
+package dev.blazer.files.ui
+
+import dev.blazer.files.Core
+import dev.blazer.files.NativeBridge
+import dev.blazer.files.logic.NetIdentity
+import dev.blazer.files.logic.NetPlaces
+import dev.blazer.files.logic.NetStates
+import dev.blazer.files.logic.Place
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * The live state of the network places: which host answered, whether the
+ * desktop is reachable, and the host key that needs a decision.
+ *
+ * All network calls happen on [Core.net] (its own pool), so a desktop that is
+ * off costs at most one probe timeout (0.8 s) or one fs-net connect timeout
+ * (5 s) and never blocks a listing, a dialog or the main thread.  The state
+ * itself is a value ([NetStates.Status]) so the roots row and the tests agree.
+ */
+object NetSession {
+
+    interface Listener {
+        fun onNetChanged(placeId: Int)
+        /** A host key needs the owner's decision; called on the main thread. */
+        fun onHostKey(place: Place, offer: NetStates.Offer)
+    }
+
+    /** Probe timeout: short, because this only decides what the row says. */
+    private const val PROBE_MS = 800L
+
+    @Volatile
+    var places: List<Place> = NetPlaces.defaults()
+
+    private val statuses = ConcurrentHashMap<Int, NetStates.Status>()
+    private val activeHost = ConcurrentHashMap<Int, Int>()
+    private val registered = ConcurrentHashMap<Int, String>()
+    private val listeners = CopyOnWriteArrayList<Listener>()
+
+    @Volatile
+    private var warmed = false
+
+    fun addListener(listener: Listener) {
+        listeners.addIfAbsent(listener)
+    }
+
+    fun removeListener(listener: Listener) {
+        listeners.remove(listener)
+    }
+
+    private fun notify(placeId: Int) {
+        Core.main { for (l in listeners) l.onNetChanged(placeId) }
+    }
+
+    fun status(placeId: Int): NetStates.Status =
+        statuses[placeId] ?: NetStates.Status()
+
+    fun place(id: Int?): Place? = id?.let { pid -> places.firstOrNull { it.id == pid } }
+
+    /** The host index that last answered (0 = the Tailscale name). */
+    fun hostIndex(place: Place): Int = activeHost[place.id] ?: 0
+
+    /** The spec every location for this place uses right now. */
+    fun specFor(place: Place): String = place.spec(hostIndex(place))
+
+    fun isConnected(place: Place): Boolean = status(place.id).state == NetStates.State.CONNECTED
+
+    fun updatePlaces(newPlaces: List<Place>) {
+        places = newPlaces
+    }
+
+    // ------------------------------------------------------------------
+    // the ssh identity
+
+    private fun readSshConfig(): String? = runCatching {
+        File("${NetIdentity.TERMUX_HOME}/.ssh/config").takeIf { it.isFile }?.readText()
+    }.getOrNull()
+
+    /**
+     * Register every place with the bridge once (idempotent per spec).  The
+     * identity is resolved exactly as the phone's ssh would: the ssh_config
+     * block for the host, else `~/.ssh/id_ed25519`; the known_hosts file is
+     * Termux's, so an already-trusted desktop is not asked about again.
+     */
+    fun configure() {
+        val config = readSshConfig()
+        for (place in places) {
+            val host = place.hosts.first()
+            val id = NetIdentity.resolve(host, config)
+            val spec = place.spec(0)
+            if (registered[place.id] == spec) continue
+            val rc = NativeBridge.nativeNetPlaceSet(
+                Core.ctx,
+                place.id,
+                spec.toByteArray(Charsets.UTF_8),
+                id.identityFile.toByteArray(Charsets.UTF_8),
+                NetIdentity.knownHosts().toByteArray(Charsets.UTF_8),
+            )
+            if (rc == 0) registered[place.id] = spec
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // background warm-up / state transitions
+
+    /** Called once when the browser starts and after a place is added. */
+    fun warmUp() {
+        if (warmed) return
+        warmed = true
+        for (place in places) warmPlace(place)
+    }
+
+    fun warmPlace(place: Place) {
+        val current = status(place.id)
+        if (current.isBusy) return
+        statuses[place.id] = NetStates.begin(current)
+        notify(place.id)
+        Core.net { attempt(place, listAfterProbe = true) }
+    }
+
+    /**
+     * Probe primary then fallback, then a cheap listing of the start folder.
+     * A failed listing reads the pending host key from the bridge so the row
+     * can say "confirm the key" instead of "unreachable".
+     */
+    private fun attempt(place: Place, listAfterProbe: Boolean) {
+        configure()
+        var hostIndex = -1
+        for ((i, _) in place.hosts.withIndex()) {
+            val spec = place.spec(i)
+            val reachable = probeSpec(place, spec, i)
+            if (reachable) {
+                hostIndex = i
+                break
+            }
+        }
+        if (hostIndex < 0) {
+            activeHost.remove(place.id)
+            fail(place, NetStates.CODE_TIMEOUT, "no route to ${place.hosts.joinToString(" or ")}", null, false)
+            return
+        }
+        activeHost[place.id] = hostIndex
+        if (!listAfterProbe) {
+            statuses[place.id] = NetStates.listed(hostIndex > 0)
+            notify(place.id)
+            return
+        }
+        val spec = place.spec(hostIndex)
+        // Probe answers "something listens"; the SFTP listing is the real test.
+        val id = NativeBridge.nativeList(
+            Core.ctx,
+            Core.netLocation(spec, dev.blazer.files.logic.PathBytes.of(place.startPath)),
+            0,
+            false,
+            false,
+        )
+        if (id > 0) {
+            NativeBridge.nativeListFree(Core.ctx, id)
+            statuses[place.id] = NetStates.listed(hostIndex > 0)
+            notify(place.id)
+        } else {
+            val code = Core.lastErrorCode()
+            val message = Core.lastError()
+            val offer = offerFor(place)
+            fail(place, code, message, offer, hostIndex > 0)
+        }
+    }
+
+    /**
+     * The probe needs a place id, and `nativeNetProbe` checks the *configured*
+     * spec; a fallback host therefore gets a temporary probe against its own
+     * address through a second registration slot.  The slot is derived from the
+     * place id so it is stable (1000 + id for the fallback).
+     */
+    private fun probeSpec(place: Place, spec: String, hostIndex: Int): Boolean {
+        val probeId = if (hostIndex == 0) place.id else 1000 + place.id
+        if (hostIndex != 0) {
+            val rc = NativeBridge.nativeNetPlaceSet(
+                Core.ctx,
+                probeId,
+                spec.toByteArray(Charsets.UTF_8),
+                NetIdentity.resolve(place.hosts[hostIndex], readSshConfig()).identityFile
+                    .toByteArray(Charsets.UTF_8),
+                NetIdentity.knownHosts().toByteArray(Charsets.UTF_8),
+            )
+            if (rc != 0) return false
+        }
+        return NativeBridge.nativeNetProbe(Core.ctx, probeId, PROBE_MS) == 1
+    }
+
+    private fun offerFor(place: Place): NetStates.Offer? =
+        runCatching {
+            val bytes = NativeBridge.nativeNetHostKeyOffer(Core.ctx, bridgeId(place))
+            NetStates.Offer.decode(bytes)
+        }.getOrNull()
+
+    /**
+     * The bridge id that owns the connection currently in use: the place's own
+     * id for the primary host, `1000 + id` for the numeric fallback (registered
+     * by [probeSpec], so a host-key decision reaches the right session).
+     */
+    private fun bridgeId(place: Place): Int = if (hostIndex(place) > 0) 1000 + place.id else place.id
+
+    private fun fail(
+        place: Place,
+        code: Int,
+        message: String,
+        offer: NetStates.Offer?,
+        fallback: Boolean,
+    ) {
+        val st = NetStates.failed(code, message, offer, fallback)
+        statuses[place.id] = st
+        notify(place.id)
+        if (st.needsDecision && st.offer.fingerprint.isNotEmpty()) {
+            Core.main { for (l in listeners) l.onHostKey(place, st.offer) }
+        }
+    }
+
+    /** A pane's list/search/job on this place finished (success). */
+    fun reportConnected(place: Place, fallback: Boolean = false) {
+        val current = status(place.id)
+        if (current.state == NetStates.State.CONNECTED && current.usingFallback == fallback) return
+        statuses[place.id] = NetStates.listed(fallback)
+        notify(place.id)
+    }
+
+    /** A pane's list/search/job on this place failed with the given code. */
+    fun reportFailure(place: Place, code: Int, message: String) {
+        val offer = offerFor(place)
+        val fallback = hostIndex(place) > 0
+        val st = NetStates.failed(code, message, offer, fallback)
+        statuses[place.id] = st
+        notify(place.id)
+        if (st.needsDecision && st.offer.fingerprint.isNotEmpty()) {
+            Core.main { for (l in listeners) l.onHostKey(place, st.offer) }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // host key decisions
+
+    fun accept(place: Place, fingerprint: String, done: (Boolean, String) -> Unit) {
+        Core.net {
+            val rc = NativeBridge.nativeNetHostKeyAccept(
+                Core.ctx,
+                bridgeId(place),
+                fingerprint.toByteArray(Charsets.UTF_8),
+            )
+            onDecision(place, rc, done)
+        }
+    }
+
+    fun replace(place: Place, fingerprint: String, done: (Boolean, String) -> Unit) {
+        Core.net {
+            val rc = NativeBridge.nativeNetHostKeyReplace(
+                Core.ctx,
+                bridgeId(place),
+                fingerprint.toByteArray(Charsets.UTF_8),
+            )
+            onDecision(place, rc, done)
+        }
+    }
+
+    private fun onDecision(place: Place, rc: Int, done: (Boolean, String) -> Unit) {
+        if (rc == 0) {
+            statuses[place.id] = NetStates.keyDecided(status(place.id))
+            notify(place.id)
+            warmed = false
+            warmPlace(place)
+            Core.main { done(true, "") }
+        } else {
+            val message = Core.lastError()
+            Core.main { done(false, message) }
+        }
+    }
+
+    /** Forget the caching of the warm-up so the next start re-probes. */
+    fun resetWarmUp() {
+        warmed = false
+    }
+}

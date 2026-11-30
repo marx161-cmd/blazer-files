@@ -1,0 +1,84 @@
+blazer-files — notices
+========================
+
+This Android app is GPL-3.0-only, like the Rust core it wraps.
+
+Third-party material reused
+---------------------------
+
+1. twig (https://github.com/.../twig, GPL-3.0) — resource and layout reuse only.
+   Files taken or adapted from `app/src/main/res`:
+   - `values/colors.xml`, `values-night/colors.xml` (palette),
+   - `values/attrs.xml` (the nine `twig*` theme attributes),
+   - `values/themes.xml` (the DayNight + OLED theme structure),
+   - `color/{bg,surface,toolbar,divider,path_bar,path_bar_active,primary_dark}.xml`,
+   - `drawable/row_bg.xml`, `drawable/selection_button_bg.xml`,
+     `drawable/info_button_bg.xml`,
+   - the vector icons `ic_chevron_down`, `ic_chevron_right`, `ic_close`,
+     `ic_copy`, `ic_delete`, `ic_file`, `ic_file_apk`, `ic_file_apk_bundle`,
+     `ic_file_archive`, `ic_file_audio`, `ic_file_doc`, `ic_file_image`,
+     `ic_file_pdf`, `ic_file_video`, `ic_folder`, `ic_folder_android`,
+     `ic_folder_dcim`, `ic_folder_documents`, `ic_folder_download`,
+     `ic_folder_movies`, `ic_folder_music`, `ic_folder_pictures`, `ic_info`,
+     `ic_move`, `ic_new_folder`, `ic_pane_to_left`, `ic_pane_to_right`,
+     `ic_refresh`, `ic_rename`, `ic_search`, `ic_sel_check`, `ic_sort`,
+     `ic_storage`, `ic_storage_root`, `ic_up`, `ic_document_tree`
+     (the per-icon `android:tint` attribute was removed so the row can tint
+     them),
+   - the row / pane / strip layout shapes of `item_file.xml`,
+     `fragment_pane.xml`, `action_strip.xml` and `dialog_copy_progress.xml`,
+     rewritten against this app's own views and ids,
+   - the design of `PaneLayout` (single-pane track that scrolls one pane width,
+     dual-pane middle strip).
+   Not reused: `PaneViewModel`, `PaneFragment`, `FileAdapter` and the rest of
+   twig's Kotlin; the browser here is written against the Rust core.
+
+2. crDroid DocumentsUI (`packages/apps/DocumentsUI`, Apache-2.0):
+   - `picker/TrampolineActivity.kt` and `picker/ComponentUtils.kt` are lifted
+     with their Apache-2.0 headers intact; only the package names, the missing
+     DEBUG-gated log and the `PickActivity` reference were changed.
+   - The picker rules implemented in `picker/PickActivity.kt`,
+     `picker/LocalDoc.kt` and `picker/MimeMatch.kt` follow
+     `picker/ActionHandler.java`, `base/MimeTypes.java` and
+     `picker/Config.java` as documented in `study/04_picker_contract.md`.
+
+3. AndroidX (Apache-2.0) — appcompat, recyclerview, fragment, core, lifecycle.
+
+4. Daemon icon set (GPL-3.0) — `~/.local/share/icons/Daemon-Icons`,
+   by Jorge Cabrera (ju1464) with Brokoli-mate; see the set's `CREDITS` and
+   `LICENSE` (GPL-3.0).  The 41 `res/drawable/ic_daemon_*.xml` vectors are
+   generated from its `scalable/` SVGs by `tools/daemon_icons.py` (single
+   colour: every fill/stroke becomes #FFFFFFFF and the app tints at runtime;
+   teal #66FFE8, red #FF0062 for destructive actions).  The original icons ship
+   in #5DF4FE.
+   Sources used: `places/folder.svg`, `places/folder-downloads.svg`,
+   `places/folder-music.svg`, `places/folder-pictures.svg`,
+   `places/folder-videos.svg`, `places/folder-documents.svg`,
+   `places/user-home.svg`, `places/folder-root.svg`,
+   `places/network-server.svg`, `devices/drive-harddisk.svg`,
+   `devices/media-flash-sd-mmc.svg`, `devices/media-flash.svg`,
+   `mimes/text-x-generic.svg`, `mimes/image-x-generic.svg`,
+   `mimes/video-x-generic.svg`, `mimes/audio-x-generic.svg`,
+   `mimes/application-pdf.svg`, `mimes/package-x-generic.svg`,
+   `mimes/application-x-executable.svg`, `mimes/text-html.svg`,
+   `mimes/application-octet-stream.svg`, `actions/go-up.svg`,
+   `actions/view-sort-ascending.svg`, `actions/view-refresh.svg`,
+   `actions/folder-new.svg`, `actions/document-new.svg`,
+   `actions/edit-copy.svg`, `actions/edit-cut.svg`, `actions/edit-paste.svg`,
+   `actions/edit-delete.svg`, `actions/edit-rename.svg`,
+   `actions/edit-find.svg`, `actions/document-properties.svg`,
+   `actions/edit-select-all.svg`, `actions/view-hidden.svg`,
+   `actions/dialog-rows-and-columns.svg`, `actions/settings.svg`,
+   `actions/dialog-cancel.svg`, `actions/media-playback-pause.svg`,
+   `actions/media-playback-start.svg`, `actions/edit-find-replace.svg`.
+
+5. Holo flicker: the *look* is taken from the owner's Lawnchair edge-dock
+   shader (`lawnchair/assets/edgedock/dock.agsl`, local patch 2026-11-22) and
+   made much lighter.  The shader here (`ui/holo/HoloShader.kt`) is a new,
+   smaller AGSL pass (scan lines, a sweep, a shimmer); no line of the dock
+   shader was copied, and the dock's glitch slices, colour rim and materialise
+   beam are not present.
+
+The Rust core in `../rust/` is GPL-3.0-only and is linked into
+`libblazer_fs_core.so`.  The SFTP backend is `../rust/crates/fs-net`
+(GPL-3.0-only, same workspace).

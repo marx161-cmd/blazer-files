@@ -1,0 +1,16 @@
+# Review proofs for study/12_review_root_fixes.md.  Not part of any
+# product workspace; depends on the real crates by path and builds into a
+# target dir given by CARGO_TARGET_DIR (run.sh puts it outside the tree).
+[workspace]
+
+[package]
+name = "review12-proofs"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+fs-types = { path = "../../rust/crates/fs-types" }
+fs-backend = { path = "../../rust/crates/fs-backend" }
+fs-local = { path = "../../rust/crates/fs-local" }
+fs-root = { path = "../../rust/crates/fs-root" }

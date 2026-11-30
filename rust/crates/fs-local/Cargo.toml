@@ -1,0 +1,15 @@
+[package]
+name = "fs-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Local POSIX backend on rustix: paths as bytes, *at syscalls, fast copy, inotify diffs"
+
+[dependencies]
+fs-types.workspace = true
+fs-backend.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

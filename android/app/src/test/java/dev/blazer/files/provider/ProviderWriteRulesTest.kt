@@ -1,0 +1,166 @@
+package dev.blazer.files.provider
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The provider-side rules of a writable fd (task 3b), as plain Kotlin:
+ *
+ * - the six Android modes and their bridge codes (the Rust half is pinned by
+ *   `android/rust-jni/tests/doc.rs`);
+ * - `Document.FLAG_SUPPORTS_WRITE` only where a write can actually be served;
+ * - the high-water size a proxy fd reports after a write.
+ *
+ * No Android object is created here: the `Document` constant and the mode
+ * booleans are inlined values, so this runs as a host test.
+ */
+class ProviderWriteRulesTest {
+
+    @Test
+    fun theSixAndroidModesMapToTheBridgeCodes() {
+        assertEquals(OpenMode.NATIVE_READ, OpenMode.parse("r")!!.native)
+        assertEquals(OpenMode.NATIVE_WRITE, OpenMode.parse("w")!!.native)
+        // "wt" is "w" with an explicit truncate; Android treats them the same.
+        assertEquals(OpenMode.NATIVE_WRITE, OpenMode.parse("wt")!!.native)
+        assertEquals(OpenMode.NATIVE_READ_WRITE, OpenMode.parse("rw")!!.native)
+        assertEquals(OpenMode.NATIVE_APPEND, OpenMode.parse("wa")!!.native)
+        // "rwt" truncates *and* reads; neither code 1 nor 2 can express that,
+        // which is why this layer extends the bridge with one more code.
+        assertEquals(OpenMode.NATIVE_READ_WRITE_TRUNCATE, OpenMode.parse("rwt")!!.native)
+    }
+
+    @Test
+    fun eachModeKeepsItsDirectionAndTruncation() {
+        val r = OpenMode.parse("r")!!
+        assertTrue(r.read); assertFalse(r.write); assertFalse(r.truncate); assertFalse(r.append)
+
+        for (text in listOf("w", "wt")) {
+            val w = OpenMode.parse(text)!!
+            assertFalse(text, w.read)
+            assertTrue(text, w.write)
+            assertTrue(text, w.truncate)
+            assertFalse(text, w.append)
+        }
+
+        val rw = OpenMode.parse("rw")!!
+        assertTrue(rw.read); assertTrue(rw.write); assertFalse(rw.truncate); assertFalse(rw.append)
+
+        val wa = OpenMode.parse("wa")!!
+        assertFalse(wa.read); assertTrue(wa.write); assertFalse(wa.truncate); assertTrue(wa.append)
+
+        val rwt = OpenMode.parse("rwt")!!
+        assertTrue(rwt.read); assertTrue(rwt.write); assertTrue(rwt.truncate); assertFalse(rwt.append)
+    }
+
+    @Test
+    fun anythingElseIsRefusedRatherThanGuessed() {
+        for (text in listOf("", "a", "R", "rwx", "w+t", "r+", "wt ")) {
+            assertNull("mode '$text' must not parse", OpenMode.parse(text))
+        }
+    }
+
+    @Test
+    fun onlyKindThatCanServeAWriteAdvertisesTheFlag() {
+        // Document.FLAG_SUPPORTS_WRITE = 1 << 9.  Restated rather than read from
+        // the framework: the unit-test android.jar zeroes every constant field,
+        // so comparing against it would assert 0 == 0.
+        assertEquals("Document.FLAG_SUPPORTS_WRITE", 512, DocumentOps.FLAG_SUPPORTS_WRITE)
+
+        for (kind in listOf(
+            DocIds.Kind.LOCAL,
+            DocIds.Kind.SYSTEM_ROOT,
+            DocIds.Kind.SYNTHETIC,
+        )) {
+            val file = DocumentOps.documentFlags(
+                kind = kind,
+                isDirectory = false,
+                isRoot = false,
+                canCreate = false,
+            )
+            assertTrue("$kind file", file and DocumentOps.FLAG_SUPPORTS_WRITE != 0)
+            // A directory takes children only where create is implemented; the
+            // full flag word (including delete/rename/move) is pinned in
+            // DocumentOpsTest.
+            val dir = DocumentOps.documentFlags(
+                kind = kind,
+                isDirectory = true,
+                isRoot = false,
+                canCreate = false,
+            )
+            assertEquals("$kind dir", 0, dir and DocumentOps.FLAG_DIR_SUPPORTS_CREATE)
+            assertEquals("$kind dir", 0, dir and DocumentOps.FLAG_SUPPORTS_WRITE)
+        }
+
+        // FS_NET is refused for write modes (review 3a F1), and for create,
+        // delete and rename too, so it must not promise one.
+        assertEquals(
+            0,
+            DocumentOps.documentFlags(
+                kind = DocIds.Kind.NETWORK,
+                isDirectory = false,
+                isRoot = false,
+                canCreate = false,
+            ),
+        )
+        assertEquals(
+            0,
+            DocumentOps.documentFlags(
+                kind = DocIds.Kind.NETWORK,
+                isDirectory = true,
+                isRoot = false,
+                canCreate = true,
+            ),
+        )
+    }
+
+    @Test
+    fun aWriteRaisesTheReportedSizeOnlyWhenItReachesPastIt() {
+        // Open size 10.  An interior overwrite is not visible through onGetSize.
+        assertEquals(10, grownSize(size = 10, offset = 2, written = 2, append = false))
+        // A write ending exactly at the old size changes nothing either.
+        assertEquals(10, grownSize(size = 10, offset = 8, written = 2, append = false))
+        // Past it: the high-water mark is the end of the write.
+        assertEquals(20, grownSize(size = 10, offset = 18, written = 2, append = false))
+        // A zero-length write cannot grow anything.
+        assertEquals(10, grownSize(size = 10, offset = 100, written = 0, append = false))
+    }
+
+    @Test
+    fun appendGrowsTheReportedSizeByWhatWasWrittenWhateverTheOffset() {
+        // An append fd ignores the offset: every byte lands at the end.
+        assertEquals(13, grownSize(size = 10, offset = 0, written = 3, append = true))
+        assertEquals(15, grownSize(size = 13, offset = 0, written = 2, append = true))
+        assertEquals(13, grownSize(size = 13, offset = 0, written = 0, append = true))
+    }
+
+    @Test
+    fun anOffsetNearTheLongMaximumDoesNotWrapTheSize() {
+        assertEquals(
+            Long.MAX_VALUE,
+            grownSize(size = 1, offset = Long.MAX_VALUE - 1, written = 4, append = false),
+        )
+        assertEquals(
+            Long.MAX_VALUE,
+            grownSize(size = Long.MAX_VALUE - 1, offset = 0, written = 4, append = true),
+        )
+    }
+
+    @Test
+    fun coreErrorCodesMapToTheErrnosAFuseCallerSees() {
+        // The numbers are the positive FsErrorKind codes; the native call
+        // returns them negated (see rust-jni/src/abi.rs).
+        assertEquals(2, errnoForCoreCode(1)) // NotFound -> ENOENT
+        assertEquals(13, errnoForCoreCode(6)) // AccessDenied -> EACCES
+        assertEquals(30, errnoForCoreCode(7)) // ReadOnly -> EROFS
+        assertEquals(28, errnoForCoreCode(11)) // NoSpace -> ENOSPC
+        assertEquals(110, errnoForCoreCode(16)) // Timeout -> ETIMEDOUT
+        assertEquals(4, errnoForCoreCode(17)) // Interrupted -> EINTR
+        assertEquals(5, errnoForCoreCode(18)) // Disconnected -> EIO
+        assertEquals(16, errnoForCoreCode(23)) // Busy -> EBUSY
+        assertEquals(5, errnoForCoreCode(12)) // NotSupported -> EIO
+        assertEquals(5, errnoForCoreCode(22)) // Internal -> EIO
+    }
+}

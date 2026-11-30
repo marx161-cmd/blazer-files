@@ -1,0 +1,28 @@
+[package]
+name = "fs-sort"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Automatic file sorter: rules, matching, templates, plan, journalled run, undo, arrival trigger"
+
+[dependencies]
+fs-types.workspace = true
+fs-backend.workspace = true
+fs-local.workspace = true
+fs-jobs.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+fs-backend.workspace = true
+fs-types.workspace = true
+fs-local.workspace = true
+fs-jobs.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+regex.workspace = true

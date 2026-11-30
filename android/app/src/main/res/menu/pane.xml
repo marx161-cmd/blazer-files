@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <item
+        android:id="@+id/menu_display"
+        android:title="@string/settings_title"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/menu_theme"
+        android:title="@string/theme_title"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/menu_sort"
+        android:title="@string/sort_title"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/menu_panes"
+        android:title="@string/action_switch"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/menu_holo"
+        android:title="@string/theme_holo"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/menu_add_place"
+        android:title="@string/net_add_place"
+        app:showAsAction="never" />
+</menu>

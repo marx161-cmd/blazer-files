@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Vertical action column, X-plore style, after twig's action_strip.xml
+     (GPL-3.0, see NOTICE).  Icons are the Daemon set (converted by
+     tools/daemon_icons.py), tinted at runtime: teal, red for Delete. -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/strip"
+    android:layout_width="52dp"
+    android:layout_height="match_parent"
+    android:background="?attr/twigBar"
+    android:fillViewport="true"
+    android:scrollbars="none">
+
+    <LinearLayout
+        android:id="@+id/strip_grid"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <LinearLayout android:id="@+id/strip_up" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_up" />
+            <TextView style="@style/StripLabel" android:text="@string/action_up" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/strip_sort" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_sort" />
+            <TextView style="@style/StripLabel" android:text="@string/action_sort" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/strip_refresh" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_refresh" />
+            <TextView style="@style/StripLabel" android:text="@string/action_refresh" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/strip_new" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_new_folder" />
+            <TextView style="@style/StripLabel" android:text="@string/action_new" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="?attr/twigDivider" />
+
+        <LinearLayout android:id="@+id/strip_copy" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_copy" />
+            <TextView style="@style/StripLabel" android:text="@string/action_copy" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/strip_move" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_cut" />
+            <TextView style="@style/StripLabel" android:text="@string/action_move" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/strip_rename" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_rename" />
+            <TextView style="@style/StripLabel" android:text="@string/action_rename" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/strip_delete" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" app:tint="?attr/blazerDanger" android:src="@drawable/ic_daemon_delete" />
+            <TextView style="@style/StripLabel" android:text="@string/action_delete" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="?attr/twigDivider" />
+
+        <LinearLayout android:id="@+id/strip_properties" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_properties" />
+            <TextView style="@style/StripLabel" android:text="@string/action_properties" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/strip_search" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_search" />
+            <TextView style="@style/StripLabel" android:text="@string/action_search" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/strip_hidden" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_hidden" />
+            <TextView style="@style/StripLabel" android:text="@string/action_hidden" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/strip_select_all" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_select_all" />
+            <TextView style="@style/StripLabel" android:text="@string/action_select_all" />
+        </LinearLayout>
+
+        <LinearLayout android:id="@+id/strip_switch" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_pane" />
+            <TextView style="@style/StripLabel" android:text="@string/action_switch" />
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>

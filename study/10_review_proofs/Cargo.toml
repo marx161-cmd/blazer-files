@@ -1,0 +1,41 @@
+[package]
+name = "review-fscore2-fixes2"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Review 10 = third review of fs-core step 2 (after the second fix round).
+# Copied from study/07_review_proofs; the 07 files are unchanged except
+# tests/common/mod.rs (tempdir prefix rv10-, new Faults::fail_write_prefix).
+#   tests/new10.rs    review-10 proofs (fixed_* / bug_* / measure_* by name).
+#   tests/live10.rs   review-10 live proofs (SFTP phone + local Samba),
+#                     BLAZER_NET_TESTS=1 only.
+# The 07 files:
+#   tests/regress.rs  re-runs the dangerous step-2 proofs; every test asserts the
+#                     FIXED behaviour (pass = fix verified).
+#   tests/new.rs      new findings; every test asserts the BUGGY behaviour
+#                     (pass = defect reproduced).
+#   tests/live.rs     live SFTP (phone) proofs, BLAZER_NET_TESTS=1 only.
+#   src/bin/mem07.rs  peak-RSS measurements, one operation per process.
+
+[dependencies]
+fs-types = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-types" }
+fs-backend = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-backend" }
+fs-local = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-local" }
+fs-jobs = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-jobs" }
+fs-net = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-net" }
+fs-archive = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-archive" }
+fs-sort = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-sort" }
+tempfile = "3"
+zip = { version = "4.6", default-features = false, features = ["deflate", "bzip2", "zstd", "aes-crypto", "time"] }
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zstd = "0.13"
+libc = "0.2"
+russh = "0.52"
+serde_json = "1"
+
+[patch.crates-io]
+smb-transport = { path = "/home/comrade/builds/android/blazer-documentsui/rust/vendor/smb-transport" }
+
+[workspace]

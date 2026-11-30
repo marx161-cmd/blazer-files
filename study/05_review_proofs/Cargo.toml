@@ -1,0 +1,13 @@
+[package]
+name = "review-fscore"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fs-types = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-types" }
+fs-backend = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-backend" }
+fs-local = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-local" }
+fs-jobs = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-jobs" }
+tempfile = "3"
+
+[workspace]

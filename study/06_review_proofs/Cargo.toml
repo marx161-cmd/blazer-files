@@ -1,0 +1,27 @@
+[package]
+name = "review-fscore2"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+fs-types = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-types" }
+fs-backend = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-backend" }
+fs-local = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-local" }
+fs-jobs = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-jobs" }
+fs-net = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-net" }
+fs-archive = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-archive" }
+fs-sort = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-sort" }
+tempfile = "3"
+zip = { version = "4.6", default-features = false, features = ["deflate", "bzip2", "zstd", "aes-crypto", "time"] }
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zstd = "0.13"
+sevenz-rust = { version = "0.6", default-features = false, features = ["compress", "aes256"] }
+libc = "0.2"
+lzma-rs = "0.3"
+
+[patch.crates-io]
+smb-transport = { path = "/home/comrade/builds/android/blazer-documentsui/rust/vendor/smb-transport" }
+
+[workspace]

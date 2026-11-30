@@ -1,0 +1,215 @@
+package dev.blazer.files.provider
+
+/**
+ * The rules of the provider's create / delete / rename / move operations (task
+ * 3c), as plain Kotlin.
+ *
+ * Nothing here touches an Android type, so the host tests pin every rule
+ * without Robolectric, and [BlazerDocumentsProvider] is the only place that
+ * turns a rule into a call.  The op numbers and the error codes are the bridge
+ * contract (`android/rust-jni/src/abi.rs`, `fsop.rs`), pinned by
+ * `DocumentOpsTest` against `NativeBridge`'s documentation and by
+ * `rust-jni/tests/fs_op.rs` against the core.
+ *
+ * Capability flags are computed here rather than inline in the provider so that
+ * "advertise only what is implemented" is one pure function with tests, not a
+ * claim spread over three call sites.
+ */
+internal object DocumentOps {
+
+    // -------------------------------------------------------------- contract
+
+    /** `blazer_fs_op` op numbers (`blazer_fs_core::abi::FS_OP_*`). */
+    const val FS_OP_MKDIR = 1
+    const val FS_OP_CREATE_FILE = 2
+    const val FS_OP_REMOVE = 3
+    const val FS_OP_RENAME = 4
+
+    /** The typed core codes these rules have to recognise. */
+    const val CORE_EXISTS = 2
+    const val CORE_NOT_EMPTY = 5
+    const val CORE_CROSS_DEVICE = 8
+
+    /**
+     * The op one create request means: `Document.MIME_TYPE_DIR` is the
+     * framework's "new folder" and becomes `mkdir`; anything else is one empty
+     * file.
+     */
+    fun createOp(directory: Boolean): Int = if (directory) FS_OP_MKDIR else FS_OP_CREATE_FILE
+
+    // `DocumentsContract.Document` / `Root` capability bits, restated as values
+    // (the unit-test android.jar zeroes every constant field, so a test that
+    // read them from the framework would assert 0 == 0).
+    /** `Document.FLAG_SUPPORTS_WRITE`. */
+    const val FLAG_SUPPORTS_WRITE = 0x00000200
+    /** `Document.FLAG_SUPPORTS_DELETE`. */
+    const val FLAG_SUPPORTS_DELETE = 0x00000004
+    /** `Document.FLAG_SUPPORTS_RENAME`. */
+    const val FLAG_SUPPORTS_RENAME = 0x00000002
+    /** `Document.FLAG_DIR_SUPPORTS_CREATE` (a directory that takes new children). */
+    const val FLAG_DIR_SUPPORTS_CREATE = 0x00000008
+    /** `Root.FLAG_SUPPORTS_CREATE` (the picker may create inside this root). */
+    const val ROOT_FLAG_SUPPORTS_CREATE = 0x00000008
+    /** `Root.FLAG_LOCAL_ONLY`. */
+    const val ROOT_FLAG_LOCAL_ONLY = 0x00000004
+
+    /**
+     * `Document.FLAG_SUPPORTS_MOVE` (1 << 6).
+     *
+     * **Deliberately not advertised.**  `moveDocument` is implemented only inside
+     * one root; a move to another root is a copy plus a delete, which does not
+     * exist yet, so the provider throws there.  A flag cannot say "same root
+     * only", and DocumentsUI's "Move to" would offer folders it cannot move to —
+     * so the bit is never set.  The value is kept here for the test that pins
+     * that, and so the next round finds it by name.
+     */
+    const val FLAG_SUPPORTS_MOVE_NOT_ADVERTISED = 0x00000040
+
+    // ------------------------------------------------------------------ names
+
+    /**
+     * Why [name] cannot be a new document name, or `null` when it can.
+     *
+     * A name is one path segment: a separator would create somewhere else, a
+     * NUL is not addressable, and `.`/`..` are directory steps, not names.  The
+     * check is on the *decoded* text the caller sent, so a name it could not
+     * mean is refused instead of being quietly reinterpreted.
+     */
+    fun nameProblem(name: String): String? {
+        if (name.isEmpty()) return "the name is empty"
+        if (name == "." || name == "..") return "the name is a directory step"
+        for (c in name) {
+            if (c == '/') return "the name contains a separator"
+            if (c == '\u0000') return "the name contains a NUL byte"
+        }
+        return null
+    }
+
+    /** [rel] without its last segment, or `null` when [rel] is the root itself. */
+    fun parentRelOf(rel: ByteArray): ByteArray? {
+        if (rel.isEmpty()) return null
+        var at = rel.size
+        while (at > 0 && rel[at - 1] != SLASH) at--
+        return if (at <= 1) ByteArray(0) else rel.copyOfRange(0, at - 1)
+    }
+
+    /** [rel]'s last segment; empty for an empty [rel]. */
+    fun lastSegmentOf(rel: ByteArray): ByteArray {
+        var at = rel.size
+        while (at > 0 && rel[at - 1] != SLASH) at--
+        return rel.copyOfRange(at, rel.size)
+    }
+
+    /** [parentRel] + `/` + [name], or just [name] below the root. */
+    fun childRelOf(parentRel: ByteArray, name: ByteArray): ByteArray {
+        if (parentRel.isEmpty()) return name
+        val out = ByteArray(parentRel.size + 1 + name.size)
+        System.arraycopy(parentRel, 0, out, 0, parentRel.size)
+        out[parentRel.size] = SLASH
+        System.arraycopy(name, 0, out, parentRel.size + 1, name.size)
+        return out
+    }
+
+    /**
+     * [source] with its last segment replaced by [name], or `null` when the
+     * codec refuses it ([source] is a root, or the name is not addressable).
+     *
+     * The parent is preserved byte for byte: a rename inside the same folder
+     * never changes the folder.
+     */
+    fun withName(source: DocIds.Doc, name: String): DocIds.Doc? {
+        val parent = parentRelOf(source.rel) ?: return null
+        if (nameProblem(name) != null) return null
+        val rel = childRelOf(parent, name.toByteArray(Charsets.UTF_8))
+        val encoded = try {
+            if (source.pkg != null) {
+                DocIds.encodeApps(source.pkg, rel)
+            } else {
+                DocIds.encodePath(source.rootId, rel)
+            }
+        } catch (e: IllegalArgumentException) {
+            return null
+        }
+        return DocIds.decode(encoded).getOrNull()
+    }
+
+    /**
+     * True when [name] is already the document's own name, so a "rename" to it
+     * is not a rename at all (pressing OK in DocumentsUI's dialog without
+     * editing the name sends exactly this).
+     *
+     * Compared as **bytes** against the path segment, not through
+     * [DocIds.displayName]: a name whose bytes are not valid UTF-8 displays with
+     * replacement characters, and comparing the display text would then claim
+     * two different names are equal.  A case change is not "the same name" —
+     * that is a real rename, handled by the providers' own rules.
+     */
+    fun isSameName(source: DocIds.Doc, name: String): Boolean =
+        lastSegmentOf(source.rel).contentEquals(name.toByteArray(Charsets.UTF_8))
+
+    // ------------------------------------------------------------------ flags
+
+    /**
+     * True when a directory of [kind] can take new children.  [hasPath] is
+     * false only for the synthetic `apps:` node itself, which names a listing
+     * of packages rather than a directory.
+     */
+    fun canCreateIn(kind: DocIds.Kind, hasPath: Boolean): Boolean = when (kind) {
+        DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT -> true
+        DocIds.Kind.SYNTHETIC -> hasPath
+        DocIds.Kind.NETWORK -> false
+    }
+
+    /**
+     * The capability word of one document row.
+     *
+     * - a network document advertises nothing: every write, create, delete and
+     *   rename on a place is refused in the core before it connects, so a flag
+     *   would be a promise we break on use;
+     * - a file advertises write, delete and rename;
+     * - a directory advertises delete and rename, plus
+     *   [FLAG_DIR_SUPPORTS_CREATE] when [canCreate] says new children can be
+     *   created in it;
+     * - a **root** document (`termux:`, `apps:`, `apps:<pkg>`) is never
+     *   deleted or renamed — deleting `termux:` would delete Termux home — so it
+     *   only ever keeps the create flag its directories need.
+     *
+     * Everything advertised here is implemented.  `moveDocument` works only
+     * inside one root, and a flag cannot express that, so
+     * [FLAG_SUPPORTS_MOVE_NOT_ADVERTISED] is never set (a "Move to" for another
+     * root would fail on use).
+     */
+    fun documentFlags(
+        kind: DocIds.Kind,
+        isDirectory: Boolean,
+        isRoot: Boolean,
+        canCreate: Boolean,
+    ): Int {
+        if (kind == DocIds.Kind.NETWORK) return 0
+        var flags = if (isDirectory) {
+            if (canCreate) FLAG_DIR_SUPPORTS_CREATE else 0
+        } else {
+            FLAG_SUPPORTS_WRITE
+        }
+        if (isRoot) return flags
+        flags = flags or FLAG_SUPPORTS_DELETE or FLAG_SUPPORTS_RENAME
+        return flags
+    }
+
+    /**
+     * The flags of one published root row.
+     *
+     * `Root.FLAG_SUPPORTS_CREATE` is advertised only where create *inside the
+     * root* is implemented: every path root can (local storage and the root
+     * daemon both serve it), but the synthetic `apps:` root lists packages and
+     * `createDocument` there always fails ("not a folder"), so it must not offer
+     * "New file"/"New folder".  Same rule as [canCreateIn], one row up.
+     */
+    fun rootFlags(kind: DocIds.Kind): Int = when (kind) {
+        DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT ->
+            ROOT_FLAG_LOCAL_ONLY or ROOT_FLAG_SUPPORTS_CREATE
+        DocIds.Kind.SYNTHETIC, DocIds.Kind.NETWORK -> ROOT_FLAG_LOCAL_ONLY
+    }
+
+    private const val SLASH: Byte = '/'.code.toByte()
+}

@@ -1,0 +1,239 @@
+package dev.blazer.files.ui
+
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import androidx.recyclerview.widget.RecyclerView
+import dev.blazer.files.Format
+import dev.blazer.files.R
+import dev.blazer.files.logic.IconTable
+import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.Selection
+
+/**
+ * Flattened-tree adapter.  Rows are tiny descriptors; everything displayed is
+ * read from the listing buffer at bind time (no per-entry objects), and a bind
+ * decodes each name at most once.
+ */
+class TreeAdapter(
+    private val prefs: Prefs,
+    private val callbacks: Callbacks,
+) : RecyclerView.Adapter<TreeAdapter.VH>() {
+
+    interface Callbacks {
+        fun onClick(row: Row)
+        fun onCheck(row: Row)
+        fun onLongClick(row: Row, anchor: View): Boolean
+        fun isExpanded(path: PathBytes): Boolean
+    }
+
+    /** Picker mode dims rows that cannot be picked; null = everything enabled. */
+    var rowEnabled: ((Row) -> Boolean)? = null
+
+    /** Roots rows ask this for their status line (network places: connected…). */
+    var rootSubtitle: ((RootItem) -> String?)? = null
+
+    private var rows: List<Row> = emptyList()
+    private var checked: Selection = Selection()
+    private var currentPath: PathBytes? = null
+    private var loadingPaths: Set<PathBytes> = emptySet()
+    private var query: String = ""
+    private var partial: Boolean = false
+
+    fun submit(
+        newRows: List<Row>,
+        checkedRows: Selection,
+        current: PathBytes?,
+        loading: Set<PathBytes>,
+        searchQuery: String,
+        partialListing: Boolean,
+    ) {
+        rows = newRows
+        checked = checkedRows
+        currentPath = current
+        loadingPaths = loading
+        query = searchQuery
+        partial = partialListing
+        notifyDataSetChanged()
+    }
+
+    /**
+     * Repaint only the rows whose checked state changed.  Membership is a
+     * hashed (parent, name) lookup, so no row path is built (review F12).
+     */
+    fun setChecked(checkedRows: Selection) {
+        val before = checked
+        checked = checkedRows
+        for (i in rows.indices) {
+            val row = rows[i]
+            if (row.isRootRow) continue
+            val was = before.contains(row.parentPath, row.rawName)
+            val now = checkedRows.contains(row.parentPath, row.rawName)
+            if (was != now) notifyItemChanged(i, PAYLOAD_SELECTION)
+        }
+    }
+
+    fun row(position: Int): Row? = rows.getOrNull(position)
+
+    override fun getItemCount(): Int = rows.size
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_file, parent, false)
+        return VH(view)
+    }
+
+    override fun onBindViewHolder(holder: VH, position: Int) {
+        rows.getOrNull(position)?.let { bind(holder, it) }
+    }
+
+    override fun onBindViewHolder(holder: VH, position: Int, payloads: MutableList<Any>) {
+        val row = rows.getOrNull(position) ?: return
+        if (payloads.isNotEmpty() && payloads[0] == PAYLOAD_SELECTION) {
+            bindCheck(holder, row)
+        } else {
+            bind(holder, row)
+        }
+    }
+
+    private fun bind(holder: VH, row: Row) {
+        val res = holder.itemView.resources
+        val density = res.displayMetrics.density
+        val iconPx = (prefs.iconDp * density).toInt()
+        val rowPx = (prefs.rowHeightDp * density).toInt()
+        holder.icon.layoutParams = holder.icon.layoutParams.apply {
+            width = iconPx
+            height = iconPx
+        }
+        holder.itemView.minimumHeight = rowPx
+        holder.name.textSize = prefs.nameSp
+        holder.meta.textSize = prefs.metaSp
+        holder.sub.textSize = prefs.metaSp
+
+        val indentPx = ((2 + row.depth * 14) * density).toInt()
+        (holder.content.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
+            it.marginStart = indentPx
+            holder.content.layoutParams = it
+        }
+
+        // Decode the name once and reuse it for the icon decision.
+        val name = row.name()
+        holder.name.text = name
+        val dir = row.isDir()
+        holder.indicator.visibility = if (dir) View.VISIBLE else View.INVISIBLE
+        holder.indicator.setImageResource(
+            if (dir && callbacks.isExpanded(row.pathBytes)) R.drawable.ic_chevron_down
+            else R.drawable.ic_chevron_right
+        )
+        if (row.isRootRow) {
+            val root = row.root!!
+            holder.icon.setImageResource(IconTable.drawableForPlace(root.kind, root.path))
+            holder.icon.setColorFilter(rootTint(root))
+        } else {
+            holder.icon.setImageResource(
+                if (dir) IconTable.drawableForFolder(name)
+                else IconTable.drawableForFile(row.mimeString(), row.extension())
+            )
+            holder.icon.setColorFilter(IconTable.TEAL)
+        }
+
+        val link = row.linkTarget()
+        if (link != null) {
+            holder.sub.visibility = View.VISIBLE
+            holder.sub.text = "→ $link"
+        } else {
+            holder.sub.visibility = View.GONE
+        }
+
+        holder.meta.text = metaText(row, dir)
+        holder.meta.visibility = if (holder.meta.text.isNullOrEmpty()) View.GONE else View.VISIBLE
+
+        holder.itemView.isActivated = !row.isRootRow && row.isDir() && row.pathBytes == currentPath
+
+        val loading = loadingPaths.contains(row.pathBytes)
+        holder.progress.visibility = if (loading) View.VISIBLE else View.GONE
+
+        holder.check.visibility = if (row.isRootRow) View.GONE else View.VISIBLE
+        bindCheck(holder, row)
+
+        val enabled = rowEnabled?.invoke(row) ?: true
+        holder.itemView.alpha = if (enabled) 1f else 0.45f
+        if (partial && row.isRootRow) {
+            holder.meta.visibility = View.VISIBLE
+            holder.meta.text = "partial listing"
+        }
+    }
+
+    private fun bindCheck(holder: VH, row: Row) {
+        val on = !row.isRootRow && checked.contains(row.parentPath, row.rawName)
+        holder.check.alpha = if (on) 1f else 0.45f
+        holder.check.setColorFilter(
+            if (on) IconTable.TEAL else holder.itemView.context.getColor(R.color.text_secondary)
+        )
+    }
+
+    /**
+     * The icon tint of a place row: teal normally, red when the place is
+     * unreachable or its host key changed, dimmed while connecting.
+     */
+    private fun rootTint(root: RootItem): Int = when (root.kind) {
+        3 -> {
+            val status = NetSession.status(root.placeId ?: -1)
+            when (status.state) {
+                dev.blazer.files.logic.NetStates.State.UNREACHABLE -> IconTable.RED
+                dev.blazer.files.logic.NetStates.State.HOST_KEY_CHANGED -> IconTable.RED
+                dev.blazer.files.logic.NetStates.State.CONNECTING -> 0x9966FFE8.toInt()
+                else -> IconTable.TEAL
+            }
+        }
+        else -> IconTable.TEAL
+    }
+
+    private fun metaText(row: Row, dir: Boolean): String {
+        val parts = ArrayList<String>(2)
+        if (!row.isRootRow) {
+            if (!dir) parts.add(Format.size(row.size()))
+            val date = Format.date(row.mtimeNs())
+            if (date.isNotEmpty()) parts.add(date)
+        } else {
+            val live = rootSubtitle?.invoke(row.root!!)
+            val sub = live ?: row.root?.subtitle
+            sub?.takeIf { it.isNotEmpty() }?.let { parts.add(it) }
+        }
+        if (row.isError()) parts.add("unreadable")
+        return parts.joinToString("  ")
+    }
+
+    inner class VH(view: View) : RecyclerView.ViewHolder(view) {
+        val content: LinearLayout = view.findViewById(R.id.row_content)
+        val indicator: ImageView = view.findViewById(R.id.indicator)
+        val icon: ImageView = view.findViewById(R.id.icon)
+        val name: TextView = view.findViewById(R.id.name)
+        val sub: TextView = view.findViewById(R.id.sub)
+        val meta: TextView = view.findViewById(R.id.meta)
+        val check: ImageView = view.findViewById(R.id.check)
+        val progress: ProgressBar = view.findViewById(R.id.progress)
+
+        init {
+            // adapterPosition is NO_POSITION in the window between
+            // notifyDataSetChanged and the next layout (review C5).
+            view.setOnClickListener {
+                rows.getOrNull(bindingAdapterPosition)?.let { callbacks.onClick(it) }
+            }
+            view.setOnLongClickListener {
+                val row = rows.getOrNull(bindingAdapterPosition) ?: return@setOnLongClickListener false
+                callbacks.onLongClick(row, it)
+            }
+            check.setOnClickListener {
+                rows.getOrNull(bindingAdapterPosition)?.let { callbacks.onCheck(it) }
+            }
+        }
+    }
+
+    companion object {
+        const val PAYLOAD_SELECTION = "sel"
+    }
+}

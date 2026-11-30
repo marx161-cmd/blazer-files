@@ -1,0 +1,2546 @@
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/NativeBridge.kt ./android/app/src/main/java/dev/blazer/files/NativeBridge.kt
+--- /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/NativeBridge.kt	2026-11-28 01:06:46.537077317 +0100
++++ ./android/app/src/main/java/dev/blazer/files/NativeBridge.kt	2026-11-29 22:24:19.255701587 +0100
+@@ -63,6 +63,19 @@
+     external fun nativeStatfs(ctx: Long, location: ByteArray): ByteArray?
+     external fun nativeCaps(ctx: Long, location: ByteArray): Long
+ 
++    // document handles (provider IO; read-only in this phase)
++    /** Handle id (> 0), or a negative typed error code. */
++    external fun nativeDocOpen(ctx: Long, location: ByteArray, readOnly: Boolean): Long
++
++    /** Fills [buf] from [offset]; bytes read (0 at EOF), negative on error. */
++    external fun nativeDocRead(handle: Long, offset: Long, buf: ByteArray): Int
++
++    /** The size a proxy fd reports, or -1 when unknown (check the error code). */
++    external fun nativeDocSize(handle: Long): Long
++
++    /** 0, or a negative typed error code (a second close is a typed error). */
++    external fun nativeDocClose(handle: Long): Int
++
+     // live refresh
+     external fun nativeWatchStart(ctx: Long, location: ByteArray): Long
+     external fun nativeWatchPoll(handle: Long): ByteArray?
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt ./android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt
+--- /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt	2026-11-29 21:29:07.841386134 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt	2026-11-30 00:39:05.280482938 +0100
+@@ -7,27 +7,38 @@
+ import android.provider.DocumentsContract.Document
+ import android.provider.DocumentsContract.Root
+ import android.provider.DocumentsProvider
++import android.util.Log
+ import android.webkit.MimeTypeMap
++import dev.blazer.files.logic.PathBytes
+ import java.io.File
+ import java.io.FileNotFoundException
+ import java.io.IOException
+ import java.util.Locale
+ 
+ /**
+- * Our own DocumentsProvider, phase 1 (plan `2026-11-29-documents-provider`).
++ * Our own DocumentsProvider (plan `2026-11-29-documents-provider`, phases 1-2).
+  *
+- * Only the two local roots (`sd`, `dl`) are published.  No create, no write, no
+- * thumbnail, no search, no network: every docId is decoded by [DocIds] and
+- * anything outside the published roots fails with `FileNotFoundException`, so
+- * the default `DocumentsProvider` behaviour cannot leak a root we did not
+- * intend to publish.
++ * Six roots are published: `sd` and `dl` are read with `java.io.File` exactly as
++ * in phase 1; `termux`, `apps`, `root` and `tmp` are served by the Rust core
++ * through `blazer-rootd` (uid 0) on the provider's own native session
++ * ([ProviderIo]).  `comrade` (network) is a known root id but is not published
++ * yet.
+  *
+- * Document ids name a path relative to a root, never an absolute path: the
+- * provider is the trust boundary for what a caller can open.
++ * Read-only: no create, no write, no delete, no rename, no move, no search, no
++ * thumbnails.  Document flags are 0 everywhere, and `openDocument` refuses every
++ * mode but `"r"`.  A docId is decoded by [DocIds] and anything outside the
++ * published roots fails with `FileNotFoundException`, so the default
++ * `DocumentsProvider` behaviour cannot leak a root we did not intend to publish.
+  */
+ class BlazerDocumentsProvider : DocumentsProvider() {
+ 
+-    override fun onCreate(): Boolean = true
++    override fun onCreate(): Boolean {
++        // Cheap: the native session and the daemon extraction happen on the
++        // first root operation, not in a provider create that may only serve a
++        // `queryRoots`.
++        context?.let { ProviderIo.attach(it) }
++        return true
++    }
+ 
+     // ------------------------------------------------------------------ roots
+ 
+@@ -35,47 +46,107 @@
+         // The projection is deliberately ignored: a caller-supplied projection
+         // would have to be intersected with the columns we actually fill, and
+         // a fixed superset is what the framework reads anyway.
++        // A picker refresh is also the moment a newly installed package may
++        // appear: rebuild the label sweep on the next apps query.
++        invalidateLabels()
+         val cursor = MatrixCursor(ROOT_COLUMNS)
+         for (rootId in PUBLISHED_ROOTS) {
+             val root = DocIds.root(rootId) ?: continue
+-            val docId = DocIds.encodePath(rootId, ByteArray(0))
++            val docId = rootDocId(root)
+             val row = cursor.newRow()
+             row.add(Root.COLUMN_ROOT_ID, docId)
+             row.add(Root.COLUMN_DOCUMENT_ID, docId)
+             row.add(Root.COLUMN_TITLE, root.title)
+-            // Local filesystem only; phase 1 has no create and no thumbnails.
++            // Local files only; no SUPPORTS_CREATE, because create is not
++            // implemented and a flag would be a promise we break on use.
+             row.add(Root.COLUMN_FLAGS, Root.FLAG_LOCAL_ONLY)
+         }
+         return cursor
+     }
+ 
++    private fun rootDocId(root: DocIds.Root): String =
++        if (root.kind == DocIds.Kind.SYNTHETIC) {
++            DocIds.encodeApps(null, null)
++        } else {
++            DocIds.encodePath(root.id, ByteArray(0))
++        }
++
+     // -------------------------------------------------------------- documents
+ 
+     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
+         val doc = published(documentId)
+-        val file = fileFor(doc)
+-        if (!file.exists()) throw FileNotFoundException("no document: $documentId")
+         val cursor = MatrixCursor(DOCUMENT_COLUMNS, 1)
+-        addDocumentRow(cursor, doc, file)
++        when (kindOf(doc)) {
++            DocIds.Kind.LOCAL -> {
++                val file = fileFor(doc)
++                if (!file.exists()) throw FileNotFoundException("no document: $documentId")
++                addDocumentRow(cursor, doc, file)
++            }
++            DocIds.Kind.SYNTHETIC -> {
++                if (doc.pkg == null) {
++                    // The synthetic root itself: a directory with no path.
++                    addRow(cursor, doc, DocIds.displayName(doc), Document.MIME_TYPE_DIR, null, null)
++                } else {
++                    logDoc("queryDocument", documentId, doc)
++                    addRootRow(cursor, doc)
++                }
++            }
++            DocIds.Kind.SYSTEM_ROOT -> {
++                logDoc("queryDocument", documentId, doc)
++                addRootRow(cursor, doc)
++            }
++            DocIds.Kind.NETWORK -> throw FileNotFoundException("root not published: ${doc.rootId}")
++        }
+         return cursor
+     }
+ 
++    /** One document of a root kind: stat through the core, never `File`. */
++    private fun addRootRow(cursor: MatrixCursor, doc: DocIds.Doc) {
++        val result = ProviderIo.stat(rootLocation(doc))
++        val record = result.value
++            ?: throw FileNotFoundException(
++                "no document: ${DocIds.encode(doc)}${result.reason}${sessionNote()}"
++            )
++        addRow(
++            cursor,
++            doc,
++            displayNameOf(doc),
++            if (record.isDir) Document.MIME_TYPE_DIR else mimeOfName(record.name),
++            if (record.isDir) null else record.entry.size,
++            record.entry.mtimeNs?.let { it / NANOS_PER_MILLI },
++        )
++    }
++
+     override fun queryChildDocuments(
+         parentDocumentId: String,
+         projection: Array<out String>?,
+         sortOrder: String?,
+     ): Cursor {
+         val parent = published(parentDocumentId)
++        return when (kindOf(parent)) {
++            DocIds.Kind.LOCAL -> childOfLocal(parent)
++            // `apps:` lists the packages; `apps:<pkg>` lists inside the package.
++            DocIds.Kind.SYNTHETIC ->
++                if (parent.pkg == null) appsChildren() else rootChildren(parent)
++            DocIds.Kind.SYSTEM_ROOT -> rootChildren(parent)
++            DocIds.Kind.NETWORK -> throw FileNotFoundException("root not published: ${parent.rootId}")
++        }
++    }
++
++    /** Phase 1: `/storage/emulated/0` and `Download`, read with `java.io.File`. */
++    private fun childOfLocal(parent: DocIds.Doc): Cursor {
+         val dir = fileFor(parent)
+-        if (!dir.isDirectory) throw FileNotFoundException("not a directory: $parentDocumentId")
++        if (!dir.isDirectory) {
++            throw FileNotFoundException("not a directory: ${DocIds.encode(parent)}")
++        }
+         val rootPath = DocIds.root(parent.rootId)?.path
+             ?: throw FileNotFoundException("not a path root: ${parent.rootId}")
+ 
+         val children = try {
+             dir.listFiles()
+         } catch (e: SecurityException) {
+-            throw FileNotFoundException("cannot list: $parentDocumentId")
+-        } ?: throw FileNotFoundException("cannot list: $parentDocumentId")
++            throw FileNotFoundException("cannot list: ${DocIds.encode(parent)}")
++        } ?: throw FileNotFoundException("cannot list: ${DocIds.encode(parent)}")
+ 
+         children.sortWith(CHILD_ORDER)
+ 
+@@ -100,14 +171,99 @@
+         return cursor
+     }
+ 
++    /**
++     * Children of the `apps` root: the `/data/data` entries that look like a
++     * package name, listed as uid 0 through [ProviderIo].
++     *
++     * Labels come from one [sweepLabels] call for the whole list (never a query
++     * per child); the entry name is used for a package the sweep does not know.
++     */
++    private fun appsChildren(): Cursor {
++        val listing = ProviderIo.list(DATA_DATA_LOCATION, SORT_NAME, false, true)
++        val model = listing.value
++            ?: throw FileNotFoundException(
++                "cannot list: ${DocIds.encodeApps(null, null)}${listing.reason}${sessionNote()}"
++            )
++        val cursor = MatrixCursor(DOCUMENT_COLUMNS, model.positions)
++        for (position in 0 until model.positions) {
++            val index = model.entryIndexAt(position)
++            if (index < 0 || !model.isDir(index)) continue
++            val raw = model.nameBytes(index)
++            // The package field of an apps docId is a UTF-8 string; a name that
++            // does not round-trip cannot be addressed and is left out.
++            val name = String(raw, Charsets.UTF_8)
++            if (!name.toByteArray(Charsets.UTF_8).contentEquals(raw)) continue
++            if (!PackageNames.looksLike(name)) continue
++            val encoded = try {
++                DocIds.encodeApps(name, null)
++            } catch (e: IllegalArgumentException) {
++                continue
++            }
++            val doc = DocIds.decode(encoded).getOrNull() ?: continue
++            addRow(
++                cursor,
++                doc,
++                displayNameOf(doc),
++                Document.MIME_TYPE_DIR,
++                null,
++                model.mtimeNs(index)?.let { it / NANOS_PER_MILLI },
++            )
++        }
++        return cursor
++    }
++
++    /** Children of a root-kind directory, listed through the core. */
++    private fun rootChildren(parent: DocIds.Doc): Cursor {
++        logDoc("rootChildren", DocIds.encode(parent), parent)
++        val listing = ProviderIo.list(rootLocation(parent), SORT_NAME, false, true)
++        val model = listing.value
++            ?: throw FileNotFoundException(
++                "cannot list: ${DocIds.encode(parent)}${listing.reason}${sessionNote()}"
++            )
++        val cursor = MatrixCursor(DOCUMENT_COLUMNS, model.positions)
++        for (position in 0 until model.positions) {
++            val index = model.entryIndexAt(position)
++            if (index < 0) continue
++            val name = model.nameBytes(index)
++            // A listing never contains a separator or a NUL, but a document id
++            // must not be built from one if it ever did.
++            if (name.isEmpty() || name.contains(SLASH) || name.contains(NUL)) continue
++            val encoded = childDocId(parent, name) ?: continue
++            val doc = DocIds.decode(encoded).getOrNull() ?: continue
++            val isDir = model.isDir(index)
++            addRow(
++                cursor,
++                doc,
++                displayNameOf(doc),
++                if (isDir) Document.MIME_TYPE_DIR else mimeOfName(model.name(index)),
++                if (isDir) null else model.size(index),
++                model.mtimeNs(index)?.let { it / NANOS_PER_MILLI },
++            )
++        }
++        return cursor
++    }
++
+     override fun openDocument(
+         documentId: String,
+         mode: String,
+         cancellationSignal: CancellationSignal?,
+     ): ParcelFileDescriptor {
+-        // Phase 1 is read-only; phase 3 replaces this with the core handles.
++        // This phase is read-only: every other mode keeps the phase-1 refusal.
+         if (mode != "r") throw FileNotFoundException("writing is not enabled yet")
+         val doc = published(documentId)
++        return when (kindOf(doc)) {
++            DocIds.Kind.LOCAL -> openLocal(doc, documentId)
++            DocIds.Kind.SYNTHETIC -> {
++                if (doc.pkg == null) throw FileNotFoundException("not a file: $documentId")
++                openRoot(doc)
++            }
++            DocIds.Kind.SYSTEM_ROOT -> openRoot(doc)
++            DocIds.Kind.NETWORK -> throw FileNotFoundException("root not published: ${doc.rootId}")
++        }
++    }
++
++    /** Phase 1: a real kernel fd for local storage. */
++    private fun openLocal(doc: DocIds.Doc, documentId: String): ParcelFileDescriptor {
+         val file = fileFor(doc)
+         if (!file.exists()) throw FileNotFoundException("no document: $documentId")
+         if (file.isDirectory) throw FileNotFoundException("not a file: $documentId")
+@@ -123,6 +279,23 @@
+     }
+ 
+     /**
++     * A root-kind file: one stat (a directory has no bytes to serve, and the
++     * caller should hear that as `FileNotFoundException`, not as a failing fd),
++     * then a seekable proxy fd over the core's document handle.
++     */
++    private fun openRoot(doc: DocIds.Doc): ParcelFileDescriptor {
++        logDoc("openRoot", DocIds.encode(doc), doc)
++        val location = rootLocation(doc)
++        val stat = ProviderIo.stat(location)
++        val record = stat.value
++            ?: throw FileNotFoundException(
++                "no document: ${DocIds.encode(doc)}${stat.reason}${sessionNote()}"
++            )
++        if (record.isDir) throw FileNotFoundException("not a file: ${DocIds.encode(doc)}")
++        return ProviderIo.openRead(location)
++    }
++
++    /**
+      * The framework uses this when it hands out tree grants; it asks whether a
+      * document is a descendant of the granted tree.  Delegate to the codec so
+      * the answer is segment-aware (`x` is not the parent of `xy`) and fails
+@@ -135,6 +308,61 @@
+         return DocIds.isChild(parent, child)
+     }
+ 
++    // ------------------------------------------------------------------ names
++
++    /** An application label for an apps package document, when one resolves. */
++    private fun displayNameOf(doc: DocIds.Doc): String {
++        val pkg = doc.pkg
++        if (pkg != null && doc.rel.isEmpty()) appLabel(pkg)?.let { return it }
++        return DocIds.displayName(doc)
++    }
++
++    /**
++     * The label of an installed package, from one sweep of the package list.
++     *
++     * A cold `apps:` listing used to ask `PackageManager` once per package
++     * (~400 binder calls).  Now the first listing after a `queryRoots` costs one
++     * `getInstalledApplications(0)` call and the rest are map lookups; the map
++     * is dropped on every `queryRoots`, so a package installed later shows its
++     * label on the next picker refresh.  A package the sweep does not know falls
++     * back to the entry name (see [displayNameOf]).
++     */
++    private fun appLabel(pkg: String): String? = labels()[pkg]
++
++    /** The sweep, built once per invalidation.  Safe for concurrent binder calls. */
++    private fun labels(): Map<String, String> {
++        labelCache.cache?.let { return it }
++        synchronized(labelCache) {
++            labelCache.cache?.let { return it }
++            val built = sweepLabels()
++            labelCache.cache = built
++            return built
++        }
++    }
++
++    /** One binder call for the whole package list.  Empty on any refusal. */
++    private fun sweepLabels(): Map<String, String> {
++        val app = context ?: return emptyMap()
++        val manager = app.packageManager
++        return try {
++            val infos = manager.getInstalledApplications(0)
++            val out = HashMap<String, String>(infos.size * 2)
++            for (info in infos) {
++                out[info.packageName] = manager.getApplicationLabel(info).toString()
++            }
++            out
++        } catch (e: Exception) {
++            // A refused or wedged PackageManager must not break the listing:
++            // every package then shows its entry name, as before.
++            emptyMap()
++        }
++    }
++
++    /** Drop the sweep so the next `apps:` query rebuilds it. */
++    private fun invalidateLabels() {
++        synchronized(labelCache) { labelCache.cache = null }
++    }
++
+     // ------------------------------------------------------------------ paths
+ 
+     /** Decode a docId and refuse anything outside the published roots. */
+@@ -145,11 +373,80 @@
+         if (doc.rootId !in PUBLISHED_ROOTS) {
+             throw FileNotFoundException("root not published: ${doc.rootId}")
+         }
+-        if (doc.pkg != null) throw FileNotFoundException("synthetic roots are not published")
+         return doc
+     }
+ 
+     /**
++     * A note for a root-kind failure when this provider's own session never came
++     * up.  [ProviderIo.isConfigured] answers for *this* provider context, not
++     * for the pane's ([dev.blazer.files.ui.RootSupport.isConfigured]).
++     */
++    private fun sessionNote(): String =
++        if (ProviderIo.isConfigured()) "" else " (the provider's root session is not configured)"
++
++    // TEMP DIAG (remove): greppable, obviously temporary.
++    private fun logDoc(where: String, documentId: String, doc: DocIds.Doc) {
++        val path = runCatching { hex(absPathBytes(doc)) }.getOrElse { "err:${it.message}" }
++        Log.w("BlazerProvDoc", "$where id=$documentId root=${doc.rootId} path=$path")
++    }
++
++    private val HEX_DIGITS = "0123456789abcdef"
++
++    /** Lowercase hex, no separators. */
++    private fun hex(bytes: ByteArray): String {
++        val out = StringBuilder(bytes.size * 2)
++        for (b in bytes) {
++            val v = b.toInt() and 0xFF
++            out.append(HEX_DIGITS[v ushr 4]).append(HEX_DIGITS[v and 0x0F])
++        }
++        return out.toString()
++    }
++
++    private fun kindOf(doc: DocIds.Doc): DocIds.Kind =
++        DocIds.root(doc.rootId)?.kind
++            ?: throw FileNotFoundException("unknown root: ${doc.rootId}")
++
++    /**
++     * The absolute path bytes a document names, without touching the filesystem.
++     * `apps:<pkg>[:<rel>]` maps to `/data/data/<pkg>[/<rel>]`.
++     */
++    private fun absPathBytes(doc: DocIds.Doc): ByteArray {
++        val root = DocIds.root(doc.rootId)
++            ?: throw FileNotFoundException("unknown root: ${doc.rootId}")
++        return when (root.kind) {
++            DocIds.Kind.SYNTHETIC -> {
++                val pkg = doc.pkg ?: throw FileNotFoundException("the apps root has no path")
++                val base = DATA_DATA_PREFIX + pkg.toByteArray(Charsets.UTF_8)
++                if (doc.rel.isEmpty()) base else joinPath(base, doc.rel)
++            }
++            DocIds.Kind.NETWORK -> throw FileNotFoundException("root not published: ${doc.rootId}")
++            DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT -> {
++                val path = root.path
++                    ?: throw FileNotFoundException("not a path root: ${doc.rootId}")
++                val base = path.toByteArray(Charsets.UTF_8)
++                if (doc.rel.isEmpty()) base else joinPath(base, doc.rel)
++            }
++        }
++    }
++
++    /** The bridge location of a root-kind document: tag 2 plus the path bytes. */
++    private fun rootLocation(doc: DocIds.Doc): ByteArray =
++        PathBytes.rootLocationOf(PathBytes.of(absPathBytes(doc)))
++
++    /** The canonical id of a child named [name], or null when the codec refuses. */
++    private fun childDocId(parent: DocIds.Doc, name: ByteArray): String? = try {
++        val pkg = parent.pkg
++        when {
++            pkg != null -> DocIds.encodeApps(pkg, childRel(parent.rel, name))
++            kindOf(parent) == DocIds.Kind.SYNTHETIC ->
++                DocIds.encodeApps(String(name, Charsets.UTF_8), null)
++            else -> DocIds.encodePath(parent.rootId, childRel(parent.rel, name))
++        }
++    } catch (e: IllegalArgumentException) {
++        null
++    }
++
++    /**
+      * Root path + relative bytes as a [File].
+      *
+      * Phase 1 limitation: `java.io.File` takes a String and Android encodes it
+@@ -224,30 +521,66 @@
+     // ----------------------------------------------------------------- column
+ 
+     private fun addDocumentRow(cursor: MatrixCursor, doc: DocIds.Doc, file: File) {
++        addRow(
++            cursor,
++            doc,
++            DocIds.displayName(doc),
++            mimeOf(file),
++            if (file.isDirectory) null else file.length(),
++            file.lastModified(),
++        )
++    }
++
++    /**
++     * One document row.  [Document.COLUMN_SIZE] is set for files only, and
++     * [Document.COLUMN_LAST_MODIFIED] only when the backend knows a time.
++     * Flags stay 0: no create, no delete, no rename, no thumbnails.
++     */
++    private fun addRow(
++        cursor: MatrixCursor,
++        doc: DocIds.Doc,
++        displayName: String,
++        mime: String,
++        size: Long?,
++        mtimeMs: Long?,
++    ) {
+         val row = cursor.newRow()
+-        row.add(Document.COLUMN_DOCUMENT_ID, documentIdOf(doc))
+-        row.add(Document.COLUMN_DISPLAY_NAME, DocIds.displayName(doc))
+-        row.add(Document.COLUMN_MIME_TYPE, mimeOf(file))
+-        // No create, no delete, no rename, no thumbnails in phase 1.
++        row.add(Document.COLUMN_DOCUMENT_ID, DocIds.encode(doc))
++        row.add(Document.COLUMN_DISPLAY_NAME, displayName)
++        row.add(Document.COLUMN_MIME_TYPE, mime)
+         row.add(Document.COLUMN_FLAGS, 0)
+-        row.add(Document.COLUMN_LAST_MODIFIED, file.lastModified())
+-        if (!file.isDirectory) row.add(Document.COLUMN_SIZE, file.length())
++        if (mtimeMs != null) row.add(Document.COLUMN_LAST_MODIFIED, mtimeMs)
++        if (size != null) row.add(Document.COLUMN_SIZE, size)
+     }
+ 
+-    private fun documentIdOf(doc: DocIds.Doc): String = DocIds.encode(doc)
++    private fun mimeOf(file: File): String =
++        if (file.isDirectory) Document.MIME_TYPE_DIR else mimeOfName(file.name)
+ 
+-    private fun mimeOf(file: File): String {
+-        if (file.isDirectory) return Document.MIME_TYPE_DIR
+-        val name = file.name
++    private fun mimeOfName(name: String): String {
+         val dot = name.lastIndexOf('.')
+         if (dot <= 0 || dot == name.length - 1) return OCTET_STREAM
+         val ext = name.substring(dot + 1).lowercase(Locale.ROOT)
+         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: OCTET_STREAM
+     }
+ 
++    /**
++     * The label sweep: `packageName -> label`, one binder call, rebuilt after
++     * every `queryRoots`.  Guarded by its own monitor (binder threads).
++     */
++    private class LabelCache {
++        var cache: Map<String, String>? = null
++    }
++
++    private val labelCache = LabelCache()
++
+     private companion object {
+-        /** Phase 1 publishes exactly the two local roots. */
+-        val PUBLISHED_ROOTS = listOf("sd", "dl")
++        /** Published in this order; `comrade` is not published yet. */
++        val PUBLISHED_ROOTS = listOf("sd", "dl", "termux", "apps", "root", "tmp")
++
++        val DATA_DATA_PREFIX = "/data/data/".toByteArray(Charsets.UTF_8)
++
++        /** `apps` children are listed from here. */
++        val DATA_DATA_LOCATION: ByteArray = PathBytes.rootLocationOf(PathBytes.of("/data/data"))
+ 
+         val ROOT_COLUMNS = arrayOf(
+             Root.COLUMN_ROOT_ID,
+@@ -266,8 +599,11 @@
+         )
+ 
+         const val OCTET_STREAM = "application/octet-stream"
++        const val SORT_NAME = 0
++        const val NANOS_PER_MILLI = 1_000_000L
+ 
+         val SLASH: Byte = '/'.code.toByte()
++        val NUL: Byte = 0
+ 
+         /** Directories first, then byte-wise name order; hidden files included. */
+         val CHILD_ORDER: Comparator<File> = Comparator { a, b ->
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/provider/PackageNames.kt ./android/app/src/main/java/dev/blazer/files/provider/PackageNames.kt
+--- /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/provider/PackageNames.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/PackageNames.kt	2026-11-29 22:24:07.015270473 +0100
+@@ -0,0 +1,46 @@
++package dev.blazer.files.provider
++
++/**
++ * What counts as an application under `/data/data`.
++ *
++ * The `apps` root publishes the children of `/data/data` whose name looks like a
++ * package name.  The directory also holds non-package entries — `app`, `misc`,
++ * `user` from the multi-user layout, sometimes `lost+found` — and none of those
++ * are applications.
++ *
++ * The rule is the Java package-name grammar, ASCII only, at least two segments:
++ * every dot-separated segment starts with a letter or `_` and continues with
++ * letters, digits or `_`.  It is a heuristic by design (the provider cannot ask
++ * `PackageManager` about 400 names cheaply), so it is kept in one place with its
++ * own test.  Pure Kotlin: no Android, testable on the host.
++ */
++internal object PackageNames {
++
++    /** Longest name that can still be a package name (and a path segment). */
++    const val MAX_LEN = 255
++
++    fun looksLike(name: String): Boolean {
++        if (name.isEmpty() || name.length > MAX_LEN) return false
++        var segments = 0
++        var i = 0
++        while (i < name.length) {
++            if (!isStart(name[i])) return false
++            i++
++            while (i < name.length && name[i] != '.') {
++                if (!isPart(name[i])) return false
++                i++
++            }
++            segments++
++            if (i < name.length) {
++                i++ // the '.'
++                if (i == name.length) return false // trailing dot
++            }
++        }
++        return segments >= 2
++    }
++
++    private fun isStart(c: Char): Boolean =
++        c in 'a'..'z' || c in 'A'..'Z' || c == '_'
++
++    private fun isPart(c: Char): Boolean = isStart(c) || c in '0'..'9'
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt ./android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt
+--- /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt	2026-11-30 00:36:05.349318363 +0100
+@@ -0,0 +1,341 @@
++package dev.blazer.files.provider
++
++import android.content.Context
++import android.os.Handler
++import android.os.HandlerThread
++import android.os.ParcelFileDescriptor
++import android.os.ProxyFileDescriptorCallback
++import android.os.storage.StorageManager
++import android.system.ErrnoException
++import android.util.Log
++import android.system.OsConstants
++import dev.blazer.files.NativeBridge
++import dev.blazer.files.ui.RootSupport
++import dev.blazer.files.wire.ListingModel
++import dev.blazer.files.wire.PropertiesRecord
++import java.io.FileNotFoundException
++
++/**
++ * The DocumentsProvider's own core session, and the proxy fds it hands out.
++ *
++ * Why a second native context: a document held open by another app must not be
++ * able to queue ahead of the pane's listings, and the provider must not inherit
++ * a UI session that a pane cancel tore down (plan, "Sessions and threads").  The
++ * cost is one extra concurrency budget in-process and one root daemon process,
++ * started lazily on the first root operation.
++ *
++ * Threading: every callback of a proxy fd runs on the single
++ * `blazer-provider-io` [HandlerThread].  Nothing here touches the UI queue, the
++ * [dev.blazer.files.Core] pools or any lock the pane holds, so a slow root read
++ * can only delay other provider reads — never a listing.
++ *
++ * Read-only: [openRead] is the only open, the handle is opened read-only, and
++ * `onWrite`/`onFsync` refuse instead of pretending.  The core has no positional
++ * write yet, so a writable seekable fd cannot be built honestly.
++ */
++object ProviderIo {
++
++    private const val HANDLER_THREAD = "blazer-provider-io"
++
++    /** Sort key 0 (name), dirs first: the same order the pane's listing uses. */
++    private const val SORT_NAME = 0
++
++    @Volatile
++    private var appContext: Context? = null
++
++    @Volatile
++    private var handle: Long = 0L
++
++    /** Whether the root daemon path was told to [handle]. */
++    @Volatile
++    private var rootConfigured: Boolean = false
++
++    @Volatile
++    private var storage: StorageManager? = null
++
++    /** The callback thread, held so it is never collected and can be named. */
++    @Volatile
++    private var thread: HandlerThread? = null
++
++    @Volatile
++    private var handler: Handler? = null
++
++    /**
++     * Remember the provider's application context.  Cheap and idempotent: the
++     * native context and the daemon extraction happen on first use, never in
++     * `onCreate` (the system creates the provider for a mere `queryRoots`).
++     */
++    fun attach(context: Context) {
++        appContext = context.applicationContext
++    }
++
++    // ------------------------------------------------------------------ listings
++
++    /**
++     * List one root-kind directory through the core.
++     *
++     * The listing cache entry is freed before returning: [ListingModel] owns its
++     * own copy of the buffer, so keeping the native listing alive would only
++     * evict something the pane still needs.
++     */
++    fun list(location: ByteArray, sortKey: Int, reverse: Boolean, hidden: Boolean): IoResult<ListingModel> {
++        val ctx = try {
++            context()
++        } catch (t: Throwable) {
++            return IoResult(null, t.message ?: "provider IO is not available")
++        }
++        // TEMP DIAG (remove): the exact bytes the app sends and what comes back.
++        Log.w(TAG_DIAG, "list loc=${hex(location)}")
++        val id = NativeBridge.nativeList(ctx, location, sortKey, reverse, hidden)
++        if (id <= 0) {
++            Log.w(TAG_DIAG, "list err ${errDiag()}")
++            return IoResult(null, lastErrorText())
++        }
++        val bytes = try {
++            NativeBridge.nativeListBytes(ctx, id)
++        } finally {
++            NativeBridge.nativeListFree(ctx, id)
++        }
++        if (bytes == null) {
++            Log.w(TAG_DIAG, "list bytes err ${errDiag()} id=$id")
++            return IoResult(null, lastErrorText())
++        }
++        Log.w(TAG_DIAG, "list ok id=$id bytes=${bytes.size}")
++        return try {
++            IoResult(ListingModel(bytes), null)
++        } catch (t: Throwable) {
++            IoResult(null, "the listing could not be decoded")
++        }
++    }
++
++    /**
++     * Stat one root-kind document.  A null value plus this call's error text.
++     *
++     * Uses the core's properties record (the fixed 96-byte entry record at
++     * offset 8 plus the name blob) so no new bridge call is needed for a stat;
++     * `recursive = false`, so it is one or two stats inside the daemon.
++     */
++    fun stat(location: ByteArray): IoResult<PropertiesRecord> {
++        val ctx = try {
++            context()
++        } catch (t: Throwable) {
++            return IoResult(null, t.message ?: "provider IO is not available")
++        }
++        // TEMP DIAG (remove).
++        Log.w(TAG_DIAG, "stat loc=${hex(location)}")
++        val bytes = NativeBridge.nativeProperties(ctx, location, false)
++        if (bytes == null) {
++            Log.w(TAG_DIAG, "stat err ${errDiag()}")
++            return IoResult(null, lastErrorText())
++        }
++        val record = PropertiesRecord.decode(bytes)
++        if (record == null) {
++            Log.w(TAG_DIAG, "stat decode err bytes=${bytes.size}")
++            return IoResult(null, "the properties record could not be decoded")
++        }
++        Log.w(TAG_DIAG, "stat ok name=${record.name} dir=${record.isDir} size=${record.entry.size}")
++        return IoResult(record, null)
++    }
++
++    // ------------------------------------------------------------------- reading
++
++    /**
++     * A seekable read-only fd for one root-kind document.
++     *
++     * A proxy fd has to be able to answer `onGetSize`, so a document whose size
++     * cannot be resolved fails the open instead of serving -1.
++     */
++    fun openRead(location: ByteArray): ParcelFileDescriptor {
++        val app = appContext ?: throw FileNotFoundException("the provider was not initialised")
++        val ctx = context()
++        // TEMP DIAG (remove).
++        Log.w(TAG_DIAG, "openRead loc=${hex(location)}")
++        var docHandle = NativeBridge.nativeDocOpen(ctx, location, true)
++        if (docHandle <= 0) {
++            Log.w(TAG_DIAG, "openRead err ${errDiag()}")
++            throw FileNotFoundException(lastErrorText())
++        }
++        try {
++            var size = NativeBridge.nativeDocSize(docHandle)
++            if (size < 0) {
++                // -1 is "unknown" but also -NotFound: the error code says which.
++                if (NativeBridge.nativeLastErrorCode() != 0) {
++                    Log.w(TAG_DIAG, "openRead size err handle=$docHandle ${errDiag()}")
++                    throw FileNotFoundException(lastErrorText())
++                }
++                // Unknown: stat once through the core before giving up.
++                size = statSize(ctx, location)
++                Log.w(TAG_DIAG, "openRead size unknown, stat gave $size")
++                if (size < 0) throw FileNotFoundException("the size of this document is unknown")
++            }
++            val fd = storageManager(app).openProxyFileDescriptor(
++                ParcelFileDescriptor.MODE_READ_ONLY,
++                DocCallback(docHandle, size),
++                ioHandler(),
++            )
++            Log.w(TAG_DIAG, "openRead ok handle=$docHandle size=$size fd=${fd.fd}")
++            // The callback owns the handle from here; the finally block must not
++            // close it.
++            docHandle = 0L
++            return fd
++        } finally {
++            if (docHandle > 0) NativeBridge.nativeDocClose(docHandle)
++        }
++    }
++
++    /** The size from one properties record, or -1 when it cannot be had. */
++    private fun statSize(ctx: Long, location: ByteArray): Long {
++        val bytes = NativeBridge.nativeProperties(ctx, location, false) ?: return -1L
++        val record = PropertiesRecord.decode(bytes) ?: return -1L
++        if (record.isDir) return -1L
++        return record.entry.size
++    }
++
++    /**
++     * One proxy-fd callback per open document, each owning exactly one native
++     * handle.  All methods run on [ioHandler]; each call is a single bounded
++     * bridge call.
++     */
++    private class DocCallback(
++        @Volatile private var handle: Long,
++        private val docSize: Long,
++    ) : ProxyFileDescriptorCallback() {
++
++        override fun onGetSize(): Long = docSize
++
++        override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
++            if (handle <= 0) throw ErrnoException("read", OsConstants.EBADF)
++            val want = if (size < 0) 0 else minOf(size, data.size)
++            // The framework may hand a bigger array than it asked to fill; read
++            // only into what it asked for, then copy.
++            if (want == data.size) {
++                return readInto(offset, data, want)
++            }
++            val scratch = ByteArray(want)
++            val n = readInto(offset, scratch, want)
++            if (n > 0) System.arraycopy(scratch, 0, data, 0, n)
++            return n
++        }
++
++        private fun readInto(offset: Long, target: ByteArray, len: Int): Int {
++            if (len == 0) return 0
++            val n = NativeBridge.nativeDocRead(handle, offset, target)
++            if (n < 0) {
++                // A short read is allowed; a failed one must not look like EOF,
++                // or a caller would silently truncate a document.
++                throw ErrnoException("read", OsConstants.EIO)
++            }
++            return n
++        }
++
++        override fun onWrite(offset: Long, size: Int, data: ByteArray): Int {
++            // Read-only phase: never accept bytes we would then drop.
++            throw ErrnoException("write", OsConstants.EBADF)
++        }
++
++        override fun onFsync() {
++            throw ErrnoException("fsync", OsConstants.EBADF)
++        }
++
++        override fun onRelease() {
++            // Called once per callback; the guard makes a second release a
++            // no-op instead of a typed error nobody reads.
++            val h = handle
++            handle = 0L
++            if (h > 0) NativeBridge.nativeDocClose(h)
++        }
++    }
++
++    // ------------------------------------------------------------------ session
++
++    /**
++     * The provider's native context, created once, with the root daemon path
++     * configured once on it.
++     *
++     * Throws [FileNotFoundException] when the daemon cannot be made available:
++     * every caller here is serving a root-kind document, so a missing daemon is
++     * "not found" for them, with the reason in the exception's message.
++     */
++    @Synchronized
++    private fun context(): Long {
++        val app = appContext ?: throw FileNotFoundException("the provider was not initialised")
++        if (handle == 0L) {
++            val created = NativeBridge.nativeContextNew(2)
++            if (created == 0L) {
++                throw FileNotFoundException("the native context could not be created")
++            }
++            handle = created
++        }
++        if (!rootConfigured) {
++            if (RootSupport.configure(app, handle) == null) {
++                throw FileNotFoundException(RootSupport.error ?: "the root daemon is not available")
++            }
++            rootConfigured = true
++        }
++        return handle
++    }
++
++    @Synchronized
++    private fun ioHandler(): Handler {
++        handler?.let { return it }
++        val t = HandlerThread(HANDLER_THREAD)
++        t.start()
++        thread = t
++        val h = Handler(t.looper)
++        handler = h
++        return h
++    }
++
++    @Synchronized
++    private fun storageManager(app: Context): StorageManager {
++        storage?.let { return it }
++        val manager = app.getSystemService(StorageManager::class.java)
++            ?: throw FileNotFoundException("the storage service is not available")
++        storage = manager
++        return manager
++    }
++
++    /**
++     * One native call's outcome: the value, or the text of that call's failure.
++     *
++     * The error travels with the result instead of sitting in an object-wide
++     * field, so two binder threads cannot read each other's message (a second
++     * `list` would otherwise overwrite the text a failing one just produced).
++     */
++    class IoResult<out T> internal constructor(val value: T?, val error: String?) {
++        /** `": <reason>"` for an exception message, empty when there is none. */
++        val reason: String get() = if (error.isNullOrEmpty()) "" else ": $error"
++    }
++
++    /**
++     * True when *this* provider session is usable: its own native context
++     * exists and its root daemon path was set on it.  Deliberately not
++     * [RootSupport.isConfigured] — that one answers for the pane's context, and
++     * the two are configured independently.
++     */
++    fun isConfigured(): Boolean = handle != 0L && rootConfigured
++
++    // ------------------------------------------------------------------ diag
++    // TEMP DIAG (remove): greppable, obviously temporary.
++
++    private const val TAG_DIAG = "BlazerProvIo"
++
++    private const val HEX_DIGITS = "0123456789abcdef"
++
++    /** Lowercase hex, no separators. */
++    private fun hex(bytes: ByteArray): String {
++        val out = StringBuilder(bytes.size * 2)
++        for (b in bytes) {
++            val v = b.toInt() and 0xFF
++            out.append(HEX_DIGITS[v ushr 4]).append(HEX_DIGITS[v and 0x0F])
++        }
++        return out.toString()
++    }
++
++    /** `code=<code> text=<text>` of the last native failure. */
++    private fun errDiag(): String =
++        "code=${NativeBridge.nativeLastErrorCode()} text=${NativeBridge.nativeLastError()}"
++
++    private fun lastErrorText(): String =
++        NativeBridge.nativeLastError()?.takeIf { it.isNotEmpty() } ?: "the operation failed"
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/ui/PaneFragment.kt ./android/app/src/main/java/dev/blazer/files/ui/PaneFragment.kt
+--- /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/ui/PaneFragment.kt	2026-11-28 01:15:37.096693529 +0100
++++ ./android/app/src/main/java/dev/blazer/files/ui/PaneFragment.kt	2026-11-29 22:25:32.541282741 +0100
+@@ -361,14 +361,34 @@
+     private fun localSources(): List<RootItem> {
+         val out = ArrayList<RootItem>()
+         out.add(RootItem(getString(R.string.internal_storage), "/storage/emulated/0"))
+-        // Termux home is listed unconditionally: under the Termux UID it is
+-        // readable, under the system UID it is not and the pane shows the
+-        // listing error instead of hiding the row (review N2).
+-        out.add(RootItem(getString(R.string.termux_home), "/data/data/com.termux/files/home"))
++        // Termux home goes through the root daemon (kind 2): under the system
++        // UID the app cannot read it, and the row now reports the daemon's
++        // error instead of a bare EACCES (review N2, plan phase 2).
++        out.add(
++            RootItem(
++                getString(R.string.termux_home),
++                "/data/data/com.termux/files/home",
++                -1,
++                "uid 0 via blazer-rootd",
++                Core.KIND_ROOT,
++            )
++        )
+         out.add(RootItem(getString(R.string.browse_root), "/"))
+         // The same filesystem as uid 0, through our own daemon.  Listed lazily:
+         // the first tap starts su (and APatch may prompt).
+         out.add(RootItem(getString(R.string.root_storage), "/", -1, "uid 0 via blazer-rootd", 2))
++        // Installed apps: `/data/data` as uid 0.  The provider's `apps` root
++        // names the packages; the pane row browses the same directory (labels
++        // and icons for it are a later task).
++        out.add(
++            RootItem(
++                getString(R.string.browse_apps),
++                "/data/data",
++                -1,
++                "uid 0 via blazer-rootd",
++                Core.KIND_ROOT,
++            )
++        )
+         // Network places (the desktop first).  The row is always present so the
+         // state (connecting / connected / unreachable) is visible before a tap.
+         for (place in NetSession.places) {
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/ui/RootSupport.kt ./android/app/src/main/java/dev/blazer/files/ui/RootSupport.kt
+--- /tmp/opencode/snap-phase2a/android/app/src/main/java/dev/blazer/files/ui/RootSupport.kt	2026-11-27 22:38:19.259265249 +0100
++++ ./android/app/src/main/java/dev/blazer/files/ui/RootSupport.kt	2026-11-30 00:36:09.105212907 +0100
+@@ -11,6 +11,12 @@
+  * Makes the shipped root daemon executable and tells the native core where it
+  * is.
+  *
++ * One daemon file, several native contexts: the pane's ([Core.ctx]) and the
++ * DocumentsProvider's own ([dev.blazer.files.provider.ProviderIo]) are separate
++ * sessions on purpose, so [configure] takes the context it is configuring.  The
++ * file itself is verified and extracted once per call; only the
++ * `nativeSetRootdPath` call is per-context.
++ *
+  * The daemon is packaged as `lib/arm64-v8a/libblazer_rootd.so`.  With
+  * uncompressed native libraries the loader maps `.so` files from the APK and
+  * never extracts them, so this copies the entry out to
+@@ -31,15 +37,28 @@
+     @Volatile
+     private var configuredPath: String? = null
+ 
++    /**
++     * The native contexts that were actually told the daemon path.  `configure`
++     * is per-context (the pane's and the provider's sessions are separate), so
++     * the answer must be too: a global flag made the pane believe its own
++     * context was configured because the provider got there first.
++     */
++    private val configuredContexts = HashSet<Long>()
++
+     @Volatile
+     private var lastError: String? = null
+ 
+     val error: String? get() = lastError
+ 
+-    fun isConfigured(): Boolean = configuredPath != null
++    /** Whether the pane's own context ([Core.ctx]) was configured. */
++    fun isConfigured(): Boolean = isConfigured(Core.ctx)
++
++    /** Whether *this* native context was configured. */
++    @Synchronized
++    fun isConfigured(ctx: Long): Boolean = configuredContexts.contains(ctx)
+ 
+     @Synchronized
+-    fun configure(context: Context): String? {
++    fun configure(context: Context, ctx: Long = Core.ctx): String? {
+         val app = context.applicationContext
+         val info = runCatching {
+             app.packageManager.getPackageInfo(app.packageName, 0)
+@@ -90,7 +109,7 @@
+         }
+ 
+         val rc = NativeBridge.nativeSetRootdPath(
+-            Core.ctx,
++            ctx,
+             target.absolutePath.toByteArray(Charsets.UTF_8),
+         )
+         if (rc != 0) {
+@@ -99,6 +118,7 @@
+         }
+         configuredFor = stamp
+         configuredPath = target.absolutePath
++        configuredContexts.add(ctx)
+         lastError = null
+         return target.absolutePath
+     }
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/app/src/main/res/values/strings.xml ./android/app/src/main/res/values/strings.xml
+--- /tmp/opencode/snap-phase2a/android/app/src/main/res/values/strings.xml	2026-11-28 01:08:37.176943812 +0100
++++ ./android/app/src/main/res/values/strings.xml	2026-11-29 22:25:37.198446768 +0100
+@@ -12,6 +12,7 @@
+     <string name="root_unavailable">Root is not available: the daemon could not be started (su refused?)</string>
+     <string name="root_confirm_title">This is a ROOT location</string>
+     <string name="termux_home">Termux home</string>
++    <string name="browse_apps">Apps</string>
+     <string name="provider_roots">Other apps</string>
+     <string name="empty_dir">Empty folder</string>
+     <string name="loading">Loading…</string>
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt ./android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt
+--- /tmp/opencode/snap-phase2a/android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt	2026-11-29 22:32:48.858443370 +0100
+@@ -0,0 +1,129 @@
++package dev.blazer.files
++
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Assume.assumeTrue
++import org.junit.Test
++import java.io.File
++
++/**
++ * The document-handle JNI surface, through [NativeBridge] rather than the C ABI.
++ *
++ * `android/rust-jni/tests/doc.rs` proves the Rust side; this proves the glue a
++ * device would hit first: the Java/Kotlin declaration, the argument mapping and
++ * the copy back into the caller's `ByteArray`.
++ */
++class DocBridgeTest {
++
++    @Test
++    fun readsPositionallyThroughTheJniGlue() {
++        HostTestSupport.requireLibrary()
++        val ctx = HostTestSupport.context()
++        val dir = HostTestSupport.workDir("doc_bridge")
++        val file = File(dir, "payload.bin")
++        val content = ByteArray(64) { (it * 2).toByte() }
++        file.writeBytes(content)
++
++        val handle = NativeBridge.nativeDocOpen(
++            ctx,
++            HostTestSupport.loc(file.absolutePath),
++            true,
++        )
++        assertTrue("open: ${NativeBridge.nativeLastError()}", handle > 0)
++        assertEquals(content.size.toLong(), NativeBridge.nativeDocSize(handle))
++
++        val first = ByteArray(8)
++        assertEquals(8, NativeBridge.nativeDocRead(handle, 0, first))
++        assertArrayEquals(content.copyOfRange(0, 8), first)
++
++        val mid = ByteArray(8)
++        assertEquals(8, NativeBridge.nativeDocRead(handle, 20, mid))
++        assertArrayEquals(content.copyOfRange(20, 28), mid)
++
++        // Crossing EOF is short; at EOF is 0.
++        val tail = ByteArray(8)
++        assertEquals(4, NativeBridge.nativeDocRead(handle, 60, tail))
++        assertEquals(0, NativeBridge.nativeDocRead(handle, 64, tail))
++        assertEquals(0, NativeBridge.nativeLastErrorCode())
++
++        assertEquals(0, NativeBridge.nativeDocClose(handle))
++        assertTrue(NativeBridge.nativeDocClose(handle) < 0)
++        assertEquals(1, NativeBridge.nativeLastErrorCode()) // NotFound
++
++        NativeBridge.nativeContextFree(ctx)
++    }
++
++    @Test
++    fun writeHandlesAreRefusedByThisPhase() {
++        HostTestSupport.requireLibrary()
++        val ctx = HostTestSupport.context()
++        val dir = HostTestSupport.workDir("doc_bridge_write")
++        val file = File(dir, "w.txt")
++        file.writeText("x")
++
++        val handle = NativeBridge.nativeDocOpen(ctx, HostTestSupport.loc(file.absolutePath), false)
++        assertTrue("a writable open must fail, got $handle", handle < 0)
++        assertEquals(12, NativeBridge.nativeLastErrorCode()) // NotSupported
++        assertTrue(
++            "the message should say why: ${NativeBridge.nativeLastError()}",
++            NativeBridge.nativeLastError().orEmpty().contains("writ"),
++        )
++
++        NativeBridge.nativeContextFree(ctx)
++    }
++
++    @Test
++    fun missingDocumentIsAFileNotFoundCode() {
++        HostTestSupport.requireLibrary()
++        val ctx = HostTestSupport.context()
++        val dir = HostTestSupport.workDir("doc_bridge_missing")
++
++        val handle = NativeBridge.nativeDocOpen(
++            ctx,
++            HostTestSupport.loc(File(dir, "absent.txt").absolutePath),
++            true,
++        )
++        assertEquals(-1L, handle) // -NotFound
++        assertEquals(1, NativeBridge.nativeLastErrorCode())
++
++        // A handle that never existed reads as a typed error, never a crash.
++        val scratch = ByteArray(4)
++        assertTrue(NativeBridge.nativeDocRead(9_000_000, 0, scratch) < 0)
++        assertEquals(1, NativeBridge.nativeLastErrorCode())
++
++        NativeBridge.nativeContextFree(ctx)
++    }
++
++    @Test
++    fun rootKindHandlesGoThroughTheDaemon() {
++        HostTestSupport.requireLibrary()
++        val daemon = File(System.getProperty("user.dir") ?: ".")
++            .resolve("../rust-jni/target/debug/blazer-rootd")
++        assumeTrue("host daemon not built", daemon.exists())
++
++        val ctx = HostTestSupport.context()
++        val rc = NativeBridge.nativeSetRootdPath(ctx, daemon.absolutePath.toByteArray())
++        assertEquals("set rootd path: ${NativeBridge.nativeLastError()}", 0, rc)
++
++        val dir = HostTestSupport.workDir("doc_bridge_root")
++        val file = File(dir, "daemon.txt")
++        file.writeText("0123456789")
++
++        val handle = NativeBridge.nativeDocOpen(
++            ctx,
++            dev.blazer.files.logic.PathBytes.rootLocationOf(
++                dev.blazer.files.logic.PathBytes.of(file.absolutePath),
++            ),
++            true,
++        )
++        assertTrue("root open: ${NativeBridge.nativeLastError()}", handle > 0)
++        assertEquals(10L, NativeBridge.nativeDocSize(handle))
++        val buf = ByteArray(4)
++        assertEquals(4, NativeBridge.nativeDocRead(handle, 6, buf))
++        assertArrayEquals("6789".toByteArray(), buf)
++        assertEquals(0, NativeBridge.nativeDocClose(handle))
++
++        NativeBridge.nativeContextFree(ctx)
++    }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/app/src/test/java/dev/blazer/files/provider/PackageNamesTest.kt ./android/app/src/test/java/dev/blazer/files/provider/PackageNamesTest.kt
+--- /tmp/opencode/snap-phase2a/android/app/src/test/java/dev/blazer/files/provider/PackageNamesTest.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/test/java/dev/blazer/files/provider/PackageNamesTest.kt	2026-11-29 22:23:50.290681424 +0100
+@@ -0,0 +1,56 @@
++package dev.blazer.files.provider
++
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * The `/data/data` filter of the `apps` root.
++ *
++ * `/data/data` holds package directories and a few non-package entries (`app`,
++ * `misc`, `user`, sometimes `lost+found`); only package-shaped names become
++ * applications.  This is pure Kotlin, so it is the one piece of the provider's
++ * new logic that can be tested without Android.
++ */
++class PackageNamesTest {
++
++    @Test
++    fun acceptsPackageShapedNames() {
++        val good = listOf(
++            "com.termux",
++            "com.android.documentsui",
++            "dev.blazer.files",
++            "a.b",
++            "com.example.app_2",
++            "com.example._hidden",
++            "_com.example",
++            "com.example.X1",
++        )
++        for (name in good) assertTrue("should accept $name", PackageNames.looksLike(name))
++    }
++
++    @Test
++    fun rejectsEntriesThatAreNotPackages() {
++        val bad = listOf(
++            "",
++            "app",
++            "misc",
++            "user",
++            "lost+found",
++            "com.example.",      // trailing dot
++            ".com.example",      // leading dot
++            "com..example",      // empty segment
++            "com.1example",      // segment starts with a digit
++            "1com.example",
++            "com exa",           // space
++            "com/exa",           // separator
++            "com.exa-mple",      // '-'
++            "com.exämple",       // non-ASCII
++            "com.example\n",
++            "x".repeat(256) + ".com",
++        )
++        for (name in bad) {
++            assertFalse("should reject ${name.take(40)}", PackageNames.looksLike(name))
++        }
++    }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/rust-jni/Cargo.lock ./android/rust-jni/Cargo.lock
+--- /tmp/opencode/snap-phase2a/android/rust-jni/Cargo.lock	2026-11-28 01:02:24.234902949 +0100
++++ ./android/rust-jni/Cargo.lock	2026-11-29 23:26:33.642916309 +0100
+@@ -314,6 +314,7 @@
+  "fs-root",
+  "fs-types",
+  "jni",
++ "libc",
+ ]
+ 
+ [[package]]
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/rust-jni/Cargo.toml ./android/rust-jni/Cargo.toml
+--- /tmp/opencode/snap-phase2a/android/rust-jni/Cargo.toml	2026-11-28 01:02:14.592564903 +0100
++++ ./android/rust-jni/Cargo.toml	2026-11-29 23:26:33.090261614 +0100
+@@ -21,6 +21,9 @@
+ fs-root = { path = "../../rust/crates/fs-root" }
+ fs-net = { path = "../../rust/crates/fs-net" }
+ jni = "0.21"
++# The shipped root daemon enters init's mount namespace at startup (Android
++# only, uid 0 only); see src/bin/blazer_rootd.rs.
++libc = "0.2"
+ 
+ [[bin]]
+ name = "blazer-rootd"
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/rust-jni/src/abi.rs ./android/rust-jni/src/abi.rs
+--- /tmp/opencode/snap-phase2a/android/rust-jni/src/abi.rs	2026-11-28 01:02:04.487210624 +0100
++++ ./android/rust-jni/src/abi.rs	2026-11-29 22:23:07.842187371 +0100
+@@ -187,6 +187,14 @@
+     unsafe { std::slice::from_raw_parts(ptr, len) }
+ }
+ 
++/// The mutable twin of [`bytes_in`], for a caller-owned output buffer.
++fn bytes_out<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
++    if ptr.is_null() || len == 0 {
++        return &mut [];
++    }
++    unsafe { std::slice::from_raw_parts_mut(ptr, len) }
++}
++
+ // ---------------------------------------------------------------------------
+ // Context
+ 
+@@ -947,6 +955,114 @@
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Document handles (provider IO, read-only).  A proxy file descriptor needs
++// random access, so these are positional: `blazer_doc_read` never moves a
++// cursor.  Reads and closes are the only operations of this phase; a writable
++// open is refused here so no caller can believe it holds one.
++
++#[no_mangle]
++/// Open one location for reading.  Returns the handle id (> 0), or `-code`.
++pub extern "C" fn blazer_doc_open(
++    ctx: *mut Ctx,
++    loc: *const u8,
++    loc_len: usize,
++    read_only: bool,
++) -> i64 {
++    guarded!(-(FsErrorKind::Internal.code() as i64), {
++        clear_last_error();
++        let ctx = match context_of(ctx) {
++            Some(c) => c,
++            None => {
++                set_last_error(FsErrorKind::NotFound.code(), "context is closed");
++                return -(FsErrorKind::NotFound.code() as i64);
++            }
++        };
++        // Phase 2a has no positional write handle (see `doc.rs`).  Refusing
++        // here is the read-only guarantee at the boundary, not a UI promise.
++        if !read_only {
++            set_last_error(
++                FsErrorKind::NotSupported.code(),
++                "writable document handles are not enabled yet",
++            );
++            return -(FsErrorKind::NotSupported.code() as i64);
++        }
++        let location = match decode_location(bytes_in(loc, loc_len)) {
++            Ok(l) => l,
++            Err(e) => {
++                set_fs_error(&e);
++                return -(e.kind.code() as i64);
++            }
++        };
++        match crate::doc::DocHandle::open(&ctx, &location) {
++            Ok(handle) => crate::handles::docs().insert(std::sync::Arc::new(handle)) as i64,
++            Err(e) => {
++                set_fs_error(&e);
++                -(e.kind.code() as i64)
++            }
++        }
++    })
++}
++
++#[no_mangle]
++/// Read at `offset` into `buf`.  Bytes read (0 at EOF), or `-code`.
++pub extern "C" fn blazer_doc_read(handle: i64, offset: i64, buf: *mut u8, cap: usize) -> i32 {
++    guarded!(-FsErrorKind::Internal.code(), {
++        clear_last_error();
++        let Some(doc) = handles::docs().get(handle as u64) else {
++            set_last_error(FsErrorKind::NotFound.code(), "document handle is closed");
++            return -FsErrorKind::NotFound.code();
++        };
++        if offset < 0 {
++            set_last_error(FsErrorKind::InvalidName.code(), "negative read offset");
++            return -FsErrorKind::InvalidName.code();
++        }
++        let out = bytes_out(buf, cap);
++        match doc.read_at(offset as u64, out) {
++            Ok(n) => n as i32,
++            Err(e) => {
++                set_fs_error(&e);
++                -e.kind.code()
++            }
++        }
++    })
++}
++
++#[no_mangle]
++/// Size the proxy fd reports, or -1 when it is unknown.  A failure is `-code`;
++/// `NotFound` (code 1) is therefore also -1, and the error channel
++/// (`blazer_last_error_code`) is what tells the two apart.
++pub extern "C" fn blazer_doc_size(handle: i64) -> i64 {
++    guarded!(-(FsErrorKind::Internal.code() as i64), {
++        clear_last_error();
++        let Some(doc) = handles::docs().get(handle as u64) else {
++            set_last_error(FsErrorKind::NotFound.code(), "document handle is closed");
++            return -(FsErrorKind::NotFound.code() as i64);
++        };
++        // -1 is the unknown sentinel, so a size that cannot be represented is
++        // reported as unknown instead of wrapping negative.
++        match doc.size() {
++            Some(size) => i64::try_from(size).unwrap_or(-1),
++            None => -1,
++        }
++    })
++}
++
++#[no_mangle]
++/// Close one handle.  The second call is a typed error, never a second free.
++pub extern "C" fn blazer_doc_close(handle: i64) -> i32 {
++    match handles::docs().take(handle as u64) {
++        Some(_) => {
++            clear_last_error();
++            0
++        }
++        None => {
++            set_last_error(FsErrorKind::NotFound.code(), "document handle is closed");
++            -FsErrorKind::NotFound.code()
++        }
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Network places (SFTP).  Additive: nothing above calls into these.
+ 
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/rust-jni/src/bin/blazer_rootd.rs ./android/rust-jni/src/bin/blazer_rootd.rs
+--- /tmp/opencode/snap-phase2a/android/rust-jni/src/bin/blazer_rootd.rs	2026-11-28 01:27:02.575716298 +0100
++++ ./android/rust-jni/src/bin/blazer_rootd.rs	2026-11-30 00:35:10.847553094 +0100
+@@ -5,15 +5,130 @@
+ //! Note (review R24): the Gradle `cargoNdkArm64` task copies **this** binary
+ //! into the APK as `lib/arm64-v8a/libblazer_rootd.so`; `rust/crates/fs-root`'s
+ //! `blazer-rootd` is the same program built by the core workspace.  Keep the
+-//! two in step — both are ten lines around `fs_root::serve`.
++//! two in step — both are a handful of lines around `fs_root::serve`, and this
++//! copy carries one Android-only step (see `enter_init_mount_namespace`).
+ //!
+ //! `serve` reads stdin on its own thread so that CANCEL (and the EOF that means
+ //! the app is gone) is obeyed in the middle of a long delete or listing
+ //! (review N1); that is why stdin is moved in rather than borrowed.
+ 
+ use std::io::{self, BufWriter};
++use std::os::fd::AsRawFd;
++
++/// Escape hatch for host tests and for reproducing the old behaviour.
++const NO_SETNS_ENV: &str = "BLAZER_ROOTD_NO_SETNS";
++
++/// Sentinel in [`NsOutcome`]: the step was not attempted.
++const SKIPPED: i32 = -1;
++
++/// What the startup namespace step did.  `0` = success, [`SKIPPED`], else errno.
++// TEMP DIAG: exists so `write_ns_diag` can report it.
++#[derive(Clone, Copy)]
++struct NsOutcome {
++    setns: i32,
++}
++
++/// Enter init's mount namespace when this process runs as uid 0.
++///
++/// The app starts the daemon through `su` from inside the zygote mount
++/// namespace, where uid 0 still cannot see other apps' data directories, so the
++/// daemon inherits a reduced `/data/data`.  init (pid 1) has the full tree; one
++/// `setns` to its mount namespace at startup, before the handshake, is enough —
++/// the kernel re-roots `fs->root` onto the joined namespace with it.  (An
++/// earlier round also called `chroot("/")` + `chdir("/")`; they were a no-op and
++/// are gone.  The actual defect behind `termux:` was `RootBackend::local_route`
++/// answering from the app process — see `rust/crates/fs-root/src/client.rs`.)
++///
++/// stdin/stdout are inherited pipes and are unaffected.  Best effort, never
++/// fatal: if the switch fails the daemon carries on with the namespace it has
++/// (the previous behaviour) and says so on stderr once.
++fn enter_init_mount_namespace() -> NsOutcome {
++    let skipped = NsOutcome { setns: SKIPPED };
++    // Host tests, and anyone who wants the old behaviour, turn this off.
++    if std::env::var(NO_SETNS_ENV).as_deref() == Ok("1") {
++        return skipped;
++    }
++    // SAFETY: `geteuid` is a plain syscall wrapper with no preconditions.
++    if unsafe { libc::geteuid() } != 0 {
++        return skipped;
++    }
++    // Opened once; dropped (closed) either way.
++    match std::fs::File::open("/proc/1/ns/mnt") {
++        Ok(ns) => {
++            // SAFETY: `ns` is an open mount-namespace file descriptor and
++            // `setns` only reads it; CLONE_NEWNS is the flag a mount namespace
++            // takes.  This changes only this process (and its children).
++            let rc = unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNS) };
++            if rc != 0 {
++                let errno = io::Error::last_os_error();
++                eprintln!("blazer-rootd: not entering init's mount namespace: {errno}");
++                return NsOutcome { setns: errno.raw_os_error().unwrap_or(-2) };
++            }
++            NsOutcome { setns: 0 }
++        }
++        Err(e) => {
++            eprintln!("blazer-rootd: not entering init's mount namespace: {e}");
++            NsOutcome { setns: e.raw_os_error().unwrap_or(-2) }
++        }
++    }
++}
++
++/// TEMP DIAG — remove before promotion.  One startup line, written through the
++/// shared log gate in `fs_root::diag` (switch: `/data/local/tmp/blazer-rootd.debug`,
++/// output: `/data/local/tmp/blazer-rootd.log`); never fails, never prints.
++///
++/// `pid=<n> setns=<ok|skipped|errno=N> mnt_ns=<readlink>`.
++fn write_ns_diag(outcome: NsOutcome) {
++    let step = |code: i32| -> String {
++        match code {
++            0 => "ok".to_string(),
++            SKIPPED => "skipped".to_string(),
++            n => format!("errno={n}"),
++        }
++    };
++    let mnt_ns = std::fs::read_link("/proc/self/ns/mnt")
++        .map(|p| p.display().to_string())
++        .unwrap_or_else(|e| format!("err:{e}"));
++    fs_root::diag::line(&format!(
++        "pid={} setns={} mnt_ns={}",
++        std::process::id(),
++        step(outcome.setns),
++        mnt_ns
++    ));
++}
++
++/// TEMP DIAG — remove before promotion.
++///
++/// One line with `statx(AT_FDCWD, …)` for the paths the failing `termux:` walk
++/// crosses: errno, and `STATX_MNT_ID` (plus dev/inode/mode so two paths can be
++/// told apart when they are the same directory through different mounts).
++/// The mount id is the only reading that describes the *process root's* mount
++/// rather than the namespace it is in.
++fn write_statx_diag() {
++    const PATHS: [&str; 5] = [
++        "/",
++        "/data/data",
++        "/data/data/com.termux",
++        "/data/data/com.termux/files",
++        "/data/data/com.termux/files/home",
++    ];
++    if !fs_root::diag::enabled() {
++        return;
++    }
++    let mut line = String::from("startup statx");
++    for path in PATHS {
++        line.push_str(" | ");
++        line.push_str(&fs_root::diag::statx_result(path));
++    }
++    fs_root::diag::line(&line);
++}
+ 
+ fn main() {
++    // Before the handshake: the first request must already see the real tree.
++    let ns = enter_init_mount_namespace();
++    // TEMP DIAG — remove before promotion.
++    write_ns_diag(ns);
++    write_statx_diag();
+     let stdout = io::stdout();
+     let mut writer = BufWriter::new(stdout.lock());
+     match fs_root::serve(io::stdin(), &mut writer) {
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/rust-jni/src/doc.rs ./android/rust-jni/src/doc.rs
+--- /tmp/opencode/snap-phase2a/android/rust-jni/src/doc.rs	1970-01-01 01:00:00.000000000 +0100
++++ ./android/rust-jni/src/doc.rs	2026-11-30 00:35:42.409893202 +0100
+@@ -0,0 +1,182 @@
++//! Document handles: one open file, read positionally through the core.
++//!
++//! The provider serves `openDocument` as a *seekable* proxy fd, so it needs
++//! random access to a file it does not have a kernel fd for (root daemon, and
++//! later network places).  A [`DocHandle`] is that: the backend that served the
++//! location, the readable handle and the size the proxy fd has to report.
++//!
++//! A handle **can** be evicted.  The root client stops an idle daemon after ten
++//! minutes (`IDLE_SHUTDOWN`), and the old handle then belongs to a session that
++//! no longer exists — an fd a media player opened, paused and later sought in
++//! would read `Disconnected` forever.  So a handle keeps the location it was
++//! opened from and the backing `Arc`s, and a read that fails with the
++//! session-loss error reopens once and retries the same offset.
++//!
++//! Read-only on purpose.  The core's `WriteHandle` is sequential only
++//! (`Write` + `finish`/`sync`); there is no positional `write_at`, so a
++//! writable, seekable handle cannot be built honestly yet.  A writable open is
++//! refused here rather than approximated.
++
++use std::io;
++use std::sync::{Arc, Mutex};
++
++use fs_backend::{Backend, CancelToken, OpCtx, ReadHandle};
++use fs_types::{BPath, FsError, FsErrorKind, Location};
++
++use crate::ctx::Ctx;
++
++pub struct DocHandle {
++    /// The context the handle was opened in, kept so a reopen can resolve the
++    /// location again (the registry is per context).
++    ctx: Arc<Ctx>,
++    /// The location it was opened from, for that reopen.
++    location: Location,
++    /// The backend that served the open, kept as the fallback for a reopen if
++    /// the registry no longer resolves the location.
++    backend: Arc<dyn Backend>,
++    /// Only for error text and the one-shot stat below.
++    path: BPath,
++    /// `ReadHandle` needs `&mut` for `read_at`; the provider has one callback
++    /// thread but two documents may share this handle in principle, so the
++    /// handle is behind a mutex rather than assumed exclusive.
++    read: Mutex<Box<dyn ReadHandle>>,
++    /// The size the proxy fd reports.  `None` when the backend cannot say.
++    /// Resolved once at open and deliberately *not* refreshed by a reopen: the
++    /// fd was handed out with this size, so changing it later would lie to the
++    /// caller that is reading at those offsets.
++    size: Option<u64>,
++    cancel: CancelToken,
++}
++
++impl DocHandle {
++    /// Open one location for reading and resolve its size.
++    ///
++    /// The size is the handle's own answer when it has one; otherwise the
++    /// backend is asked once.  A proxy fd cannot be created without a size, and
++    /// the provider should not have to make a second round trip to find out.
++    pub fn open(ctx: &Arc<Ctx>, location: &Location) -> Result<DocHandle, FsError> {
++        let (backend, path) = ctx.registry.resolve(location)?;
++        let path = path.clone();
++        let cancel = CancelToken::new();
++        let read = {
++            let cx = OpCtx::new(&cancel);
++            backend.open_read(&path, &cx)?
++        };
++        let size = match read.size() {
++            Some(size) => Some(size),
++            None => {
++                let cx = OpCtx::new(&cancel);
++                backend.stat(&path, true, &cx).ok().map(|st| st.size)
++            }
++        };
++        Ok(DocHandle {
++            ctx: Arc::clone(ctx),
++            location: location.clone(),
++            backend,
++            path,
++            read: Mutex::new(read),
++            size,
++            cancel,
++        })
++    }
++
++    /// The size the proxy fd reports, when known.
++    pub fn size(&self) -> Option<u64> {
++        self.size
++    }
++
++    /// Positional read.  `read_at` is the only path: falling back to a shared
++    /// cursor would silently serve the wrong bytes to a seekable fd.
++    ///
++    /// One retry, and only for [`is_session_loss`]: the root daemon was stopped
++    /// while this handle sat idle, so the handle is reopened at the same
++    /// location and the same offset is read again.  Every other failure — a
++    /// real `NotFound`, `AccessDenied`, `Io`, a cancel — is returned unchanged,
++    /// and a failed reopen or a failed retry returns the *original* error, so
++    /// the caller always learns why the first read failed.
++    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
++        self.cancel.check()?;
++        if buf.is_empty() {
++            return Ok(0);
++        }
++        match self.read_once(offset, buf) {
++            Err(first) if is_session_loss(&first) => match self.reopen() {
++                Ok(()) => match self.read_once(offset, buf) {
++                    Ok(n) => Ok(n),
++                    // The retry failed too: report the original cause, never
++                    // the secondary one, and never a short read.
++                    Err(_) => Err(first),
++                },
++                Err(_) => Err(first),
++            },
++            other => other,
++        }
++    }
++
++    fn read_once(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
++        let mut handle = self
++            .read
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        handle
++            .read_at(offset, buf)
++            .map_err(|e| read_error(&e, &self.path))
++    }
++
++    /// One reopen at the same location; the fresh handle replaces the stale one
++    /// in place, so this read and every later read use the new session.
++    ///
++    /// Resolving again is deliberate: the registry may hold a different
++    /// backend instance than the one that served the original open, and the
++    /// location is what names the document.  If it no longer resolves at all,
++    /// the backend the handle was created with is used, which is at worst a
++    /// typed failure from the same session.
++    fn reopen(&self) -> Result<(), FsError> {
++        let cx = OpCtx::new(&self.cancel);
++        let (backend, path) = match self.ctx.registry.resolve(&self.location) {
++            Ok((backend, path)) => (backend, path.clone()),
++            Err(_) => (Arc::clone(&self.backend), self.path.clone()),
++        };
++        let fresh = backend.open_read(&path, &cx)?;
++        let mut slot = self
++            .read
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        *slot = fresh;
++        Ok(())
++    }
++}
++
++/// The error class that means "the daemon session this handle belonged to is
++/// gone" — `RootBackend`'s restarted-session and died-session errors.
++///
++/// The core types them as `FsErrorKind::Disconnected`, and that is matched
++/// directly.  A *read*, however, goes through `ReadHandle::read_at`, whose
++/// `io::Error` has already stringified the core error
++/// (`…: disconnected: the root daemon was restarted …`), so the class is also
++/// recognised by the `FsError` display prefix and the absence of an OS errno
++/// (`Io { errno: 0 }`).  Narrow on purpose: a real `NotFound`, `AccessDenied`,
++/// `Io { errno: 5 }`, a cancel or an unsupported read never matches and is
++/// never retried, and the prefix is this crate's own stable format
++/// (`FsErrorKind::Disconnected.name()` + `": "`).
++fn is_session_loss(e: &FsError) -> bool {
++    match e.kind {
++        FsErrorKind::Disconnected => true,
++        FsErrorKind::Io { errno } if errno == 0 => e.message.starts_with("disconnected: "),
++        _ => false,
++    }
++}
++
++/// `read_at`'s error, mapped into the shared model.  A backend that does not
++/// implement positional reads reports `Unsupported`; that is `NotSupported`
++/// here, not a generic I/O error with errno 0.
++fn read_error(err: &io::Error, path: &BPath) -> FsError {
++    if err.kind() == io::ErrorKind::Unsupported {
++        return FsError::with_message(
++            FsErrorKind::NotSupported,
++            "this backend cannot read at an offset",
++        )
++        .path(path.clone());
++    }
++    FsError::from_io(err, Some(path.clone()))
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/rust-jni/src/handles.rs ./android/rust-jni/src/handles.rs
+--- /tmp/opencode/snap-phase2a/android/rust-jni/src/handles.rs	2026-11-27 21:32:45.630602846 +0100
++++ ./android/rust-jni/src/handles.rs	2026-11-29 22:22:58.333852729 +0100
+@@ -61,6 +61,13 @@
+     TABLE.get_or_init(HandleTable::new)
+ }
+ 
++/// Open document handles (provider IO).  Same table, same rules: a stale id is
++/// not found, and an id is never reused.
++pub fn docs() -> &'static HandleTable<crate::doc::DocHandle> {
++    static TABLE: OnceLock<HandleTable<crate::doc::DocHandle>> = OnceLock::new();
++    TABLE.get_or_init(HandleTable::new)
++}
++
+ /// Live contexts, keyed by their address.  The address is only ever used as a
+ /// key: it is compared, never dereferenced, unless it is known to be live.
+ pub fn contexts() -> &'static HandleTable<crate::ctx::Ctx> {
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/rust-jni/src/jni_bridge.rs ./android/rust-jni/src/jni_bridge.rs
+--- /tmp/opencode/snap-phase2a/android/rust-jni/src/jni_bridge.rs	2026-11-28 01:02:19.332731086 +0100
++++ ./android/rust-jni/src/jni_bridge.rs	2026-11-29 22:31:19.771350573 +0100
+@@ -8,7 +8,7 @@
+ use std::panic::{catch_unwind, AssertUnwindSafe};
+ 
+ use jni::objects::{JByteArray, JObject, JObjectArray};
+-use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong, jstring};
++use jni::sys::{jboolean, jbyte, jbyteArray, jint, jintArray, jlong, jstring};
+ use jni::JNIEnv;
+ 
+ use crate::abi::*;
+@@ -624,6 +624,82 @@
+ }
+ 
+ // ---------------------------------------------------------------------------
++// Document handles (provider IO, read-only; see `doc.rs`)
++
++#[no_mangle]
++pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeDocOpen(
++    env: JNIEnv<'_>,
++    _this: JObject<'_>,
++    ctx: jlong,
++    location: jbyteArray,
++    read_only: jboolean,
++) -> jlong {
++    jguard(-22, || {
++        let Some(loc) = read_byte_array(&env, location) else {
++            return glue_error(-22, "could not read the document location");
++        };
++        blazer_doc_open(ctx as *mut Ctx, loc.as_ptr(), loc.len(), read_only != 0)
++    })
++}
++
++/// Fills `buf` and returns the byte count (0 at EOF, negative on error).  The
++/// core reads into a scratch buffer that is copied back, so a failed read never
++/// leaves half-written bytes in the caller's array.
++// The `jbyteArray` argument is a raw JNI pointer clippy cannot verify; the JVM
++// guarantees it is a valid local reference for the duration of the call.
++#[allow(clippy::not_unsafe_ptr_arg_deref)]
++#[no_mangle]
++pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeDocRead(
++    env: JNIEnv<'_>,
++    _this: JObject<'_>,
++    handle: jlong,
++    offset: jlong,
++    buf: jbyteArray,
++) -> jint {
++    jguard(-22, || {
++        if buf.is_null() {
++            return glue_error(-22, "no read buffer");
++        }
++        let array = unsafe { JByteArray::from_raw(buf) };
++        let cap = match env.get_array_length(&array) {
++            Ok(len) if len > 0 => len as usize,
++            Ok(_) => return 0,
++            Err(_) => return glue_error(-22, "could not size the read buffer"),
++        };
++        let mut scratch = vec![0u8; cap];
++        let n = blazer_doc_read(handle, offset, scratch.as_mut_ptr(), scratch.len());
++        if n > 0 {
++            let n = (n as usize).min(cap);
++            // jbyte is i8: same size and layout as u8, so the slice can be
++            // reinterpreted without a second copy.
++            let region = unsafe { std::slice::from_raw_parts(scratch.as_ptr() as *const jbyte, n) };
++            if env.set_byte_array_region(&array, 0, region).is_err() {
++                return glue_error(-22, "could not write the read result");
++            }
++        }
++        n
++    })
++}
++
++#[no_mangle]
++pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeDocSize(
++    _env: JNIEnv<'_>,
++    _this: JObject<'_>,
++    handle: jlong,
++) -> jlong {
++    jguard(-22, || blazer_doc_size(handle))
++}
++
++#[no_mangle]
++pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeDocClose(
++    _env: JNIEnv<'_>,
++    _this: JObject<'_>,
++    handle: jlong,
++) -> jint {
++    jguard(-22, || blazer_doc_close(handle))
++}
++
++// ---------------------------------------------------------------------------
+ // Network places (additive; nothing above calls into these)
+ 
+ #[no_mangle]
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/rust-jni/src/lib.rs ./android/rust-jni/src/lib.rs
+--- /tmp/opencode/snap-phase2a/android/rust-jni/src/lib.rs	2026-11-28 01:02:14.592564903 +0100
++++ ./android/rust-jni/src/lib.rs	2026-11-29 22:22:56.470787159 +0100
+@@ -15,6 +15,7 @@
+ 
+ pub mod abi;
+ pub mod ctx;
++pub mod doc;
+ pub mod handles;
+ pub mod jni_bridge;
+ pub mod listing;
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/android/rust-jni/tests/doc.rs ./android/rust-jni/tests/doc.rs
+--- /tmp/opencode/snap-phase2a/android/rust-jni/tests/doc.rs	1970-01-01 01:00:00.000000000 +0100
++++ ./android/rust-jni/tests/doc.rs	2026-11-30 00:35:19.955711782 +0100
+@@ -0,0 +1,286 @@
++//! Host tests for the document-handle API (phase 2a, read-only).
++//!
++//! These call the exported C ABI exactly as the JNI layer calls it, so the whole
++//! bridge is exercised without a JVM (same style as `tests/host_fixtures.rs`).
++//!
++//! The root-daemon case costs nothing extra: `cargo test` already builds
++//! `blazer-rootd` (`CARGO_BIN_EXE_blazer-rootd`, as `fs-root/tests` does) and the
++//! registry factory already honours `BLAZER_ROOTD_NO_SU=1`.
++
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::Duration;
++
++use blazer_fs_core::abi::*;
++use blazer_fs_core::ctx::{encode_local_location, Ctx};
++use fs_types::{FsErrorKind, RootSpec};
++
++// ---------------------------------------------------------------------------
++// Helpers
++
++fn test_root(name: &str) -> PathBuf {
++    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
++        .join("target/testdata")
++        .join(name);
++    let _ = fs::remove_dir_all(&dir);
++    fs::create_dir_all(&dir).unwrap();
++    dir
++}
++
++fn path_bytes(p: &Path) -> Vec<u8> {
++    use std::os::unix::ffi::OsStrExt;
++    p.as_os_str().as_bytes().to_vec()
++}
++
++fn local(p: &Path) -> Vec<u8> {
++    encode_local_location(&path_bytes(p))
++}
++
++/// Tag 2: the same path, served by `blazer-rootd` as uid 0.
++fn root(p: &Path) -> Vec<u8> {
++    let mut out = vec![2u8];
++    out.extend_from_slice(&path_bytes(p));
++    out
++}
++
++fn error_text() -> String {
++    let len = blazer_last_error_text_len();
++    let mut buf = vec![0u8; len];
++    let n = blazer_last_error(buf.as_mut_ptr(), buf.len());
++    buf.truncate(n);
++    String::from_utf8_lossy(&buf).into_owned()
++}
++
++fn open(ctx: *mut Ctx, loc: &[u8], read_only: bool) -> i64 {
++    blazer_doc_open(ctx, loc.as_ptr(), loc.len(), read_only)
++}
++
++/// One positional read into a fresh buffer; returns (result, bytes read).
++fn read_at(handle: i64, offset: i64, cap: usize) -> (i32, Vec<u8>) {
++    let mut buf = vec![0u8; cap];
++    let n = blazer_doc_read(handle, offset, buf.as_mut_ptr(), buf.len());
++    if n > 0 {
++        buf.truncate(n as usize);
++    } else {
++        buf.clear();
++    }
++    (n, buf)
++}
++
++fn negative(code: FsErrorKind) -> i64 {
++    -(code.code() as i64)
++}
++
++// ---------------------------------------------------------------------------
++// Local backend
++
++#[test]
++fn reads_at_offsets_and_reports_size() {
++    let dir = test_root("doc_read");
++    let file = dir.join("payload.bin");
++    let content: Vec<u8> = (0..100u8).collect();
++    fs::write(&file, &content).unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    assert!(!ctx.is_null());
++    let loc = local(&file);
++    let handle = open(ctx, &loc, true);
++    assert!(handle > 0, "open failed: {}", error_text());
++
++    assert_eq!(blazer_doc_size(handle), 100);
++
++    let (n, first) = read_at(handle, 0, 16);
++    assert_eq!(n, 16);
++    assert_eq!(first, content[0..16].to_vec());
++
++    // Positional: the same offset twice returns the same bytes (no shared
++    // cursor is advanced).
++    let (_, again) = read_at(handle, 0, 16);
++    assert_eq!(again, first);
++
++    let (n, mid) = read_at(handle, 50, 16);
++    assert_eq!(n, 16);
++    assert_eq!(mid, content[50..66].to_vec());
++
++    // A read that would cross EOF is short, not an error.
++    let (n, tail) = read_at(handle, 95, 16);
++    assert_eq!(n, 5);
++    assert_eq!(tail, content[95..100].to_vec());
++
++    // At and past EOF: 0 bytes, no error set.
++    assert_eq!(read_at(handle, 100, 16).0, 0);
++    assert_eq!(read_at(handle, 1000, 16).0, 0);
++    assert_eq!(blazer_last_error_code(), 0, "EOF must not set an error");
++
++    // A zero-length read is 0, not an error.
++    assert_eq!(read_at(handle, 0, 0).0, 0);
++    assert_eq!(blazer_last_error_code(), 0);
++
++    // Close once; a second close and every later call are typed errors.
++    assert_eq!(blazer_doc_close(handle), 0);
++    assert_ne!(blazer_doc_close(handle), 0);
++    assert_eq!(blazer_last_error_code(), FsErrorKind::NotFound.code());
++    assert_eq!(read_at(handle, 0, 8).0, -FsErrorKind::NotFound.code());
++    // -1 is both "unknown" and "-NotFound": the error code disambiguates.
++    assert_eq!(blazer_doc_size(handle), -1);
++    assert_eq!(blazer_last_error_code(), FsErrorKind::NotFound.code());
++
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn open_errors_are_typed_and_never_panic() {
++    let dir = test_root("doc_open_errors");
++    let ctx = blazer_ctx_new(1);
++    assert!(!ctx.is_null());
++
++    // A missing file.
++    let missing = local(&dir.join("nope.txt"));
++    let handle = open(ctx, &missing, true);
++    assert_eq!(handle, negative(FsErrorKind::NotFound), "{}", error_text());
++    assert!(!error_text().is_empty());
++
++    // A directory is not a document.
++    let dir_loc = local(&dir);
++    let handle = open(ctx, &dir_loc, true);
++    assert_eq!(handle, negative(FsErrorKind::IsDir), "{}", error_text());
++
++    // There is no write handle in this phase, and the open says so instead of
++    // handing back something that looks writable.
++    let file = dir.join("w.txt");
++    fs::write(&file, b"x").unwrap();
++    let writer = local(&file);
++    let handle = open(ctx, &writer, false);
++    assert_eq!(handle, negative(FsErrorKind::NotSupported));
++    assert!(
++        error_text().to_lowercase().contains("writ"),
++        "message should say why: {}",
++        error_text()
++    );
++
++    // An unknown location tag is refused, never guessed.
++    let bad = [9u8, b'/'];
++    let handle = blazer_doc_open(ctx, bad.as_ptr(), bad.len(), true);
++    assert_eq!(handle, negative(FsErrorKind::NotSupported));
++
++    // An empty location.
++    let handle = blazer_doc_open(ctx, std::ptr::null(), 0, true);
++    assert_eq!(handle, negative(FsErrorKind::InvalidName));
++
++    // Ids that were never handed out.
++    assert_eq!(read_at(4_000_000, 0, 8).0, -FsErrorKind::NotFound.code());
++    assert_eq!(blazer_doc_size(4_000_000), -1);
++    assert_eq!(blazer_last_error_code(), FsErrorKind::NotFound.code());
++    assert_ne!(blazer_doc_close(4_000_000), 0);
++
++    // A negative offset is a caller bug: a typed error, not a huge read.
++    let handle = open(ctx, &writer, true);
++    assert!(handle > 0, "{}", error_text());
++    assert!(read_at(handle, -1, 8).0 < 0);
++    assert_eq!(blazer_last_error_code(), FsErrorKind::InvalidName.code());
++    assert_eq!(blazer_doc_close(handle), 0);
++
++    // A closed context is a typed error on the open.
++    blazer_ctx_free(ctx);
++    let handle = open(ctx, &writer, true);
++    assert!(handle < 0);
++    assert_eq!(blazer_last_error_code(), FsErrorKind::NotFound.code());
++
++    // A stale context on read never dereferences anything.
++    assert_eq!(read_at(1, 0, 1).0, -FsErrorKind::NotFound.code());
++}
++
++// ---------------------------------------------------------------------------
++// Root backend (the provider's main path)
++
++#[test]
++fn root_daemon_documents_read_positionally() {
++    std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
++    let dir = test_root("doc_root");
++    let file = dir.join("daemon.txt");
++    fs::write(&file, b"0123456789").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    assert!(!ctx.is_null());
++    let daemon = path_bytes(Path::new(env!("CARGO_BIN_EXE_blazer-rootd")));
++    assert_eq!(blazer_set_rootd_path(ctx, daemon.as_ptr(), daemon.len()), 0);
++
++    let loc = root(&file);
++    let handle = open(ctx, &loc, true);
++    assert!(handle > 0, "root open failed: {}", error_text());
++    assert_eq!(blazer_doc_size(handle), 10, "{}", error_text());
++
++    let (n, bytes) = read_at(handle, 4, 3);
++    assert_eq!(n, 3, "{}", error_text());
++    assert_eq!(bytes, b"456".to_vec());
++    assert_eq!(read_at(handle, 8, 8).0, 2);
++    assert_eq!(read_at(handle, 10, 4).0, 0);
++    assert_eq!(blazer_doc_close(handle), 0);
++
++    // A file the daemon cannot see fails the open with a typed error.
++    let missing = root(&dir.join("absent.txt"));
++    let handle = open(ctx, &missing, true);
++    assert_eq!(handle, negative(FsErrorKind::NotFound), "{}", error_text());
++
++    blazer_ctx_free(ctx);
++}
++
++/// I2: a handle must survive the daemon's idle reaper.
++///
++/// The real idle window is ten minutes (`IDLE_SHUTDOWN`), so the test registers
++/// a root backend with a 100 ms window in the same registry the API resolves
++/// through: after the handle has sat idle past it, the daemon is gone and the
++/// handle belongs to a dead session.  The read must reopen and return the bytes
++/// instead of `Disconnected`, and the daemon pid must actually have changed —
++/// otherwise the test would pass on a session that never went away.
++#[test]
++fn a_handle_survives_the_daemons_idle_reaper() {
++    std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
++    let dir = test_root("doc_idle");
++    let file = dir.join("payload.bin");
++    fs::write(&file, b"0123456789").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    assert!(!ctx.is_null());
++
++    // The daemon this backend spawns is the crate's own binary; the 100 ms idle
++    // window is the only difference from production.
++    let daemon = PathBuf::from(env!("CARGO_BIN_EXE_blazer-rootd"));
++    let backend = Arc::new(
++        fs_root::RootBackend::direct(&daemon).with_idle_shutdown(Duration::from_millis(100)),
++    );
++    let ctx_arc = blazer_fs_core::handles::contexts()
++        .get(ctx as u64)
++        .expect("live context");
++    ctx_arc
++        .registry
++        .register(RootSpec::Root, Arc::clone(&backend) as Arc<dyn fs_backend::Backend>);
++
++    let loc = root(&file);
++    let handle = open(ctx, &loc, true);
++    assert!(handle > 0, "root open failed: {}", error_text());
++    assert_eq!(blazer_doc_size(handle), 10);
++
++    let (n, first) = read_at(handle, 0, 4);
++    assert_eq!(n, 4, "{}", error_text());
++    assert_eq!(first, b"0123".to_vec());
++    let pid_before = backend.daemon_pid().expect("a daemon is running");
++
++    // Past the idle window: the reaper stops the child and the open handle's
++    // session is gone.
++    std::thread::sleep(Duration::from_millis(400));
++    assert_ne!(
++        backend.daemon_pid(),
++        Some(pid_before),
++        "the idle reaper did not restart the daemon; the test would prove nothing"
++    );
++
++    // The same handle, the same offset: the client reopens once and reads.
++    let (n, again) = read_at(handle, 4, 4);
++    assert_eq!(n, 4, "read after the idle stop: {}", error_text());
++    assert_eq!(again, b"4567".to_vec());
++    assert_eq!(blazer_doc_close(handle), 0);
++
++    blazer_ctx_free(ctx);
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/rust/crates/fs-root/src/bin/blazer_rootd.rs ./rust/crates/fs-root/src/bin/blazer_rootd.rs
+--- /tmp/opencode/snap-phase2a/rust/crates/fs-root/src/bin/blazer_rootd.rs	2026-11-28 01:20:47.584585512 +0100
++++ ./rust/crates/fs-root/src/bin/blazer_rootd.rs	2026-11-29 23:27:41.787292440 +0100
+@@ -7,6 +7,14 @@
+ //! `serve` reads stdin on its own thread so that a `CANCEL` frame (or the EOF
+ //! that means "the app is gone") is obeyed in the middle of a long delete or
+ //! listing, not after it (review N1).
++//!
++//! Note: the copy that ships in the APK is
++//! `android/rust-jni/src/bin/blazer_rootd.rs`, not this one.  That copy enters
++//! init's mount namespace (`/proc/1/ns/mnt`, best effort) before the handshake
++//! when it runs as uid 0, because the app spawns it through `su` from the zygote
++//! mount namespace where `/data/data` is a reduced view.  This core copy stays
++//! as it is: tests run it as the invoking user, where there is nothing to
++//! switch to and `/proc/1` is not the phone's init.
+ 
+ use std::io::{self, BufWriter};
+ 
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/rust/crates/fs-root/src/client.rs ./rust/crates/fs-root/src/client.rs
+--- /tmp/opencode/snap-phase2a/rust/crates/fs-root/src/client.rs	2026-11-28 02:33:14.119884862 +0100
++++ ./rust/crates/fs-root/src/client.rs	2026-11-30 00:00:30.914904842 +0100
+@@ -21,9 +21,11 @@
+ //! destination that is not exactly the source fails before a move deletes
+ //! anything.
+ //!
+-//! Paths the app can reach as its own uid (shared storage, the Termux home) are
+-//! routed to `LocalBackend` instead of the daemon (review R10), so files written
+-//! there keep the owner, group and SELinux label of their directory.
++//! Paths the app can reach as its own uid (shared storage, and the Termux home
++//! where the build shares Termux's uid) are routed to `LocalBackend` instead of
++//! the daemon (review R10), so files written there keep the owner, group and
++//! SELinux label of their directory.  The Termux route is conditional: a build
++//! that cannot read that home must not take it (see `local_route`).
+ 
+ use std::collections::HashMap;
+ use std::io::{BufRead, BufReader, Read, Write};
+@@ -31,7 +33,7 @@
+ use std::process::{Child, ChildStdin, Command, Stdio};
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+-use std::sync::{Arc, Mutex, Weak};
++use std::sync::{Arc, Mutex, OnceLock, Weak};
+ use std::time::{Duration, Instant};
+ 
+ use fs_backend::{
+@@ -441,17 +443,46 @@
+     }
+ 
+     /// Paths served by the app's own uid are not root work (R10).
++    ///
++    /// R10 exists so files written under shared storage keep the owner, group
++    /// and SELinux label of their directory instead of becoming root-owned.
++    ///
++    /// The two Termux prefixes used to be unconditional, which was written for
++    /// the `dev` flavour: it shares uid 1000 with Termux (`android.uid.system`)
++    /// and can read that home itself.  The `system` flavour does not share that
++    /// uid (10251 on the phone) and cannot read it, so a local route it could
++    /// not serve turned every document under `termux:` into `not-found` — the
++    /// failure happened in the app process, inside the zygote mount namespace
++    /// where `/data/data/com.termux` does not exist, and the daemon was never
++    /// asked.  They are therefore conditional on [`termux_home_is_readable`]:
++    /// green when the app can serve them, daemon otherwise.
++    ///
++    /// Every prefix matches on a path-segment boundary (the directory itself or
++    /// below it).  A raw byte prefix also captured `/data/data/com.termux/
++    /// files/homework` and `/storageX`.
+     fn local_route(p: &BPath) -> bool {
+-        let b = p.to_bytes();
+-        const PREFIXES: &[&[u8]] = &[
+-            b"/storage/",
+-            b"/sdcard/",
+-            b"/mnt/user/",
+-            b"/mnt/runtime/",
++        Self::local_route_with(p, termux_home_is_readable())
++    }
++
++    /// The matcher, with the Termux decision injected so tests do not depend on
++    /// the host's filesystem.  Production passes
++    /// [`termux_home_is_readable`] (see [`Self::local_route`]).
++    fn local_route_with(p: &BPath, allow_termux_local: bool) -> bool {
++        /// The app's own mounts: always local, whatever the probe says.
++        const PREFIXES: &[&[u8]] = &[b"/storage", b"/sdcard", b"/mnt/user", b"/mnt/runtime"];
++        /// Termux's home: local only where this process can read it.
++        const TERMUX_HOMES: &[&[u8]] = &[
+             b"/data/data/com.termux/files/home",
+             b"/data/user/0/com.termux/files/home",
+         ];
+-        PREFIXES.iter().any(|pre| b.starts_with(pre))
++        let b = p.to_bytes();
++        // `dir` itself or something below it — never a sibling that merely
++        // starts with the same bytes.
++        let under = |dir: &[u8]| {
++            b.as_slice() == dir || (b.starts_with(dir) && b.get(dir.len()) == Some(&b'/'))
++        };
++        PREFIXES.iter().any(|dir| under(dir))
++            || (allow_termux_local && TERMUX_HOMES.iter().any(|dir| under(dir)))
+     }
+ 
+     fn teardown(&self, why: &str) {
+@@ -773,6 +804,21 @@
+     }
+ }
+ 
++/// Whether this process can read Termux's home itself — the `dev` flavour
++/// shares uid 1000 with Termux, the `system` flavour does not (uid 10251 on the
++/// phone, where the directory is `0700 system:system`).
++///
++/// Probed once: the uid cannot change while the process lives, and this is on
++/// the path of every `caps`/`stat`/`list` decision.  Deliberately a plain
++/// `metadata`: it answers "can this process traverse to it", which is the
++/// question the route asks (the dev flavour's owner bit grants read too; a
++/// setup that could traverse but not read would fail the local `list` and is
++/// not one we ship).
++fn termux_home_is_readable() -> bool {
++    static ALLOW: OnceLock<bool> = OnceLock::new();
++    *ALLOW.get_or_init(|| std::fs::metadata("/data/data/com.termux/files/home").is_ok())
++}
++
+ fn stderr_suffix(buf: &[u8]) -> String {
+     if buf.is_empty() {
+         return String::new();
+@@ -1817,3 +1863,106 @@
+         }
+     result
+ }
++
++// ---------------------------------------------------------------------------
++// Routing (R10)
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn p(path: &str) -> BPath {
++        BPath::parse(path.as_bytes()).expect("path")
++    }
++
++    #[test]
++    fn termux_home_is_local_only_when_the_probe_allows_it() {
++        // The `system` flavour cannot read it, so every request must go to the
++        // daemon: that is the phone defect (uid 10251, zygote mount namespace).
++        for home in [
++            "/data/data/com.termux/files/home",
++            "/data/user/0/com.termux/files/home",
++        ] {
++            assert!(
++                RootBackend::local_route_with(&p(home), true),
++                "{home} is local for the dev flavour"
++            );
++            assert!(
++                !RootBackend::local_route_with(&p(home), false),
++                "{home} must go to the daemon where the app cannot read it"
++            );
++        }
++    }
++
++    #[test]
++    fn termux_route_matches_on_a_segment_boundary() {
++        // A sibling that only shares the leading bytes is not Termux home.
++        assert!(!RootBackend::local_route_with(
++            &p("/data/data/com.termux/files/homework"),
++            true
++        ));
++        assert!(!RootBackend::local_route_with(
++            &p("/data/data/com.termux/files/homework"),
++            false
++        ));
++        // Anything below it follows the probe.
++        assert!(RootBackend::local_route_with(
++            &p("/data/data/com.termux/files/home/x"),
++            true
++        ));
++        assert!(!RootBackend::local_route_with(
++            &p("/data/data/com.termux/files/home/x"),
++            false
++        ));
++        // The parent is not Termux home either.
++        assert!(!RootBackend::local_route_with(
++            &p("/data/data/com.termux/files"),
++            true
++        ));
++        assert!(!RootBackend::local_route_with(
++            &p("/data/data/com.termux"),
++            true
++        ));
++    }
++
++    #[test]
++    fn shared_storage_routes_stay_local_whatever_the_probe_says() {
++        for path in [
++            "/storage",
++            "/storage/self",
++            "/storage/emulated/0",
++            "/storage/emulated/0/DCIM/x.jpg",
++            "/sdcard",
++            "/sdcard/x",
++            "/mnt/user/0/x",
++            "/mnt/runtime/default/x",
++        ] {
++            assert!(RootBackend::local_route_with(&p(path), true), "{path}");
++            assert!(RootBackend::local_route_with(&p(path), false), "{path}");
++        }
++    }
++
++    #[test]
++    fn shared_storage_is_not_matched_by_a_bare_byte_prefix() {
++        // `/storageX` is a different path, and the daemon owns everything that
++        // is not one of the app's own mounts.
++        assert!(!RootBackend::local_route_with(&p("/storageX"), false));
++        assert!(!RootBackend::local_route_with(&p("/storagex/0"), false));
++        assert!(!RootBackend::local_route_with(&p("/sdcard0"), false));
++        assert!(!RootBackend::local_route_with(&p("/mnt/user0"), false));
++        assert!(!RootBackend::local_route_with(&p("/"), false));
++        // Everything *under* a mount stays local, including a name that merely
++        // looks like an extension of the mount point: `/storage` is the mount.
++        assert!(RootBackend::local_route_with(&p("/storage/emulated/0xyz"), false));
++    }
++
++    #[test]
++    fn the_probe_is_stable_and_the_default_is_off_outside_a_device() {
++        // Twice, to exercise the `OnceLock` on a host where the path is absent
++        // or unreadable: the answer must not flap, and a host cannot read it.
++        assert_eq!(termux_home_is_readable(), termux_home_is_readable());
++        if !std::path::Path::new("/data/data/com.termux/files/home").exists() {
++            assert!(!termux_home_is_readable());
++        }
++    }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/rust/crates/fs-root/src/diag.rs ./rust/crates/fs-root/src/diag.rs
+--- /tmp/opencode/snap-phase2a/rust/crates/fs-root/src/diag.rs	1970-01-01 01:00:00.000000000 +0100
++++ ./rust/crates/fs-root/src/diag.rs	2026-11-29 23:54:49.472753763 +0100
+@@ -0,0 +1,79 @@
++//! TEMP DIAG — remove before promotion.
++//!
++//! One append-only log for the root-daemon namespace investigation, gated on
++//! `/data/local/tmp/blazer-rootd.debug` existing (same switch the daemon's own
++//! startup line uses):
++//!
++//! ```text
++//! /data/local/tmp/blazer-rootd.debug   -> switch: create it to collect
++//! /data/local/tmp/blazer-rootd.log     -> append-only output
++//! ```
++//!
++//! Best effort by construction: a missing switch file, a missing or read-only
++//! directory, or an unwritable file is ignored.  Nothing here is printed, and
++//! nothing here changes behaviour — every call site logs only on an error path
++//! it was already taking.
++
++use std::io::Write;
++use std::path::Path;
++
++use rustix::fs::{AtFlags, StatxFlags};
++
++pub const SWITCH: &str = "/data/local/tmp/blazer-rootd.debug";
++pub const LOG: &str = "/data/local/tmp/blazer-rootd.log";
++
++/// True when the controller turned diagnostics on.
++pub fn enabled() -> bool {
++    Path::new(SWITCH).exists()
++}
++
++/// Append one line (a newline is added).  Silent when disabled or unwritable.
++pub fn line(msg: &str) {
++    if !enabled() {
++        return;
++    }
++    let _ = std::fs::OpenOptions::new()
++        .create(true)
++        .append(true)
++        .open(LOG)
++        .and_then(|mut file| {
++            file.write_all(msg.as_bytes())?;
++            file.write_all(b"\n")
++        });
++}
++
++/// Lowercase hex, no separators, for names that are not valid UTF-8.
++pub fn hex(bytes: &[u8]) -> String {
++    let mut out = String::with_capacity(bytes.len() * 2);
++    for b in bytes {
++        for half in [b >> 4, b & 0x0F] {
++            out.push(std::char::from_digit(half as u32, 16).unwrap_or('?'));
++        }
++    }
++    out
++}
++
++/// `statx(AT_FDCWD, path, STATX_MNT_ID)` rendered for one log field:
++/// `mnt_id`, device, inode and mode when it works, the errno when it does not.
++///
++/// `mask` is printed too: on a kernel older than 5.8 the mount id is not
++/// reported, `mask` will not contain `0x1000`, and `mnt_id` must be ignored.
++pub fn statx_result(path: &str) -> String {
++    match rustix::fs::statx(
++        rustix::fs::CWD,
++        path,
++        AtFlags::empty(),
++        StatxFlags::MNT_ID | StatxFlags::BASIC_STATS,
++    ) {
++        Ok(sx) => format!(
++            "{path}=mnt_id:{} dev:{}:{} ino:{} mode:{:o} mask:{:#x}",
++            sx.stx_mnt_id,
++            sx.stx_dev_major,
++            sx.stx_dev_minor,
++            sx.stx_ino,
++            sx.stx_mode,
++            sx.stx_mask,
++        ),
++        Err(e) => format!("{path}=errno:{} ({e})", e.raw_os_error()),
++    }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/rust/crates/fs-root/src/lib.rs ./rust/crates/fs-root/src/lib.rs
+--- /tmp/opencode/snap-phase2a/rust/crates/fs-root/src/lib.rs	2026-11-28 03:06:13.341238684 +0100
++++ ./rust/crates/fs-root/src/lib.rs	2026-11-29 23:54:52.599263145 +0100
+@@ -6,6 +6,8 @@
+ //!   protocol to one long-lived child started through `su`.
+ 
+ pub mod client;
++// TEMP DIAG — remove before promotion (the namespace/walk investigation log).
++pub mod diag;
+ pub mod proto;
+ pub mod server;
+ pub mod strict;
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2a/rust/crates/fs-root/src/strict.rs ./rust/crates/fs-root/src/strict.rs
+--- /tmp/opencode/snap-phase2a/rust/crates/fs-root/src/strict.rs	2026-11-28 02:59:49.021231628 +0100
++++ ./rust/crates/fs-root/src/strict.rs	2026-11-29 23:54:57.188881411 +0100
+@@ -107,23 +107,65 @@
+ 
+ /// Opens a directory, refusing **any** symlink component.
+ pub fn open_dir_strict(p: &BPath) -> Result<OwnedFd, FsError> {
+-    let mut fd = open_root_path().map_err(|e| errno_err(e, p))?;
+-    for seg in p.segments() {
+-        fd = rfs::openat(&fd, seg.as_slice(), dir_path_flags(), Mode::empty())
+-            .map_err(|e| errno_err(e, p))?;
++    let mut fd = open_root_path().map_err(|e| {
++        // TEMP DIAG — remove before promotion.
++        diag_walk("open_dir_strict", p, None, b"/", e);
++        errno_err(e, p)
++    })?;
++    for (index, seg) in p.segments().iter().enumerate() {
++        match rfs::openat(&fd, seg.as_slice(), dir_path_flags(), Mode::empty()) {
++            Ok(next) => fd = next,
++            Err(e) => {
++                // TEMP DIAG — remove before promotion.
++                diag_walk("open_dir_strict", p, Some(index), seg, e);
++                return Err(errno_err(e, p));
++            }
++        }
+     }
+     Ok(fd)
+ }
+ 
++/// TEMP DIAG — remove before promotion.
++///
++/// One line per failed `open_dir_strict` / `open_dir_read_strict` step: the full
++/// path, how far the walk got, the bytes of the component that failed, and the
++/// errno.  Success paths log nothing.
++fn diag_walk(op: &str, p: &BPath, index: Option<usize>, seg: &[u8], e: Errno) {
++    if !crate::diag::enabled() {
++        return;
++    }
++    let at = match index {
++        Some(i) => format!("seg[{i}]"),
++        None => "root".to_string(),
++    };
++    crate::diag::line(&format!(
++        "{op} path={} {at}={} (\"{}\") errno={} ({e})",
++        p.display_lossy(),
++        crate::diag::hex(seg),
++        String::from_utf8_lossy(seg),
++        e.raw_os_error(),
++    ));
++}
++
+ /// Opens a directory for `getdents` (final component `O_NOFOLLOW`).
+ pub fn open_dir_read_strict(p: &BPath) -> Result<OwnedFd, FsError> {
+     if p.is_root() {
+-        return rfs::openat(rfs::CWD, &b"/"[..], dir_read_flags(), Mode::empty())
+-            .map_err(|e| errno_err(e, p));
++        return rfs::openat(rfs::CWD, &b"/"[..], dir_read_flags(), Mode::empty()).map_err(|e| {
++            // TEMP DIAG — remove before promotion.
++            diag_walk("open_dir_read_strict", p, None, b"/", e);
++            errno_err(e, p)
++        });
+     }
+     let (parent, name) = open_parent_strict(p)?;
+-    rfs::openat(&parent, name.as_slice(), dir_read_flags(), Mode::empty())
+-        .map_err(|e| errno_err(e, p))
++    match rfs::openat(&parent, name.as_slice(), dir_read_flags(), Mode::empty()) {
++        Ok(fd) => Ok(fd),
++        Err(e) => {
++            // TEMP DIAG — remove before promotion.
++            let last = p.segments().len().saturating_sub(1);
++            diag_walk("open_dir_read_strict", p, Some(last), &name, e);
++            Err(errno_err(e, p))
++        }
++    }
+ }
+ 
+ /// Parent fd plus the final component; the parent walk refuses symlinks.

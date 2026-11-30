@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fs-types",
+    "crates/fs-backend",
+    "crates/fs-local",
+    "crates/fs-jobs",
+    "crates/fs-query",
+    "crates/fs-net",
+    "crates/fs-archive",
+    "crates/fs-sort",
+    "crates/fs-root",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+rust-version = "1.82"
+
+[workspace.dependencies]
+fs-types = { path = "crates/fs-types" }
+fs-backend = { path = "crates/fs-backend" }
+fs-local = { path = "crates/fs-local" }
+fs-jobs = { path = "crates/fs-jobs" }
+fs-query = { path = "crates/fs-query" }
+fs-net = { path = "crates/fs-net" }
+fs-archive = { path = "crates/fs-archive" }
+fs-sort = { path = "crates/fs-sort" }
+fs-root = { path = "crates/fs-root" }
+# "process" is only for `geteuid()`: the daemon proves a node it just created
+# is its own (uid, link count) before it applies an inherited owner (review 14,
+# S3).
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "event", "pipe", "time", "process"] }
+blake3 = "1.8"
+sha2 = "0.10"
+tempfile = "3"
+crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["clock"] }
+# SMB: blocking (multi_threaded) mode, as proven on this machine.
+smb = { version = "0.12.1", default-features = false, features = ["sign", "encrypt", "multi_threaded", "std-fs-impls"] }
+# SFTP: pure Rust, internal tokio runtime behind the blocking Backend trait.
+russh = "0.52"
+russh-sftp = "2.1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "io-util", "net"] }
+# Archives.
+zip = { version = "4.6", default-features = false, features = ["deflate", "bzip2", "zstd", "aes-crypto", "time"] }
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zstd = "0.13"
+sevenz-rust = { version = "0.6", default-features = false, features = ["compress", "aes256"] }
+lzma-rs = "0.3"
+xz2 = { version = "0.1", features = ["static"] }
+time = "0.3"
+regex = "1"
+
+[patch.crates-io]
+# Vendored to set TCP_NODELAY (see vendor/smb-transport/PATCH.md).
+smb-transport = { path = "vendor/smb-transport" }
+
+[profile.release]
+debug = 1

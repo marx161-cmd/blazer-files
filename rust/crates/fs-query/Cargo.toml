@@ -1,0 +1,21 @@
+[package]
+name = "fs-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Listing assembly and wire buffer, sorting, search, directory size, checksums, MIME"
+
+[dependencies]
+fs-types.workspace = true
+fs-backend.workspace = true
+blake3.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+fs-local.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "listing"
+harness = false

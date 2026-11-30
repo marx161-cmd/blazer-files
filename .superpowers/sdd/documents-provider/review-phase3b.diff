@@ -1,0 +1,2423 @@
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/app/src/main/java/dev/blazer/files/NativeBridge.kt ./android/app/src/main/java/dev/blazer/files/NativeBridge.kt
+--- /tmp/opencode/snap-phase3b/android/app/src/main/java/dev/blazer/files/NativeBridge.kt	2026-11-29 22:24:19.255701587 +0100
++++ ./android/app/src/main/java/dev/blazer/files/NativeBridge.kt	2026-11-30 03:02:28.346196547 +0100
+@@ -63,17 +63,32 @@
+     external fun nativeStatfs(ctx: Long, location: ByteArray): ByteArray?
+     external fun nativeCaps(ctx: Long, location: ByteArray): Long
+ 
+-    // document handles (provider IO; read-only in this phase)
+-    /** Handle id (> 0), or a negative typed error code. */
+-    external fun nativeDocOpen(ctx: Long, location: ByteArray, readOnly: Boolean): Long
++    // document handles (provider IO; read and write since phase 3b)
++    /**
++     * Handle id (> 0), or a negative typed error code.  [mode] is one of the
++     * `OpenMode.NATIVE_*` codes (0 read, 1 write+truncate, 2 read+write,
++     * 3 append, 4 read+write+truncate).  Creating a document is not part of an
++     * open: a write mode on a missing document is `NotFound`.
++     */
++    external fun nativeDocOpen(ctx: Long, location: ByteArray, mode: Int): Long
+ 
+     /** Fills [buf] from [offset]; bytes read (0 at EOF), negative on error. */
+     external fun nativeDocRead(handle: Long, offset: Long, buf: ByteArray): Int
+ 
++    /** Writes [buf] at [offset]; the whole array written, negative on error. */
++    external fun nativeDocWrite(handle: Long, offset: Long, buf: ByteArray): Int
++
++    /** Flushes without closing (a read-only handle refuses); 0 or negative. */
++    external fun nativeDocFsync(handle: Long): Int
++
+     /** The size a proxy fd reports, or -1 when unknown (check the error code). */
+     external fun nativeDocSize(handle: Long): Long
+ 
+-    /** 0, or a negative typed error code (a second close is a typed error). */
++    /**
++     * 0, or a negative typed error code (a second close is a typed error).
++     * Closing a write handle finishes it: the flush the caller asked for, or
++     * would have asked for had it not crashed.
++     */
+     external fun nativeDocClose(handle: Long): Int
+ 
+     // live refresh
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt ./android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt
+--- /tmp/opencode/snap-phase3b/android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt	2026-11-30 01:29:17.785431575 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt	2026-11-30 03:02:45.712807594 +0100
+@@ -23,11 +23,15 @@
+  * ([ProviderIo]).  `comrade` (network) is a known root id but is not published
+  * yet.
+  *
+- * Read-only: no create, no write, no delete, no rename, no move, no search, no
+- * thumbnails.  Document flags are 0 everywhere, and `openDocument` refuses every
+- * mode but `"r"`.  A docId is decoded by [DocIds] and anything outside the
+- * published roots fails with `FileNotFoundException`, so the default
+- * `DocumentsProvider` behaviour cannot leak a root we did not intend to publish.
++ * Read and write (phase 3b): files advertise `Document.FLAG_SUPPORTS_WRITE`
++ * where a write can actually be served, and `openDocument` accepts all six
++ * Android modes.  Local roots keep a real kernel fd with the matching mode;
++ * root kinds get a seekable proxy fd whose callback serves both directions.
++ * No create, delete, rename or move yet, so no `FLAG_DIR_SUPPORTS_CREATE` and
++ * no other capability flag.  A docId is decoded by [DocIds] and anything
++ * outside the published roots fails with `FileNotFoundException`, so the
++ * default `DocumentsProvider` behaviour cannot leak a root we did not intend to
++ * publish.
+  */
+ class BlazerDocumentsProvider : DocumentsProvider() {
+ 
+@@ -242,27 +246,47 @@
+         mode: String,
+         cancellationSignal: CancellationSignal?,
+     ): ParcelFileDescriptor {
+-        // This phase is read-only: every other mode keeps the phase-1 refusal.
+-        if (mode != "r") throw FileNotFoundException("writing is not enabled yet")
+         val doc = published(documentId)
++        // The six modes Android defines; anything else is a refusal, never the
++        // nearest mode.  "w"/"wt" truncate, "rw" keeps the content, "wa"
++        // appends, "rwt" truncates and reads.
++        val open = OpenMode.parse(mode)
++            ?: throw FileNotFoundException("unsupported mode: $mode")
+         return when (kindOf(doc)) {
+-            DocIds.Kind.LOCAL -> openLocal(doc, documentId)
++            DocIds.Kind.LOCAL -> openLocal(doc, documentId, open)
+             DocIds.Kind.SYNTHETIC -> {
+                 if (doc.pkg == null) throw FileNotFoundException("not a file: $documentId")
+-                openRoot(doc)
++                openRoot(doc, open)
+             }
+-            DocIds.Kind.SYSTEM_ROOT -> openRoot(doc)
++            DocIds.Kind.SYSTEM_ROOT -> openRoot(doc, open)
+             DocIds.Kind.NETWORK -> throw FileNotFoundException("root not published: ${doc.rootId}")
+         }
+     }
+ 
+-    /** Phase 1: a real kernel fd for local storage. */
+-    private fun openLocal(doc: DocIds.Doc, documentId: String): ParcelFileDescriptor {
++    /**
++     * Phase 1: a real kernel fd for local storage, with the matching mode.
++     *
++     * `MODE_CREATE` is deliberately absent: the document must already exist, and
++     * creating one is `createDocument` (phase 3c), never a side effect of an
++     * fd that raced a deletion.
++     */
++    private fun openLocal(
++        doc: DocIds.Doc,
++        documentId: String,
++        mode: OpenMode,
++    ): ParcelFileDescriptor {
+         val file = fileFor(doc)
+         if (!file.exists()) throw FileNotFoundException("no document: $documentId")
+         if (file.isDirectory) throw FileNotFoundException("not a file: $documentId")
++        var flags = when {
++            mode.read && mode.write -> ParcelFileDescriptor.MODE_READ_WRITE
++            mode.write -> ParcelFileDescriptor.MODE_WRITE_ONLY
++            else -> ParcelFileDescriptor.MODE_READ_ONLY
++        }
++        if (mode.truncate) flags = flags or ParcelFileDescriptor.MODE_TRUNCATE
++        if (mode.append) flags = flags or ParcelFileDescriptor.MODE_APPEND
+         return try {
+-            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
++            ParcelFileDescriptor.open(file, flags)
+         } catch (e: FileNotFoundException) {
+             throw e
+         } catch (e: SecurityException) {
+@@ -277,7 +301,7 @@
+      * caller should hear that as `FileNotFoundException`, not as a failing fd),
+      * then a seekable proxy fd over the core's document handle.
+      */
+-    private fun openRoot(doc: DocIds.Doc): ParcelFileDescriptor {
++    private fun openRoot(doc: DocIds.Doc, mode: OpenMode): ParcelFileDescriptor {
+         val location = rootLocation(doc)
+         val stat = ProviderIo.stat(location)
+         val record = stat.value
+@@ -285,7 +309,7 @@
+                 "no document: ${DocIds.encode(doc)}${stat.reason}${sessionNote()}"
+             )
+         if (record.isDir) throw FileNotFoundException("not a file: ${DocIds.encode(doc)}")
+-        return ProviderIo.openRead(location)
++        return ProviderIo.open(location, mode)
+     }
+ 
+     /**
+@@ -511,7 +535,9 @@
+     /**
+      * One document row.  [Document.COLUMN_SIZE] is set for files only, and
+      * [Document.COLUMN_LAST_MODIFIED] only when the backend knows a time.
+-     * Flags stay 0: no create, no delete, no rename, no thumbnails.
++     * Flags come from [documentFlags]: a writable file gets
++     * `FLAG_SUPPORTS_WRITE` only where a write can actually be served, and a
++     * directory gets none (create is phase 3c, with its flag).
+      */
+     private fun addRow(
+         cursor: MatrixCursor,
+@@ -532,6 +558,7 @@
+             mime = mime,
+             mtimeMs = mtimeMs,
+             size = size,
++            flags = documentFlags(kindOf(doc), isDirectory = mime == Document.MIME_TYPE_DIR),
+         )
+         for (value in values) row.add(value)
+     }
+@@ -623,6 +650,9 @@
+  * fixed-length list makes that impossible — omitting `COLUMN_LAST_MODIFIED`
+  * used to put the size in the date column (and leave the size 0).  Pure Kotlin
+  * on purpose: no Android type is touched, so the host test can pin the layout.
++ *
++ * [flags] is the capability word: `FLAG_SUPPORTS_WRITE` for a file that can be
++ * written through the provider, 0 otherwise (see [documentFlags]).
+  */
+ internal fun documentRowValues(
+     documentId: String,
+@@ -630,11 +660,12 @@
+     mime: String,
+     mtimeMs: Long?,
+     size: Long?,
++    flags: Int,
+ ): List<Any?> = listOf(
+     documentId, // COLUMN_DOCUMENT_ID
+     displayName, // COLUMN_DISPLAY_NAME
+     mime, // COLUMN_MIME_TYPE
+-    0, // COLUMN_FLAGS: no create, no delete, no rename, no thumbnails
++    flags, // COLUMN_FLAGS: write only where it can be served; no create yet
+     mtimeMs, // COLUMN_LAST_MODIFIED (null = unknown)
+     size, // COLUMN_SIZE (null for directories / unknown)
+ )
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/app/src/main/java/dev/blazer/files/provider/OpenMode.kt ./android/app/src/main/java/dev/blazer/files/provider/OpenMode.kt
+--- /tmp/opencode/snap-phase3b/android/app/src/main/java/dev/blazer/files/provider/OpenMode.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/OpenMode.kt	2026-11-30 03:07:57.494784790 +0100
+@@ -0,0 +1,130 @@
++package dev.blazer.files.provider
++
++/**
++ * One `openDocument` mode and the pure rules a writable proxy fd needs
++ * (task 3b).  No Android import: the host tests pin the whole table without
++ * Robolectric, and `ProviderIo` is the only place that turns these rules into
++ * an fd.
++ *
++ * The six modes are Android's `ContentResolver` mode strings.  Their meanings,
++ * and the bridge code each maps to (`nativeDocOpen`'s `mode` argument; see
++ * `rust-jni/src/abi.rs`):
++ *
++ * | mode  | read | write | truncate | append | bridge |
++ * |-------|------|-------|----------|--------|--------|
++ * | `r`   | yes  | no    | no       | no     | 0      |
++ * | `w`   | no   | yes   | yes      | no     | 1      |
++ * | `wt`  | no   | yes   | yes      | no     | 1      |
++ * | `rw`  | yes  | yes   | no       | no     | 2      |
++ * | `wa`  | no   | yes   | no       | yes    | 3      |
++ * | `rwt` | yes  | yes   | yes      | no     | 4      |
++ *
++ * Code 4 exists because `rwt` is read+write *and* truncating, and codes 0-3
++ * cannot express that combination.
++ */
++internal class OpenMode private constructor(
++    val text: String,
++    /** The `nativeDocOpen` code. */
++    val native: Int,
++    val read: Boolean,
++    val write: Boolean,
++    /** Truncate at open (the core does it; the fd mode must not repeat it). */
++    val truncate: Boolean,
++    /** Every write lands at the end; the caller's offset is ignored. */
++    val append: Boolean,
++) {
++    override fun toString(): String = text
++
++    companion object {
++        // The bridge contract (blazer_doc_open's `mode` argument).
++        const val NATIVE_READ = 0
++        const val NATIVE_WRITE = 1
++        const val NATIVE_READ_WRITE = 2
++        const val NATIVE_APPEND = 3
++        const val NATIVE_READ_WRITE_TRUNCATE = 4
++
++        val READ = OpenMode("r", NATIVE_READ, read = true, write = false, truncate = false, append = false)
++        val WRITE = OpenMode("w", NATIVE_WRITE, read = false, write = true, truncate = true, append = false)
++        val READ_WRITE =
++            OpenMode("rw", NATIVE_READ_WRITE, read = true, write = true, truncate = false, append = false)
++        val APPEND = OpenMode("wa", NATIVE_APPEND, read = false, write = true, truncate = false, append = true)
++        val READ_WRITE_TRUNCATE =
++            OpenMode("rwt", NATIVE_READ_WRITE_TRUNCATE, read = true, write = true, truncate = true, append = false)
++
++        /**
++         * The six modes this provider serves, or `null` for anything else.  A
++         * caller that invents a mode gets a refusal, never the nearest one.
++         */
++        fun parse(mode: String): OpenMode? = when (mode) {
++            "r" -> READ
++            "w", "wt" -> WRITE
++            "rw" -> READ_WRITE
++            "wa" -> APPEND
++            "rwt" -> READ_WRITE_TRUNCATE
++            else -> null
++        }
++    }
++}
++
++/** `Document.FLAG_SUPPORTS_WRITE` (the host test pins the value). */
++internal const val FLAG_SUPPORTS_WRITE = 0x00000200
++
++/**
++ * The document flags for one row.  A file is writable only when a write can
++ * actually be served: local storage and the root kinds can; a network place
++ * cannot yet (review 3a F1 refuses its write modes), so it never advertises
++ * one.  Directories get no flag at all — `FLAG_DIR_SUPPORTS_CREATE` arrives
++ * together with `createDocument` in phase 3c, never before.
++ */
++internal fun documentFlags(kind: DocIds.Kind, isDirectory: Boolean): Int {
++    if (isDirectory) return 0
++    return when (kind) {
++        DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> FLAG_SUPPORTS_WRITE
++        DocIds.Kind.NETWORK -> 0
++    }
++}
++
++/**
++ * The size a writable proxy fd reports after `written` bytes were written at
++ * `offset`.
++ *
++ * This is the high-water mark, not a stat: [size] is the size at open, so
++ *
++ * - a write that ends inside the old size (an interior overwrite, or a partial
++ *   one) leaves it unchanged;
++ * - a write past it raises it to the end of the write;
++ * - an append write grows it by the bytes written, because every append lands
++ *   at the end whatever offset the caller passed.
++ *
++ * A *shrink* is not visible through `onGetSize` until the fd is reopened.
++ * Saturating arithmetic: an offset near `Long.MAX_VALUE` must not wrap the
++ * reported size negative.
++ */
++internal fun grownSize(size: Long, offset: Long, written: Int, append: Boolean): Long {
++    if (written <= 0) return size
++    if (append) {
++        return if (size > Long.MAX_VALUE - written) Long.MAX_VALUE else size + written
++    }
++    val end = if (offset > Long.MAX_VALUE - written) Long.MAX_VALUE else offset + written
++    return maxOf(size, end)
++}
++
++/**
++ * The errno a proxy-fd caller should see for one core error code (the positive
++ * `FsErrorKind` numbers; a native call returns them negated).
++ *
++ * Only the cases where a different errno genuinely helps are mapped; everything
++ * else is `EIO` (5), which is what the read path already used.  The numbers are
++ * Linux's, stable on Android.
++ */
++internal fun errnoForCoreCode(code: Int): Int = when (code) {
++    1 -> 2 // NotFound -> ENOENT
++    6 -> 13 // AccessDenied -> EACCES
++    7 -> 30 // ReadOnly -> EROFS
++    11 -> 28 // NoSpace -> ENOSPC
++    16 -> 110 // Timeout -> ETIMEDOUT
++    17 -> 4 // Interrupted -> EINTR
++    18 -> 5 // Disconnected -> EIO
++    23 -> 16 // Busy -> EBUSY
++    else -> 5 // NotSupported, Internal, Io, ... -> EIO
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt ./android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt
+--- /tmp/opencode/snap-phase3b/android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt	2026-11-30 00:46:02.595963586 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt	2026-11-30 03:16:48.009420455 +0100
+@@ -8,6 +8,7 @@
+ import android.os.storage.StorageManager
+ import android.system.ErrnoException
+ import android.system.OsConstants
++import android.util.Log
+ import dev.blazer.files.NativeBridge
+ import dev.blazer.files.ui.RootSupport
+ import dev.blazer.files.wire.ListingModel
+@@ -28,13 +29,14 @@
+  * [dev.blazer.files.Core] pools or any lock the pane holds, so a slow root read
+  * can only delay other provider reads — never a listing.
+  *
+- * Read-only: [openRead] is the only open, the handle is opened read-only, and
+- * `onWrite`/`onFsync` refuse instead of pretending.  The core has no positional
+- * write yet, so a writable seekable fd cannot be built honestly.
++ * Read and write: [open] takes an [OpenMode]; a read-only mode serves `onRead`
++ * only, a write mode `onWrite`/`onFsync`, and `rw`/`rwt` both.  A mode the
++ * handle was not opened for is refused with `EBADF` instead of pretending.
+  */
+ object ProviderIo {
+ 
+     private const val HANDLER_THREAD = "blazer-provider-io"
++    private const val TAG = "BlazerProvider"
+ 
+     /** Sort key 0 (name), dirs first: the same order the pane's listing uses. */
+     private const val SORT_NAME = 0
+@@ -126,18 +128,24 @@
+         return IoResult(record, null)
+     }
+ 
+-    // ------------------------------------------------------------------- reading
++    // ------------------------------------------------------- reading / writing
+ 
+     /**
+-     * A seekable read-only fd for one root-kind document.
++     * A seekable fd for one root-kind document, readable and/or writable
++     * according to [mode].
+      *
+      * A proxy fd has to be able to answer `onGetSize`, so a document whose size
+      * cannot be resolved fails the open instead of serving -1.
++     *
++     * On any failure after the native handle was opened, `nativeDocClose` runs
++     * in the `finally`: it finishes a write handle, so a refused open does not
++     * leave half-open handles behind.  Provider writes are in place, so even a
++     * handle that cannot be finished never removes the document.
+      */
+-    fun openRead(location: ByteArray): ParcelFileDescriptor {
++    internal fun open(location: ByteArray, mode: OpenMode): ParcelFileDescriptor {
+         val app = appContext ?: throw FileNotFoundException("the provider was not initialised")
+         val ctx = context()
+-        var docHandle = NativeBridge.nativeDocOpen(ctx, location, true)
++        var docHandle = NativeBridge.nativeDocOpen(ctx, location, mode.native)
+         if (docHandle <= 0) throw FileNotFoundException(lastErrorText())
+         try {
+             var size = NativeBridge.nativeDocSize(docHandle)
+@@ -151,8 +159,8 @@
+                 if (size < 0) throw FileNotFoundException("the size of this document is unknown")
+             }
+             val fd = storageManager(app).openProxyFileDescriptor(
+-                ParcelFileDescriptor.MODE_READ_ONLY,
+-                DocCallback(docHandle, size),
++                proxyMode(mode),
++                DocCallback(docHandle, size, mode),
+                 ioHandler(),
+             )
+             // The callback owns the handle from here; the finally block must not
+@@ -164,6 +172,19 @@
+         }
+     }
+ 
++    /**
++     * The fd mode for the proxy.  Truncation already happened in the core at
++     * open and appending is the handle's own semantics, so neither
++     * `MODE_TRUNCATE` nor `MODE_APPEND` is passed: a second truncation on an fd
++     * whose reported size is already the new one would be a racy duplicate, and
++     * FUSE's append handling would fight the handle's `O_APPEND` semantics.
++     */
++    private fun proxyMode(mode: OpenMode): Int = when {
++        mode.read && mode.write -> ParcelFileDescriptor.MODE_READ_WRITE
++        mode.write -> ParcelFileDescriptor.MODE_WRITE_ONLY
++        else -> ParcelFileDescriptor.MODE_READ_ONLY
++    }
++
+     /** The size from one properties record, or -1 when it cannot be had. */
+     private fun statSize(ctx: Long, location: ByteArray): Long {
+         val bytes = NativeBridge.nativeProperties(ctx, location, false) ?: return -1L
+@@ -176,16 +197,25 @@
+      * One proxy-fd callback per open document, each owning exactly one native
+      * handle.  All methods run on [ioHandler]; each call is a single bounded
+      * bridge call.
++     *
++     * [reportedSize] is the high-water mark, not a stat: it starts at the size
++     * at open (0 after a truncating open) and only ever grows.  A write that
++     * ends inside the old size — an interior or partial overwrite — leaves the
++     * reported size unchanged, and a shrink is never visible through
++     * `onGetSize` until the document is reopened.
+      */
+     private class DocCallback(
+         @Volatile private var handle: Long,
+-        private val docSize: Long,
++        @Volatile private var reportedSize: Long,
++        private val mode: OpenMode,
+     ) : ProxyFileDescriptorCallback() {
+ 
+-        override fun onGetSize(): Long = docSize
++        override fun onGetSize(): Long = reportedSize
+ 
+         override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
+-            if (handle <= 0) throw ErrnoException("read", OsConstants.EBADF)
++            // A write-only fd has no read handle behind it; EBADF is what the
++            // kernel would say for reading one.
++            if (handle <= 0 || !mode.read) throw ErrnoException("read", OsConstants.EBADF)
+             val want = if (size < 0) 0 else minOf(size, data.size)
+             // The framework may hand a bigger array than it asked to fill; read
+             // only into what it asked for, then copy.
+@@ -210,12 +240,32 @@
+         }
+ 
+         override fun onWrite(offset: Long, size: Int, data: ByteArray): Int {
+-            // Read-only phase: never accept bytes we would then drop.
+-            throw ErrnoException("write", OsConstants.EBADF)
++            if (handle <= 0 || !mode.write) throw ErrnoException("write", OsConstants.EBADF)
++            val want = if (size < 0) 0 else minOf(size, data.size)
++            if (want == 0) return 0
++            // The bridge writes exactly the array it is given; copy only when
++            // the framework handed a bigger one than it asked to fill.
++            val payload = if (want == data.size) data else data.copyOf(want)
++            val n = NativeBridge.nativeDocWrite(handle, offset, payload)
++            if (n < 0) {
++                // The typed core error is the caller's errno where it maps
++                // cleanly (no space, access denied, ...); everything else is EIO.
++                throw ErrnoException("write", errnoForCoreCode(-n))
++            }
++            if (n != want) {
++                // Never a short write reported as success: the C ABI already
++                // loops over the backend's chunks, so this is a real failure and
++                // the caller must not believe the bytes are on disk.
++                throw ErrnoException("write", OsConstants.EIO)
++            }
++            reportedSize = grownSize(reportedSize, offset, n, mode.append)
++            return n
+         }
+ 
+         override fun onFsync() {
+-            throw ErrnoException("fsync", OsConstants.EBADF)
++            if (handle <= 0 || !mode.write) throw ErrnoException("fsync", OsConstants.EBADF)
++            val rc = NativeBridge.nativeDocFsync(handle)
++            if (rc < 0) throw ErrnoException("fsync", errnoForCoreCode(-rc))
+         }
+ 
+         override fun onRelease() {
+@@ -223,7 +273,19 @@
+             // no-op instead of a typed error nobody reads.
+             val h = handle
+             handle = 0L
+-            if (h > 0) NativeBridge.nativeDocClose(h)
++            if (h > 0) {
++                // `close` finishes a write handle: this is the flush for a
++                // caller that went away without fsync (or crashed).
++                val rc = NativeBridge.nativeDocClose(h)
++                if (rc < 0) {
++                    // The fd is already released and nobody is left to tell;
++                    // log the one error the release path cannot return.
++                    Log.w(
++                        TAG,
++                        "closing a document handle failed: ${NativeBridge.nativeLastError()}",
++                    )
++                }
++            }
+         }
+     }
+ 
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt ./android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt
+--- /tmp/opencode/snap-phase3b/android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt	2026-11-29 22:32:48.858443370 +0100
++++ ./android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt	2026-11-30 03:05:16.475613662 +0100
+@@ -1,5 +1,6 @@
+ package dev.blazer.files
+ 
++import dev.blazer.files.provider.OpenMode
+ import org.junit.Assert.assertArrayEquals
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertTrue
+@@ -28,7 +29,7 @@
+         val handle = NativeBridge.nativeDocOpen(
+             ctx,
+             HostTestSupport.loc(file.absolutePath),
+-            true,
++            OpenMode.NATIVE_READ,
+         )
+         assertTrue("open: ${NativeBridge.nativeLastError()}", handle > 0)
+         assertEquals(content.size.toLong(), NativeBridge.nativeDocSize(handle))
+@@ -55,20 +56,72 @@
+     }
+ 
+     @Test
+-    fun writeHandlesAreRefusedByThisPhase() {
++    fun writesPositionallyThroughTheJniGlue() {
+         HostTestSupport.requireLibrary()
+         val ctx = HostTestSupport.context()
+         val dir = HostTestSupport.workDir("doc_bridge_write")
+         val file = File(dir, "w.txt")
++        file.writeText("0123456789")
++
++        // "w" truncates at open; the size the fd reports is the new one.
++        val handle = NativeBridge.nativeDocOpen(
++            ctx,
++            HostTestSupport.loc(file.absolutePath),
++            OpenMode.NATIVE_WRITE,
++        )
++        assertTrue("open: ${NativeBridge.nativeLastError()}", handle > 0)
++        assertEquals(0L, NativeBridge.nativeDocSize(handle))
++
++        assertEquals(3, NativeBridge.nativeDocWrite(handle, 0, "abc".toByteArray()))
++        // Interior overwrite: the tail must survive (it would not if the JNI
++        // glue or the C ABI truncated at the end of the write).
++        assertEquals(2, NativeBridge.nativeDocWrite(handle, 6, "LL".toByteArray()))
++        assertEquals(0, NativeBridge.nativeDocFsync(handle))
++        assertEquals(0, NativeBridge.nativeDocClose(handle))
++
++        // The "w" open truncated first: "abc" at 0, then "LL" at 6 with a
++        // zero-filled gap, so the file is 8 bytes.
++        assertEquals("abc\u0000\u0000\u0000LL", String(file.readBytes(), Charsets.ISO_8859_1))
++
++        // "rw" keeps the content.
++        val rwFile = File(dir, "rw.txt")
++        rwFile.writeText("0123456789")
++        val rw = NativeBridge.nativeDocOpen(
++            ctx,
++            HostTestSupport.loc(rwFile.absolutePath),
++            OpenMode.NATIVE_READ_WRITE,
++        )
++        assertTrue("rw open: ${NativeBridge.nativeLastError()}", rw > 0)
++        assertEquals(10L, NativeBridge.nativeDocSize(rw))
++        assertEquals(2, NativeBridge.nativeDocWrite(rw, 6, "LL".toByteArray()))
++        val back = ByteArray(4)
++        assertEquals(4, NativeBridge.nativeDocRead(rw, 6, back))
++        assertArrayEquals("LL89".toByteArray(), back)
++        assertEquals(0, NativeBridge.nativeDocClose(rw))
++        assertEquals("012345LL89", rwFile.readText())
++
++        NativeBridge.nativeContextFree(ctx)
++    }
++
++    @Test
++    fun aReadOnlyHandleRefusesWrites() {
++        HostTestSupport.requireLibrary()
++        val ctx = HostTestSupport.context()
++        val dir = HostTestSupport.workDir("doc_bridge_ro")
++        val file = File(dir, "ro.txt")
+         file.writeText("x")
+ 
+-        val handle = NativeBridge.nativeDocOpen(ctx, HostTestSupport.loc(file.absolutePath), false)
+-        assertTrue("a writable open must fail, got $handle", handle < 0)
+-        assertEquals(12, NativeBridge.nativeLastErrorCode()) // NotSupported
+-        assertTrue(
+-            "the message should say why: ${NativeBridge.nativeLastError()}",
+-            NativeBridge.nativeLastError().orEmpty().contains("writ"),
++        val handle = NativeBridge.nativeDocOpen(
++            ctx,
++            HostTestSupport.loc(file.absolutePath),
++            OpenMode.NATIVE_READ,
+         )
++        assertTrue("open: ${NativeBridge.nativeLastError()}", handle > 0)
++        assertTrue(NativeBridge.nativeDocWrite(handle, 0, byteArrayOf(1)) < 0)
++        assertEquals(12, NativeBridge.nativeLastErrorCode()) // NotSupported
++        assertTrue(NativeBridge.nativeDocFsync(handle) < 0)
++        assertEquals("a refused write changed nothing", "x", file.readText())
++        assertEquals(0, NativeBridge.nativeDocClose(handle))
+ 
+         NativeBridge.nativeContextFree(ctx)
+     }
+@@ -82,7 +135,7 @@
+         val handle = NativeBridge.nativeDocOpen(
+             ctx,
+             HostTestSupport.loc(File(dir, "absent.txt").absolutePath),
+-            true,
++            OpenMode.NATIVE_READ,
+         )
+         assertEquals(-1L, handle) // -NotFound
+         assertEquals(1, NativeBridge.nativeLastErrorCode())
+@@ -115,7 +168,7 @@
+             dev.blazer.files.logic.PathBytes.rootLocationOf(
+                 dev.blazer.files.logic.PathBytes.of(file.absolutePath),
+             ),
+-            true,
++            OpenMode.NATIVE_READ,
+         )
+         assertTrue("root open: ${NativeBridge.nativeLastError()}", handle > 0)
+         assertEquals(10L, NativeBridge.nativeDocSize(handle))
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt ./android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt
+--- /tmp/opencode/snap-phase3b/android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt	2026-11-30 01:29:20.894540249 +0100
++++ ./android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt	2026-11-30 03:02:53.837096424 +0100
+@@ -31,6 +31,7 @@
+             mime = "vnd.android.document/directory",
+             mtimeMs = 1_700_000_000_000,
+             size = null,
++            flags = 0,
+         )
+         assertEquals(
+             "one value per column, never a skipped slot",
+@@ -40,7 +41,7 @@
+         assertEquals("termux:", values[0])
+         assertEquals("Termux home", values[1])
+         assertEquals("vnd.android.document/directory", values[2])
+-        assertEquals("flags stay 0 (no create, delete, rename, thumbnail)", 0, values[3])
++        assertEquals("a read-only row has no flags", 0, values[3])
+         assertEquals(1_700_000_000_000L, values[4])
+         assertNull("a directory has no size", values[5])
+     }
+@@ -56,6 +57,7 @@
+             mime = "application/octet-stream",
+             mtimeMs = null,
+             size = 4096,
++            flags = 0,
+         )
+         assertEquals(6, values.size)
+         assertNull("unknown mtime is a null date, not a shifted value", values[4])
+@@ -64,9 +66,26 @@
+ 
+     @Test
+     fun aRowWithNeitherTimeNorSizeStillHasSixSlots() {
+-        val values = documentRowValues("apps:", "Apps", "vnd.android.document/directory", null, null)
++        val values = documentRowValues("apps:", "Apps", "vnd.android.document/directory", null, null, 0)
+         assertEquals(6, values.size)
+         assertNull(values[4])
+         assertNull(values[5])
+     }
++
++    @Test
++    fun aWriteCapabilityLandsInTheFlagsSlot() {
++        // The flag is part of the row, not a second place the provider could
++        // forget: the framework reads COLUMN_FLAGS and nothing else.
++        val values = documentRowValues(
++            documentId = "termux:ZmlsZS50eHQ",
++            displayName = "file.txt",
++            mime = "text/plain",
++            mtimeMs = null,
++            size = 10,
++            flags = FLAG_SUPPORTS_WRITE,
++        )
++        assertEquals(FLAG_SUPPORTS_WRITE, values[3])
++        assertEquals("the size is still in its own slot", 10L, values[5])
++        assertEquals("the mtime slot is still null", null, values[4])
++    }
+ }
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/app/src/test/java/dev/blazer/files/provider/ProviderWriteRulesTest.kt ./android/app/src/test/java/dev/blazer/files/provider/ProviderWriteRulesTest.kt
+--- /tmp/opencode/snap-phase3b/android/app/src/test/java/dev/blazer/files/provider/ProviderWriteRulesTest.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/test/java/dev/blazer/files/provider/ProviderWriteRulesTest.kt	2026-11-30 03:01:43.777628396 +0100
+@@ -0,0 +1,136 @@
++package dev.blazer.files.provider
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * The provider-side rules of a writable fd (task 3b), as plain Kotlin:
++ *
++ * - the six Android modes and their bridge codes (the Rust half is pinned by
++ *   `android/rust-jni/tests/doc.rs`);
++ * - `Document.FLAG_SUPPORTS_WRITE` only where a write can actually be served;
++ * - the high-water size a proxy fd reports after a write.
++ *
++ * No Android object is created here: the `Document` constant and the mode
++ * booleans are inlined values, so this runs as a host test.
++ */
++class ProviderWriteRulesTest {
++
++    @Test
++    fun theSixAndroidModesMapToTheBridgeCodes() {
++        assertEquals(OpenMode.NATIVE_READ, OpenMode.parse("r")!!.native)
++        assertEquals(OpenMode.NATIVE_WRITE, OpenMode.parse("w")!!.native)
++        // "wt" is "w" with an explicit truncate; Android treats them the same.
++        assertEquals(OpenMode.NATIVE_WRITE, OpenMode.parse("wt")!!.native)
++        assertEquals(OpenMode.NATIVE_READ_WRITE, OpenMode.parse("rw")!!.native)
++        assertEquals(OpenMode.NATIVE_APPEND, OpenMode.parse("wa")!!.native)
++        // "rwt" truncates *and* reads; neither code 1 nor 2 can express that,
++        // which is why this layer extends the bridge with one more code.
++        assertEquals(OpenMode.NATIVE_READ_WRITE_TRUNCATE, OpenMode.parse("rwt")!!.native)
++    }
++
++    @Test
++    fun eachModeKeepsItsDirectionAndTruncation() {
++        val r = OpenMode.parse("r")!!
++        assertTrue(r.read); assertFalse(r.write); assertFalse(r.truncate); assertFalse(r.append)
++
++        for (text in listOf("w", "wt")) {
++            val w = OpenMode.parse(text)!!
++            assertFalse(text, w.read)
++            assertTrue(text, w.write)
++            assertTrue(text, w.truncate)
++            assertFalse(text, w.append)
++        }
++
++        val rw = OpenMode.parse("rw")!!
++        assertTrue(rw.read); assertTrue(rw.write); assertFalse(rw.truncate); assertFalse(rw.append)
++
++        val wa = OpenMode.parse("wa")!!
++        assertFalse(wa.read); assertTrue(wa.write); assertFalse(wa.truncate); assertTrue(wa.append)
++
++        val rwt = OpenMode.parse("rwt")!!
++        assertTrue(rwt.read); assertTrue(rwt.write); assertTrue(rwt.truncate); assertFalse(rwt.append)
++    }
++
++    @Test
++    fun anythingElseIsRefusedRatherThanGuessed() {
++        for (text in listOf("", "a", "R", "rwx", "w+t", "r+", "wt ")) {
++            assertNull("mode '$text' must not parse", OpenMode.parse(text))
++        }
++    }
++
++    @Test
++    fun onlyKindThatCanServeAWriteAdvertisesTheFlag() {
++        // Document.FLAG_SUPPORTS_WRITE = 1 << 9.  Restated rather than read from
++        // the framework: the unit-test android.jar zeroes every constant field,
++        // so comparing against it would assert 0 == 0.
++        assertEquals("Document.FLAG_SUPPORTS_WRITE", 512, FLAG_SUPPORTS_WRITE)
++
++        for (kind in listOf(
++            DocIds.Kind.LOCAL,
++            DocIds.Kind.SYSTEM_ROOT,
++            DocIds.Kind.SYNTHETIC,
++        )) {
++            assertEquals("$kind file", FLAG_SUPPORTS_WRITE, documentFlags(kind, isDirectory = false))
++            // Directories: no write flag, and no DIR_SUPPORTS_CREATE yet (3c
++            // adds create and the flag together).
++            assertEquals("$kind dir", 0, documentFlags(kind, isDirectory = true))
++        }
++
++        // FS_NET is refused for write modes (review 3a F1), so it must not
++        // promise one.
++        assertEquals(0, documentFlags(DocIds.Kind.NETWORK, isDirectory = false))
++        assertEquals(0, documentFlags(DocIds.Kind.NETWORK, isDirectory = true))
++    }
++
++    @Test
++    fun aWriteRaisesTheReportedSizeOnlyWhenItReachesPastIt() {
++        // Open size 10.  An interior overwrite is not visible through onGetSize.
++        assertEquals(10, grownSize(size = 10, offset = 2, written = 2, append = false))
++        // A write ending exactly at the old size changes nothing either.
++        assertEquals(10, grownSize(size = 10, offset = 8, written = 2, append = false))
++        // Past it: the high-water mark is the end of the write.
++        assertEquals(20, grownSize(size = 10, offset = 18, written = 2, append = false))
++        // A zero-length write cannot grow anything.
++        assertEquals(10, grownSize(size = 10, offset = 100, written = 0, append = false))
++    }
++
++    @Test
++    fun appendGrowsTheReportedSizeByWhatWasWrittenWhateverTheOffset() {
++        // An append fd ignores the offset: every byte lands at the end.
++        assertEquals(13, grownSize(size = 10, offset = 0, written = 3, append = true))
++        assertEquals(15, grownSize(size = 13, offset = 0, written = 2, append = true))
++        assertEquals(13, grownSize(size = 13, offset = 0, written = 0, append = true))
++    }
++
++    @Test
++    fun anOffsetNearTheLongMaximumDoesNotWrapTheSize() {
++        assertEquals(
++            Long.MAX_VALUE,
++            grownSize(size = 1, offset = Long.MAX_VALUE - 1, written = 4, append = false),
++        )
++        assertEquals(
++            Long.MAX_VALUE,
++            grownSize(size = Long.MAX_VALUE - 1, offset = 0, written = 4, append = true),
++        )
++    }
++
++    @Test
++    fun coreErrorCodesMapToTheErrnosAFuseCallerSees() {
++        // The numbers are the positive FsErrorKind codes; the native call
++        // returns them negated (see rust-jni/src/abi.rs).
++        assertEquals(2, errnoForCoreCode(1)) // NotFound -> ENOENT
++        assertEquals(13, errnoForCoreCode(6)) // AccessDenied -> EACCES
++        assertEquals(30, errnoForCoreCode(7)) // ReadOnly -> EROFS
++        assertEquals(28, errnoForCoreCode(11)) // NoSpace -> ENOSPC
++        assertEquals(110, errnoForCoreCode(16)) // Timeout -> ETIMEDOUT
++        assertEquals(4, errnoForCoreCode(17)) // Interrupted -> EINTR
++        assertEquals(5, errnoForCoreCode(18)) // Disconnected -> EIO
++        assertEquals(16, errnoForCoreCode(23)) // Busy -> EBUSY
++        assertEquals(5, errnoForCoreCode(12)) // NotSupported -> EIO
++        assertEquals(5, errnoForCoreCode(22)) // Internal -> EIO
++    }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/rust-jni/src/abi.rs ./android/rust-jni/src/abi.rs
+--- /tmp/opencode/snap-phase3b/android/rust-jni/src/abi.rs	2026-11-29 22:23:07.842187371 +0100
++++ ./android/rust-jni/src/abi.rs	2026-11-30 03:00:09.492543169 +0100
+@@ -956,18 +956,34 @@
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// Document handles (provider IO, read-only).  A proxy file descriptor needs
+-// random access, so these are positional: `blazer_doc_read` never moves a
+-// cursor.  Reads and closes are the only operations of this phase; a writable
+-// open is refused here so no caller can believe it holds one.
++// Document handles (provider IO).  A proxy file descriptor needs random access,
++// so these are positional: `blazer_doc_read`/`blazer_doc_write` never move a
++// cursor.  Phase 2a was read-only; phase 3b adds writable handles for the local
++// and root backends (network places are refused in `doc.rs`, review 3a F1).
++
++/// `blazer_doc_open` mode codes.  Part of the Kotlin contract (`OpenMode`).
++/// `DOC_MODE_READ_WRITE_TRUNCATE` extends the four modes phase 3b's interface
++/// note lists, because `rwt` is read+write *and* truncating and neither `1`
++/// (write+truncate, no read) nor `2` (read+write, no truncate) can express it.
++pub const DOC_MODE_READ: i32 = 0;
++/// Write, truncating the file at open (`w`, `wt`).
++pub const DOC_MODE_WRITE: i32 = 1;
++/// Read and write, keeping the content (`rw`).
++pub const DOC_MODE_READ_WRITE: i32 = 2;
++/// Write at the end, keeping the content (`wa`).
++pub const DOC_MODE_APPEND: i32 = 3;
++/// Read and write, truncating the file at open (`rwt`).
++pub const DOC_MODE_READ_WRITE_TRUNCATE: i32 = 4;
+ 
+ #[no_mangle]
+-/// Open one location for reading.  Returns the handle id (> 0), or `-code`.
++/// Open one location.  `mode` is one of the `DOC_MODE_*` codes.  Returns the
++/// handle id (> 0), or `-code`.  Creating a document is not part of an open: a
++/// write mode on a missing document is `NotFound`.
+ pub extern "C" fn blazer_doc_open(
+     ctx: *mut Ctx,
+     loc: *const u8,
+     loc_len: usize,
+-    read_only: bool,
++    mode: i32,
+ ) -> i64 {
+     guarded!(-(FsErrorKind::Internal.code() as i64), {
+         clear_last_error();
+@@ -978,15 +994,13 @@
+                 return -(FsErrorKind::NotFound.code() as i64);
+             }
+         };
+-        // Phase 2a has no positional write handle (see `doc.rs`).  Refusing
+-        // here is the read-only guarantee at the boundary, not a UI promise.
+-        if !read_only {
+-            set_last_error(
+-                FsErrorKind::NotSupported.code(),
+-                "writable document handles are not enabled yet",
+-            );
+-            return -(FsErrorKind::NotSupported.code() as i64);
+-        }
++        let mode = match crate::doc::DocMode::from_code(mode) {
++            Ok(m) => m,
++            Err(e) => {
++                set_fs_error(&e);
++                return -(e.kind.code() as i64);
++            }
++        };
+         let location = match decode_location(bytes_in(loc, loc_len)) {
+             Ok(l) => l,
+             Err(e) => {
+@@ -994,7 +1008,7 @@
+                 return -(e.kind.code() as i64);
+             }
+         };
+-        match crate::doc::DocHandle::open(&ctx, &location) {
++        match crate::doc::DocHandle::open(&ctx, &location, mode) {
+             Ok(handle) => crate::handles::docs().insert(std::sync::Arc::new(handle)) as i64,
+             Err(e) => {
+                 set_fs_error(&e);
+@@ -1029,9 +1043,52 @@
+ }
+ 
+ #[no_mangle]
++/// Write `buf` at `offset`.  Bytes written (the whole buffer), or `-code`.
++pub extern "C" fn blazer_doc_write(handle: i64, offset: i64, buf: *const u8, cap: usize) -> i32 {
++    guarded!(-FsErrorKind::Internal.code(), {
++        clear_last_error();
++        let Some(doc) = handles::docs().get(handle as u64) else {
++            set_last_error(FsErrorKind::NotFound.code(), "document handle is closed");
++            return -FsErrorKind::NotFound.code();
++        };
++        if offset < 0 {
++            set_last_error(FsErrorKind::InvalidName.code(), "negative write offset");
++            return -FsErrorKind::InvalidName.code();
++        }
++        match doc.write_at(offset as u64, bytes_in(buf, cap)) {
++            Ok(n) => n as i32,
++            Err(e) => {
++                set_fs_error(&e);
++                -e.kind.code()
++            }
++        }
++    })
++}
++
++#[no_mangle]
++/// Flush a writable handle without closing it.  0, or `-code`.
++pub extern "C" fn blazer_doc_fsync(handle: i64) -> i32 {
++    guarded!(-FsErrorKind::Internal.code(), {
++        clear_last_error();
++        let Some(doc) = handles::docs().get(handle as u64) else {
++            set_last_error(FsErrorKind::NotFound.code(), "document handle is closed");
++            return -FsErrorKind::NotFound.code();
++        };
++        match doc.sync() {
++            Ok(()) => 0,
++            Err(e) => {
++                set_fs_error(&e);
++                -e.kind.code()
++            }
++        }
++    })
++}
++
++#[no_mangle]
+ /// Size the proxy fd reports, or -1 when it is unknown.  A failure is `-code`;
+ /// `NotFound` (code 1) is therefore also -1, and the error channel
+-/// (`blazer_last_error_code`) is what tells the two apart.
++/// (`blazer_last_error_code`) is what tells the two apart.  For a writable
++/// handle this is the size *at open*; growth is the provider's high-water mark.
+ pub extern "C" fn blazer_doc_size(handle: i64) -> i64 {
+     guarded!(-(FsErrorKind::Internal.code() as i64), {
+         clear_last_error();
+@@ -1049,18 +1106,28 @@
+ }
+ 
+ #[no_mangle]
+-/// Close one handle.  The second call is a typed error, never a second free.
++/// Close one handle: a write handle is finished (`finish`, the "content is
++/// complete" contract) and the read handle is dropped.  The second call is a
++/// typed error, never a second free.  A failed `finish` is `-code`.
+ pub extern "C" fn blazer_doc_close(handle: i64) -> i32 {
+-    match handles::docs().take(handle as u64) {
+-        Some(_) => {
+-            clear_last_error();
+-            0
+-        }
+-        None => {
+-            set_last_error(FsErrorKind::NotFound.code(), "document handle is closed");
+-            -FsErrorKind::NotFound.code()
++    guarded!(-FsErrorKind::Internal.code(), {
++        match handles::docs().take(handle as u64) {
++            Some(doc) => match doc.close() {
++                Ok(()) => {
++                    clear_last_error();
++                    0
++                }
++                Err(e) => {
++                    set_fs_error(&e);
++                    -e.kind.code()
++                }
++            },
++            None => {
++                set_last_error(FsErrorKind::NotFound.code(), "document handle is closed");
++                -FsErrorKind::NotFound.code()
++            }
+         }
+-    }
++    })
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/rust-jni/src/doc.rs ./android/rust-jni/src/doc.rs
+--- /tmp/opencode/snap-phase3b/android/rust-jni/src/doc.rs	2026-11-30 00:35:42.409893202 +0100
++++ ./android/rust-jni/src/doc.rs	2026-11-30 03:16:44.055284070 +0100
+@@ -1,9 +1,11 @@
+-//! Document handles: one open file, read positionally through the core.
++//! Document handles: one open file, read *and written* positionally through the
++//! core.
+ //!
+ //! The provider serves `openDocument` as a *seekable* proxy fd, so it needs
+ //! random access to a file it does not have a kernel fd for (root daemon, and
+ //! later network places).  A [`DocHandle`] is that: the backend that served the
+-//! location, the readable handle and the size the proxy fd has to report.
++//! location, the readable handle, the writable handle and the size the proxy fd
++//! has to report.
+ //!
+ //! A handle **can** be evicted.  The root client stops an idle daemon after ten
+ //! minutes (`IDLE_SHUTDOWN`), and the old handle then belongs to a session that
+@@ -12,19 +14,88 @@
+ //! opened from and the backing `Arc`s, and a read that fails with the
+ //! session-loss error reopens once and retries the same offset.
+ //!
+-//! Read-only on purpose.  The core's `WriteHandle` is sequential only
+-//! (`Write` + `finish`/`sync`); there is no positional `write_at`, so a
+-//! writable, seekable handle cannot be built honestly yet.  A writable open is
+-//! refused here rather than approximated.
++//! Writes deliberately do **not** get that retry: a write may already have
++//! landed before the session died, so retrying it at the same offset is only
++//! safe for the bytes the backend itself reported as short (which
++//! [`DocHandle::write_at`] does inside one call).  A failed write is returned to
++//! the caller as-is.
++//!
++//! Modes are the provider's six: `r`, `w`/`wt` (truncate), `rw`, `wa` (append)
++//! and `rwt` (read+write, truncate).  Creating a document is not part of this
++//! layer: every write open uses `Create::Never`, so a missing document is
++//! `NotFound` and nothing is created by a failed open.
++//!
++//! `close` calls [`WriteHandle::finish`] — the core's "this content is
++//! complete" contract (local fsync, daemon verification).  A handle dropped
++//! without `finish` *aborts*, and `fs-root` resolves that to "remove the target"
++//! for a copy under a new name.  Every provider write here is `in_place`
++//! (`DocMode::write_opts`), so even a dropped or failed handle closes the file
++//! and never removes the document the caller opened.
+ 
+-use std::io;
+ use std::sync::{Arc, Mutex};
+ 
+-use fs_backend::{Backend, CancelToken, OpCtx, ReadHandle};
+-use fs_types::{BPath, FsError, FsErrorKind, Location};
++use fs_backend::{Backend, CancelToken, Create, OpCtx, ReadHandle, WriteHandle, WriteOpts};
++use fs_types::{BPath, FsError, FsErrorKind, Location, RootSpec};
+ 
+ use crate::ctx::Ctx;
+ 
++/// What one open asks for.  Built from `blazer_doc_open`'s mode argument by
++/// [`DocMode::from_code`]; the codes themselves live in [`crate::abi`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DocMode {
++    pub read: bool,
++    pub write: bool,
++    /// Truncate the file at open (`w`, `wt`, `rwt`).
++    pub truncate: bool,
++    /// Append: every write goes to the end, wherever the caller points.
++    pub append: bool,
++}
++
++impl DocMode {
++    pub const READ: DocMode =
++        DocMode { read: true, write: false, truncate: false, append: false };
++    pub const WRITE: DocMode =
++        DocMode { read: false, write: true, truncate: true, append: false };
++    pub const READ_WRITE: DocMode =
++        DocMode { read: true, write: true, truncate: false, append: false };
++    pub const APPEND: DocMode =
++        DocMode { read: false, write: true, truncate: false, append: true };
++    pub const READ_WRITE_TRUNCATE: DocMode =
++        DocMode { read: true, write: true, truncate: true, append: false };
++
++    /// Decode the bridge's mode argument.  An unknown number is a caller bug and
++    /// is typed, never guessed into a nearby mode.
++    pub fn from_code(code: i32) -> Result<DocMode, FsError> {
++        match code {
++            crate::abi::DOC_MODE_READ => Ok(DocMode::READ),
++            crate::abi::DOC_MODE_WRITE => Ok(DocMode::WRITE),
++            crate::abi::DOC_MODE_READ_WRITE => Ok(DocMode::READ_WRITE),
++            crate::abi::DOC_MODE_APPEND => Ok(DocMode::APPEND),
++            crate::abi::DOC_MODE_READ_WRITE_TRUNCATE => Ok(DocMode::READ_WRITE_TRUNCATE),
++            other => Err(FsError::with_message(
++                FsErrorKind::InvalidName,
++                format!("unknown document open mode {other}"),
++            )),
++        }
++    }
++
++    /// The backend options one provider write open uses.
++    ///
++    /// `in_place` is always true: the provider opens a document that already
++    /// exists (creating one is `createDocument`), so an unfinished handle must
++    /// never remove it.  `fs-root` otherwise treats a dropped handle as an
++    /// aborted copy and deletes the target — which here is the user's file.
++    fn write_opts(self) -> WriteOpts {
++        WriteOpts {
++            create: Create::Never,
++            truncate: self.truncate,
++            append: self.append,
++            mode: None,
++            in_place: true,
++        }
++    }
++}
++
+ pub struct DocHandle {
+     /// The context the handle was opened in, kept so a reopen can resolve the
+     /// location again (the registry is per context).
+@@ -38,31 +109,82 @@
+     path: BPath,
+     /// `ReadHandle` needs `&mut` for `read_at`; the provider has one callback
+     /// thread but two documents may share this handle in principle, so the
+-    /// handle is behind a mutex rather than assumed exclusive.
+-    read: Mutex<Box<dyn ReadHandle>>,
++    /// handle is behind a mutex rather than assumed exclusive.  The `Option` is
++    /// inside the mutex so `close`/`reopen` can take/put it under the lock.
++    read: Mutex<Option<Box<dyn ReadHandle>>>,
++    /// Same reasoning; `None` for a read-only mode.  `close` takes it out so
++    /// `finish` runs exactly once.
++    write: Mutex<Option<Box<dyn WriteHandle>>>,
++    /// Append changes what a write means (position ignored, always at the end)
++    /// and how a short write is retried, so it is part of the handle.
++    append: bool,
+     /// The size the proxy fd reports.  `None` when the backend cannot say.
+-    /// Resolved once at open and deliberately *not* refreshed by a reopen: the
+-    /// fd was handed out with this size, so changing it later would lie to the
+-    /// caller that is reading at those offsets.
++    /// Resolved once at open (after any truncation) and deliberately *not*
++    /// refreshed by a reopen or a write: the fd was handed out with this size,
++    /// and growth is tracked by the provider's high-water mark, not by a stat.
+     size: Option<u64>,
+     cancel: CancelToken,
+ }
+ 
+ impl DocHandle {
+-    /// Open one location for reading and resolve its size.
++    /// Open one location and resolve its size.
+     ///
+-    /// The size is the handle's own answer when it has one; otherwise the
+-    /// backend is asked once.  A proxy fd cannot be created without a size, and
+-    /// the provider should not have to make a second round trip to find out.
+-    pub fn open(ctx: &Arc<Ctx>, location: &Location) -> Result<DocHandle, FsError> {
++    /// Order matters: a truncating open runs first, then the read handle is
++    /// opened, so a `rwt` handle never exposes the pre-truncation bytes.  The
++    /// size is the read handle's own answer when it has one; otherwise the
++    /// backend is asked once.
++    pub fn open(ctx: &Arc<Ctx>, location: &Location, mode: DocMode) -> Result<DocHandle, FsError> {
++        // Review 3a F1 is a condition on this layer: fs-net's `write_at` has
++        // never been executed against a server, so a writable fd must not route
++        // to a network place yet.  Refuse here, before the registry resolves
++        // (and connects to) the place.
++        if mode.write {
++            match location.root {
++                RootSpec::Sftp { .. } | RootSpec::Smb { .. } => {
++                    return Err(FsError::with_message(
++                        FsErrorKind::NotSupported,
++                        "writing to a network place is not enabled yet: the positional write path has never run against a server",
++                    )
++                    .path(location.path.clone()))
++                }
++                _ => {}
++            }
++        }
++
+         let (backend, path) = ctx.registry.resolve(location)?;
+         let path = path.clone();
+         let cancel = CancelToken::new();
+-        let read = {
++
++        let write = if mode.write {
+             let cx = OpCtx::new(&cancel);
+-            backend.open_read(&path, &cx)?
++            // Create::Never (see `DocMode::write_opts`) and `in_place`: a
++            // provider open names an existing document, never a create, and
++            // dropping this handle must never remove it.
++            Some(backend.open_write(&path, mode.write_opts(), &cx)?)
++        } else {
++            None
++        };
++
++        let read = if mode.read {
++            let cx = OpCtx::new(&cancel);
++            match backend.open_read(&path, &cx) {
++                Ok(read) => Some(read),
++                Err(e) => {
++                    // No read handle: the open fails.  Finish the write handle
++                    // before dropping it — an unfinished root handle is treated
++                    // as an aborted copy and its file is removed.  Nothing was
++                    // written, so finishing is a verification of zero bytes.
++                    if let Some(w) = write {
++                        let _ = w.finish();
++                    }
++                    return Err(e);
++                }
++            }
++        } else {
++            None
+         };
+-        let size = match read.size() {
++
++        let size = match read.as_ref().and_then(|r| r.size()) {
+             Some(size) => Some(size),
+             None => {
+                 let cx = OpCtx::new(&cancel);
+@@ -75,6 +197,8 @@
+             backend,
+             path,
+             read: Mutex::new(read),
++            write: Mutex::new(write),
++            append: mode.append,
+             size,
+             cancel,
+         })
+@@ -114,13 +238,16 @@
+     }
+ 
+     fn read_once(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+-        let mut handle = self
+-            .read
+-            .lock()
+-            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        let mut slot = self.read.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++        let Some(handle) = slot.as_mut() else {
++            return Err(FsError::with_message(
++                FsErrorKind::NotSupported,
++                "this document is open for writing only",
++            ));
++        };
+         handle
+             .read_at(offset, buf)
+-            .map_err(|e| read_error(&e, &self.path))
++            .map_err(|e| FsError::from_io(&e, Some(self.path.clone())))
+     }
+ 
+     /// One reopen at the same location; the fresh handle replaces the stale one
+@@ -132,19 +259,122 @@
+     /// the backend the handle was created with is used, which is at worst a
+     /// typed failure from the same session.
+     fn reopen(&self) -> Result<(), FsError> {
++        // A read-only handle is the only one that can get here; check before
++        // resolving so a write-only fd never opens a second session it cannot
++        // use.
++        if !self.has_read() {
++            return Err(FsError::with_message(
++                FsErrorKind::NotSupported,
++                "this document is open for writing only",
++            ));
++        }
+         let cx = OpCtx::new(&self.cancel);
+         let (backend, path) = match self.ctx.registry.resolve(&self.location) {
+             Ok((backend, path)) => (backend, path.clone()),
+             Err(_) => (Arc::clone(&self.backend), self.path.clone()),
+         };
+         let fresh = backend.open_read(&path, &cx)?;
+-        let mut slot = self
+-            .read
+-            .lock()
+-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+-        *slot = fresh;
++        let mut slot = self.read.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++        *slot = Some(fresh);
+         Ok(())
+     }
++
++    fn has_read(&self) -> bool {
++        self.read
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner())
++            .is_some()
++    }
++
++    /// Positional write.  Returns the number of bytes written: every byte, or an
++    /// error — a short backend write is retried inside this call, never reported
++    /// as success (the provider's `onWrite` contract depends on it).
++    ///
++    /// No session-loss retry here: see the module note.  An append handle uses
++    /// the sequential path, because `O_APPEND` means the offset is ignored and
++    /// the core refuses `write_at` on such a handle (Linux `pwrite` would append
++    /// anyway, so an offset-based write would be a lie).
++    pub fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
++        self.cancel.check()?;
++        let mut slot = self.write.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++        let Some(writer) = slot.as_mut() else {
++            return Err(FsError::with_message(
++                FsErrorKind::NotSupported,
++                "this document is open read-only",
++            ));
++        };
++        if buf.is_empty() {
++            return Ok(0);
++        }
++        if self.append {
++            use std::io::Write as _;
++            writer
++                .write_all(buf)
++                .map_err(|e| FsError::from_io(&e, Some(self.path.clone())))?;
++            return Ok(buf.len());
++        }
++        let mut done = 0usize;
++        while done < buf.len() {
++            let at = offset.checked_add(done as u64).ok_or_else(|| {
++                FsError::with_message(FsErrorKind::InvalidName, "write offset overflows")
++            })?;
++            let n = writer
++                .write_at(at, &buf[done..])
++                .map_err(|e| FsError::from_io(&e, Some(self.path.clone())))?;
++            // A backend that reports no progress would spin forever; that is a
++            // backend bug, not a short write.
++            if n == 0 {
++                return Err(FsError::with_message(
++                    FsErrorKind::Io { errno: 0 },
++                    "the backend wrote no bytes",
++                ));
++            }
++            done += n.min(buf.len() - done);
++        }
++        Ok(done)
++    }
++
++    /// Flush without closing.  A read-only handle has nothing to flush, and
++    /// saying so is better than a silent success.
++    pub fn sync(&self) -> Result<(), FsError> {
++        self.cancel.check()?;
++        let mut slot = self.write.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++        let Some(writer) = slot.as_mut() else {
++            return Err(FsError::with_message(
++                FsErrorKind::NotSupported,
++                "this document is open read-only",
++            ));
++        };
++        writer.sync()
++    }
++
++    /// Close both handles, finishing the write one.
++    ///
++    /// `finish` is the "content is complete" contract: it fsyncs (local) or
++    /// verifies and closes (root daemon).  Taking the write handle out of the
++    /// mutex first means a second close has nothing to finish and cannot call
++    /// `finish` twice; the registry makes a repeated close a typed `NotFound`.
++    ///
++    /// A `finish` that fails is reported to the caller (the provider logs it,
++    /// because an fd release has nobody to tell).  It does not endanger the
++    /// document: every provider write opens with `WriteOpts::in_place`, so
++    /// `fs-root` never removes the target of an unfinished or failed handle —
++    /// that rule belongs to the job engine's copy-under-a-new-name path.
++    pub fn close(&self) -> Result<(), FsError> {
++        let writer = self
++            .write
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .take();
++        // Closing the read handle before `finish` means a long flush cannot keep
++        // a read session alive.
++        let _ = self.read.lock().unwrap_or_else(|e| e.into_inner()).take();
++        match writer {
++            Some(writer) => writer.finish(),
++            // A read-only close: nothing is flushed and nothing is truncated.
++            None => Ok(()),
++        }
++    }
+ }
+ 
+ /// The error class that means "the daemon session this handle belonged to is
+@@ -167,16 +397,44 @@
+     }
+ }
+ 
+-/// `read_at`'s error, mapped into the shared model.  A backend that does not
+-/// implement positional reads reports `Unsupported`; that is `NotSupported`
+-/// here, not a generic I/O error with errno 0.
+-fn read_error(err: &io::Error, path: &BPath) -> FsError {
+-    if err.kind() == io::ErrorKind::Unsupported {
+-        return FsError::with_message(
+-            FsErrorKind::NotSupported,
+-            "this backend cannot read at an offset",
+-        )
+-        .path(path.clone());
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Task 3b fix 1: every provider write mode opens **in place**.  Without
++    /// this flag `fs-root` treats a dropped handle as an aborted copy and
++    /// removes the target, which for the provider is the user's own file.
++    #[test]
++    fn provider_write_modes_are_in_place_and_never_create() {
++        for mode in [
++            DocMode::WRITE,
++            DocMode::READ_WRITE,
++            DocMode::APPEND,
++            DocMode::READ_WRITE_TRUNCATE,
++        ] {
++            let opts = mode.write_opts();
++            assert!(opts.in_place, "{mode:?} must be in place");
++            assert_eq!(Create::Never, opts.create, "{mode:?} must not create");
++            assert_eq!(mode.truncate, opts.truncate, "{mode:?}");
++            assert_eq!(mode.append, opts.append, "{mode:?}");
++        }
++    }
++
++    #[test]
++    fn mode_codes_are_the_bridge_contract() {
++        assert_eq!(DocMode::READ, DocMode::from_code(crate::abi::DOC_MODE_READ).unwrap());
++        assert_eq!(DocMode::WRITE, DocMode::from_code(crate::abi::DOC_MODE_WRITE).unwrap());
++        assert_eq!(
++            DocMode::READ_WRITE,
++            DocMode::from_code(crate::abi::DOC_MODE_READ_WRITE).unwrap()
++        );
++        assert_eq!(DocMode::APPEND, DocMode::from_code(crate::abi::DOC_MODE_APPEND).unwrap());
++        assert_eq!(
++            DocMode::READ_WRITE_TRUNCATE,
++            DocMode::from_code(crate::abi::DOC_MODE_READ_WRITE_TRUNCATE).unwrap()
++        );
++        let e = DocMode::from_code(5).unwrap_err();
++        assert_eq!(e.kind, FsErrorKind::InvalidName);
++        assert!(e.to_string().contains('5'));
+     }
+-    FsError::from_io(err, Some(path.clone()))
+ }
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/rust-jni/src/jni_bridge.rs ./android/rust-jni/src/jni_bridge.rs
+--- /tmp/opencode/snap-phase3b/android/rust-jni/src/jni_bridge.rs	2026-11-29 22:31:19.771350573 +0100
++++ ./android/rust-jni/src/jni_bridge.rs	2026-11-30 03:00:09.493070988 +0100
+@@ -624,7 +624,7 @@
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// Document handles (provider IO, read-only; see `doc.rs`)
++// Document handles (provider IO; see `doc.rs`)
+ 
+ #[no_mangle]
+ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeDocOpen(
+@@ -632,13 +632,13 @@
+     _this: JObject<'_>,
+     ctx: jlong,
+     location: jbyteArray,
+-    read_only: jboolean,
++    mode: jint,
+ ) -> jlong {
+     jguard(-22, || {
+         let Some(loc) = read_byte_array(&env, location) else {
+             return glue_error(-22, "could not read the document location");
+         };
+-        blazer_doc_open(ctx as *mut Ctx, loc.as_ptr(), loc.len(), read_only != 0)
++        blazer_doc_open(ctx as *mut Ctx, loc.as_ptr(), loc.len(), mode)
+     })
+ }
+ 
+@@ -690,6 +690,34 @@
+     jguard(-22, || blazer_doc_size(handle))
+ }
+ 
++/// Fills `buf` from `data`.  A short write is never reported as success: the
++/// C ABI already loops over the backend's chunks, so the count is either the
++/// whole array or negative.
++#[no_mangle]
++pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeDocWrite(
++    env: JNIEnv<'_>,
++    _this: JObject<'_>,
++    handle: jlong,
++    offset: jlong,
++    buf: jbyteArray,
++) -> jint {
++    jguard(-22, || {
++        let Some(data) = read_byte_array(&env, buf) else {
++            return glue_error(-22, "could not read the write buffer");
++        };
++        blazer_doc_write(handle, offset, data.as_ptr(), data.len())
++    })
++}
++
++#[no_mangle]
++pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeDocFsync(
++    _env: JNIEnv<'_>,
++    _this: JObject<'_>,
++    handle: jlong,
++) -> jint {
++    jguard(-22, || blazer_doc_fsync(handle))
++}
++
+ #[no_mangle]
+ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeDocClose(
+     _env: JNIEnv<'_>,
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/android/rust-jni/tests/doc.rs ./android/rust-jni/tests/doc.rs
+--- /tmp/opencode/snap-phase3b/android/rust-jni/tests/doc.rs	2026-11-30 00:35:19.955711782 +0100
++++ ./android/rust-jni/tests/doc.rs	2026-11-30 02:58:40.052290420 +0100
+@@ -1,4 +1,4 @@
+-//! Host tests for the document-handle API (phase 2a, read-only).
++//! Host tests for the document-handle API (phases 2a read-only, 3b writable).
+ //!
+ //! These call the exported C ABI exactly as the JNI layer calls it, so the whole
+ //! bridge is exercised without a JVM (same style as `tests/host_fixtures.rs`).
+@@ -44,6 +44,16 @@
+     out
+ }
+ 
++/// Tag 3: a network place (`spec_len u16` + spec + path), decoded without
++/// connecting to anything.
++fn net(spec: &str, path: &[u8]) -> Vec<u8> {
++    let mut out = vec![3u8];
++    out.extend_from_slice(&(spec.len() as u16).to_le_bytes());
++    out.extend_from_slice(spec.as_bytes());
++    out.extend_from_slice(path);
++    out
++}
++
+ fn error_text() -> String {
+     let len = blazer_last_error_text_len();
+     let mut buf = vec![0u8; len];
+@@ -52,8 +62,8 @@
+     String::from_utf8_lossy(&buf).into_owned()
+ }
+ 
+-fn open(ctx: *mut Ctx, loc: &[u8], read_only: bool) -> i64 {
+-    blazer_doc_open(ctx, loc.as_ptr(), loc.len(), read_only)
++fn open(ctx: *mut Ctx, loc: &[u8], mode: i32) -> i64 {
++    blazer_doc_open(ctx, loc.as_ptr(), loc.len(), mode)
+ }
+ 
+ /// One positional read into a fresh buffer; returns (result, bytes read).
+@@ -68,6 +78,10 @@
+     (n, buf)
+ }
+ 
++fn write_at(handle: i64, offset: i64, data: &[u8]) -> i32 {
++    blazer_doc_write(handle, offset, data.as_ptr(), data.len())
++}
++
+ fn negative(code: FsErrorKind) -> i64 {
+     -(code.code() as i64)
+ }
+@@ -85,7 +99,7 @@
+     let ctx = blazer_ctx_new(1);
+     assert!(!ctx.is_null());
+     let loc = local(&file);
+-    let handle = open(ctx, &loc, true);
++    let handle = open(ctx, &loc, DOC_MODE_READ);
+     assert!(handle > 0, "open failed: {}", error_text());
+ 
+     assert_eq!(blazer_doc_size(handle), 100);
+@@ -117,11 +131,19 @@
+     assert_eq!(read_at(handle, 0, 0).0, 0);
+     assert_eq!(blazer_last_error_code(), 0);
+ 
++    // A read-only handle refuses the write paths with a typed error instead of
++    // pretending: nothing was opened for writing.
++    assert_eq!(write_at(handle, 0, b"x"), -FsErrorKind::NotSupported.code());
++    assert_eq!(blazer_doc_fsync(handle), -FsErrorKind::NotSupported.code());
++    assert_eq!(fs::read(&file).unwrap(), content, "a refused write changed nothing");
++
+     // Close once; a second close and every later call are typed errors.
+     assert_eq!(blazer_doc_close(handle), 0);
+     assert_ne!(blazer_doc_close(handle), 0);
+     assert_eq!(blazer_last_error_code(), FsErrorKind::NotFound.code());
+     assert_eq!(read_at(handle, 0, 8).0, -FsErrorKind::NotFound.code());
++    assert_eq!(write_at(handle, 0, b"x"), -FsErrorKind::NotFound.code());
++    assert_eq!(blazer_doc_fsync(handle), -FsErrorKind::NotFound.code());
+     // -1 is both "unknown" and "-NotFound": the error code disambiguates.
+     assert_eq!(blazer_doc_size(handle), -1);
+     assert_eq!(blazer_last_error_code(), FsErrorKind::NotFound.code());
+@@ -137,53 +159,68 @@
+ 
+     // A missing file.
+     let missing = local(&dir.join("nope.txt"));
+-    let handle = open(ctx, &missing, true);
++    let handle = open(ctx, &missing, DOC_MODE_READ);
+     assert_eq!(handle, negative(FsErrorKind::NotFound), "{}", error_text());
+     assert!(!error_text().is_empty());
+ 
+     // A directory is not a document.
+     let dir_loc = local(&dir);
+-    let handle = open(ctx, &dir_loc, true);
++    let handle = open(ctx, &dir_loc, DOC_MODE_READ);
+     assert_eq!(handle, negative(FsErrorKind::IsDir), "{}", error_text());
+ 
+-    // There is no write handle in this phase, and the open says so instead of
+-    // handing back something that looks writable.
++    // A write open of something that does not exist is NotFound and creates
++    // nothing: creating a document is not part of this phase.
++    let absent = dir.join("absent-write.txt");
++    let loc = local(&absent);
++    let handle = open(ctx, &loc, DOC_MODE_WRITE);
++    assert_eq!(handle, negative(FsErrorKind::NotFound), "{}", error_text());
++    assert!(!absent.exists(), "a failed write open must not create a file");
++
++    // An unknown mode code is refused, never guessed.
+     let file = dir.join("w.txt");
+     fs::write(&file, b"x").unwrap();
+-    let writer = local(&file);
+-    let handle = open(ctx, &writer, false);
+-    assert_eq!(handle, negative(FsErrorKind::NotSupported));
++    let loc = local(&file);
++    let handle = open(ctx, &loc, 9);
++    assert_eq!(handle, negative(FsErrorKind::InvalidName), "{}", error_text());
+     assert!(
+-        error_text().to_lowercase().contains("writ"),
+-        "message should say why: {}",
++        error_text().contains('9'),
++        "the message should name the mode: {}",
+         error_text()
+     );
+ 
+     // An unknown location tag is refused, never guessed.
+     let bad = [9u8, b'/'];
+-    let handle = blazer_doc_open(ctx, bad.as_ptr(), bad.len(), true);
++    let handle = blazer_doc_open(ctx, bad.as_ptr(), bad.len(), DOC_MODE_READ);
+     assert_eq!(handle, negative(FsErrorKind::NotSupported));
+ 
+     // An empty location.
+-    let handle = blazer_doc_open(ctx, std::ptr::null(), 0, true);
++    let handle = blazer_doc_open(ctx, std::ptr::null(), 0, DOC_MODE_READ);
+     assert_eq!(handle, negative(FsErrorKind::InvalidName));
+ 
+     // Ids that were never handed out.
+     assert_eq!(read_at(4_000_000, 0, 8).0, -FsErrorKind::NotFound.code());
++    assert_eq!(write_at(4_000_000, 0, b"x"), -FsErrorKind::NotFound.code());
++    assert_eq!(blazer_doc_fsync(4_000_000), -FsErrorKind::NotFound.code());
+     assert_eq!(blazer_doc_size(4_000_000), -1);
+     assert_eq!(blazer_last_error_code(), FsErrorKind::NotFound.code());
+     assert_ne!(blazer_doc_close(4_000_000), 0);
+ 
+     // A negative offset is a caller bug: a typed error, not a huge read.
+-    let handle = open(ctx, &writer, true);
++    let handle = open(ctx, &loc, DOC_MODE_READ);
+     assert!(handle > 0, "{}", error_text());
+     assert!(read_at(handle, -1, 8).0 < 0);
+     assert_eq!(blazer_last_error_code(), FsErrorKind::InvalidName.code());
+     assert_eq!(blazer_doc_close(handle), 0);
+ 
++    // A negative write offset is refused the same way.
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE);
++    assert!(handle > 0, "{}", error_text());
++    assert_eq!(write_at(handle, -1, b"x"), -FsErrorKind::InvalidName.code());
++    assert_eq!(blazer_doc_close(handle), 0);
++
+     // A closed context is a typed error on the open.
+     blazer_ctx_free(ctx);
+-    let handle = open(ctx, &writer, true);
++    let handle = open(ctx, &loc, DOC_MODE_READ);
+     assert!(handle < 0);
+     assert_eq!(blazer_last_error_code(), FsErrorKind::NotFound.code());
+ 
+@@ -192,6 +229,164 @@
+ }
+ 
+ // ---------------------------------------------------------------------------
++// Local backend, writable
++
++#[test]
++fn a_write_handle_truncates_at_open_and_writes_positionally() {
++    let dir = test_root("doc_write");
++    let file = dir.join("payload.bin");
++    fs::write(&file, b"0123456789").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    assert!(!ctx.is_null());
++    let loc = local(&file);
++    let handle = open(ctx, &loc, DOC_MODE_WRITE);
++    assert!(handle > 0, "write open failed: {}", error_text());
++
++    // "w"/"wt" truncate at open: the size the fd reports is the new size.
++    assert_eq!(blazer_doc_size(handle), 0);
++    assert_eq!(blazer_last_error_code(), 0);
++
++    assert_eq!(write_at(handle, 0, b"hello"), 5, "{}", error_text());
++    // Past EOF: the gap reads as zeros.
++    assert_eq!(write_at(handle, 10, b"XY"), 2, "{}", error_text());
++    // A zero-length write is 0, not an error, and does not extend the file.
++    assert_eq!(write_at(handle, 100, b""), 0);
++    assert_eq!(blazer_last_error_code(), 0);
++
++    assert_eq!(blazer_doc_fsync(handle), 0, "{}", error_text());
++    // Sync flushes without closing: the handle still accepts writes.
++    assert_eq!(write_at(handle, 5, b"!"), 1, "{}", error_text());
++    // The size stays the size at open; growth is the proxy fd's high-water
++    // mark (ProviderIo), never a refreshed stat on a handed-out fd.
++    assert_eq!(blazer_doc_size(handle), 0);
++
++    assert_eq!(blazer_doc_close(handle), 0, "close after writes: {}", error_text());
++    assert_eq!(blazer_last_error_code(), 0);
++
++    let got = fs::read(&file).unwrap();
++    assert_eq!(got.len(), 12);
++    assert_eq!(&got[..5], b"hello");
++    assert_eq!(&got[5..6], b"!");
++    assert_eq!(&got[6..10], &[0u8; 4], "the gap reads as zeros");
++    assert_eq!(&got[10..], b"XY");
++
++    // Read the result back through a read handle.
++    let read = open(ctx, &loc, DOC_MODE_READ);
++    assert!(read > 0, "{}", error_text());
++    let (n, bytes) = read_at(read, 0, 64);
++    assert_eq!(n, 12);
++    assert_eq!(bytes, got);
++    assert_eq!(blazer_doc_close(read), 0);
++
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn read_write_mode_overwrites_inside_the_file_without_truncating() {
++    let dir = test_root("doc_rw");
++    let file = dir.join("interior.bin");
++    fs::write(&file, b"0123456789").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    let loc = local(&file);
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE);
++    assert!(handle > 0, "read+write open failed: {}", error_text());
++    assert_eq!(blazer_doc_size(handle), 10, "read+write keeps the content");
++
++    let (n, mid) = read_at(handle, 2, 4);
++    assert_eq!(n, 4, "{}", error_text());
++    assert_eq!(mid, b"2345".to_vec());
++
++    // Review 3a F2: an overwrite *inside* longer content changes exactly that
++    // range.  A "write then truncate at the end of the write" implementation
++    // would pass every other test and fail here.
++    assert_eq!(write_at(handle, 2, b"LL"), 2, "{}", error_text());
++    // The same handle still reads (both directions are open).
++    assert_eq!(read_at(handle, 0, 10).1, b"01LL456789".to_vec());
++    assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
++
++    let got = fs::read(&file).unwrap();
++    assert_eq!(got, b"01LL456789", "size and tail are unchanged");
++    assert_eq!(got.len(), 10);
++
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn a_read_write_open_of_a_missing_document_creates_nothing() {
++    let dir = test_root("doc_rw_missing");
++    let ctx = blazer_ctx_new(1);
++    let absent = dir.join("absent.bin");
++    let loc = local(&absent);
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE_TRUNCATE);
++    assert_eq!(handle, negative(FsErrorKind::NotFound), "{}", error_text());
++    assert!(!absent.exists());
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn append_mode_writes_at_the_end_whatever_the_offset_is() {
++    let dir = test_root("doc_append");
++    let file = dir.join("append.txt");
++    fs::write(&file, b"hello").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    let loc = local(&file);
++    let handle = open(ctx, &loc, DOC_MODE_APPEND);
++    assert!(handle > 0, "append open failed: {}", error_text());
++    assert_eq!(blazer_doc_size(handle), 5, "append keeps the content");
++
++    // O_APPEND semantics: the fd's offset does not place the bytes.
++    assert_eq!(write_at(handle, 0, b"!"), 1, "{}", error_text());
++    assert_eq!(write_at(handle, 0, b"AB"), 2, "{}", error_text());
++    assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
++    assert_eq!(fs::read(&file).unwrap(), b"hello!AB");
++
++    // A plain ("w") open of a *read+write* truncating mode is not append: it
++    // truncates.  Pinned here so the two never get swapped.
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE_TRUNCATE);
++    assert!(handle > 0, "{}", error_text());
++    assert_eq!(blazer_doc_size(handle), 0, "rwt truncates at open");
++    assert_eq!(blazer_doc_close(handle), 0);
++    assert_eq!(fs::read(&file).unwrap(), b"");
++
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn closing_a_write_handle_twice_is_a_typed_error() {
++    let dir = test_root("doc_close_twice");
++    let file = dir.join("once.txt");
++    fs::write(&file, b"x").unwrap();
++    let ctx = blazer_ctx_new(1);
++    let loc = local(&file);
++    let handle = open(ctx, &loc, DOC_MODE_WRITE);
++    assert!(handle > 0, "{}", error_text());
++    assert_eq!(blazer_doc_close(handle), 0);
++    assert_ne!(blazer_doc_close(handle), 0);
++    assert_eq!(blazer_last_error_code(), FsErrorKind::NotFound.code());
++    assert_eq!(blazer_doc_fsync(handle), -FsErrorKind::NotFound.code());
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn a_write_open_on_a_network_place_is_refused_before_connecting() {
++    // Review 3a F1: `fs-net`'s `write_at` has never been executed against a
++    // server, so a writable fd must never route there yet.  The refusal happens
++    // before the registry resolves the place, so no connection is attempted
++    // (the host has no such host, and the address is `.invalid` on purpose).
++    let ctx = blazer_ctx_new(1);
++    let loc = net("sftp://comrade@example.invalid:22", b"/home/comrade/x.txt");
++    let handle = open(ctx, &loc, DOC_MODE_WRITE);
++    assert_eq!(handle, negative(FsErrorKind::NotSupported), "{}", error_text());
++    let text = error_text().to_lowercase();
++    assert!(text.contains("network"), "the message should say why: {text}");
++    assert!(text.contains("write"), "the message should name the operation: {text}");
++    blazer_ctx_free(ctx);
++}
++
++// ---------------------------------------------------------------------------
+ // Root backend (the provider's main path)
+ 
+ #[test]
+@@ -207,7 +402,7 @@
+     assert_eq!(blazer_set_rootd_path(ctx, daemon.as_ptr(), daemon.len()), 0);
+ 
+     let loc = root(&file);
+-    let handle = open(ctx, &loc, true);
++    let handle = open(ctx, &loc, DOC_MODE_READ);
+     assert!(handle > 0, "root open failed: {}", error_text());
+     assert_eq!(blazer_doc_size(handle), 10, "{}", error_text());
+ 
+@@ -220,12 +415,55 @@
+ 
+     // A file the daemon cannot see fails the open with a typed error.
+     let missing = root(&dir.join("absent.txt"));
+-    let handle = open(ctx, &missing, true);
++    let handle = open(ctx, &missing, DOC_MODE_READ);
+     assert_eq!(handle, negative(FsErrorKind::NotFound), "{}", error_text());
+ 
+     blazer_ctx_free(ctx);
+ }
+ 
++/// Write through the daemon, then close: `finish()` is what makes the content
++/// durable, so the bytes must be there after a successful close and the close
++/// itself must be the thing that reports a failure.
++#[test]
++fn root_write_mode_persists_its_bytes_when_it_is_closed() {
++    std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
++    let dir = test_root("doc_root_write");
++    let file = dir.join("payload.bin");
++    fs::write(&file, b"0123456789").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    let daemon = path_bytes(Path::new(env!("CARGO_BIN_EXE_blazer-rootd")));
++    assert_eq!(blazer_set_rootd_path(ctx, daemon.as_ptr(), daemon.len()), 0);
++
++    let loc = root(&file);
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE);
++    assert!(handle > 0, "root read+write open failed: {}", error_text());
++    assert_eq!(blazer_doc_size(handle), 10, "{}", error_text());
++
++    // Interior overwrite + a write past EOF, through the daemon's OP_WRITE_AT.
++    assert_eq!(write_at(handle, 2, b"LL"), 2, "{}", error_text());
++    assert_eq!(write_at(handle, 12, b"TAIL"), 4, "{}", error_text());
++    assert_eq!(blazer_doc_fsync(handle), 0, "{}", error_text());
++    assert_eq!(blazer_doc_close(handle), 0, "close (finish) failed: {}", error_text());
++    assert_eq!(blazer_last_error_code(), 0);
++
++    let got = fs::read(&file).unwrap();
++    assert_eq!(got.len(), 16);
++    assert_eq!(&got[..10], b"01LL456789");
++    assert_eq!(&got[10..12], &[0u8; 2]);
++    assert_eq!(&got[12..], b"TAIL");
++
++    // And a write-only open truncates through the daemon too.
++    let handle = open(ctx, &loc, DOC_MODE_WRITE);
++    assert!(handle > 0, "{}", error_text());
++    assert_eq!(blazer_doc_size(handle), 0);
++    assert_eq!(write_at(handle, 0, b"short"), 5, "{}", error_text());
++    assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
++    assert_eq!(fs::read(&file).unwrap(), b"short");
++
++    blazer_ctx_free(ctx);
++}
++
+ /// I2: a handle must survive the daemon's idle reaper.
+ ///
+ /// The real idle window is ten minutes (`IDLE_SHUTDOWN`), so the test registers
+@@ -258,7 +496,7 @@
+         .register(RootSpec::Root, Arc::clone(&backend) as Arc<dyn fs_backend::Backend>);
+ 
+     let loc = root(&file);
+-    let handle = open(ctx, &loc, true);
++    let handle = open(ctx, &loc, DOC_MODE_READ);
+     assert!(handle > 0, "root open failed: {}", error_text());
+     assert_eq!(blazer_doc_size(handle), 10);
+ 
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-archive/examples/mem.rs ./rust/crates/fs-archive/examples/mem.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-archive/examples/mem.rs	2026-11-27 20:31:50.357631387 +0100
++++ ./rust/crates/fs-archive/examples/mem.rs	2026-11-30 03:11:41.471372668 +0100
+@@ -130,6 +130,7 @@
+                     truncate: false,
+                     append: false,
+                     mode: None,
++                    in_place: false,
+                 },
+                 &cx,
+             )
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-archive/src/lib.rs ./rust/crates/fs-archive/src/lib.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-archive/src/lib.rs	2026-11-27 22:37:10.351363274 +0100
++++ ./rust/crates/fs-archive/src/lib.rs	2026-11-30 03:11:41.466304779 +0100
+@@ -1882,6 +1882,7 @@
+             truncate: true,
+             append: false,
+             mode: e.mode.map(|m| m & 0o777),
++            in_place: false,
+         };
+         let mut w = match dest.open_write(&temp_p, opts, cx) {
+             Ok(w) => w,
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-archive/tests/archive.rs ./rust/crates/fs-archive/tests/archive.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-archive/tests/archive.rs	2026-11-27 21:44:17.302325399 +0100
++++ ./rust/crates/fs-archive/tests/archive.rs	2026-11-30 03:11:41.470359520 +0100
+@@ -318,6 +318,7 @@
+                     truncate: false,
+                     append: false,
+                     mode: None,
++                    in_place: false,
+                 },
+                 &cx,
+             )
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-archive/tests/review07.rs ./rust/crates/fs-archive/tests/review07.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-archive/tests/review07.rs	2026-11-27 21:38:33.320427078 +0100
++++ ./rust/crates/fs-archive/tests/review07.rs	2026-11-30 03:11:41.469359333 +0100
+@@ -237,6 +237,7 @@
+                 truncate: true,
+                 append: false,
+                 mode: None,
++                in_place: false,
+             },
+             &cx,
+         )
+@@ -284,7 +285,7 @@
+     let mut w = local
+         .open_write(
+             &bp(&out),
+-            WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None },
++            WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None, in_place: false },
+             &cx,
+         )
+         .unwrap();
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-backend/src/traits.rs ./rust/crates/fs-backend/src/traits.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-backend/src/traits.rs	2026-11-30 02:32:35.885304746 +0100
++++ ./rust/crates/fs-backend/src/traits.rs	2026-11-30 03:11:38.096562905 +0100
+@@ -125,21 +125,61 @@
+     pub append: bool,
+     /// Creation mode, before umask.  `None` = backend default.
+     pub mode: Option<u32>,
++    /// The target already existed and is being modified **in place**, so an
++    /// unfinished handle must never remove it.
++    ///
++    /// The job engine writes a copy under a new name and relies on the
++    /// opposite rule: dropping a handle without `finish` is an abort, and
++    /// `fs-root` removes the partial target so a destination folder is never
++    /// left with a root-owned temp.  A provider that opens an existing document
++    /// for editing cannot accept that — the "target" is the user's file — so it
++    /// sets this flag and a dropped (or failed) handle only closes.
++    pub in_place: bool,
+ }
+ 
+ impl Default for WriteOpts {
+     fn default() -> Self {
+-        WriteOpts { create: Create::Never, truncate: false, append: false, mode: None }
++        WriteOpts {
++            create: Create::Never,
++            truncate: false,
++            append: false,
++            mode: None,
++            in_place: false,
++        }
+     }
+ }
+ 
+ impl WriteOpts {
+     pub fn create_new() -> Self {
+-        WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None }
++        WriteOpts {
++            create: Create::Exclusive,
++            truncate: true,
++            append: false,
++            mode: None,
++            in_place: false,
++        }
+     }
+ 
+     pub fn truncate_existing() -> Self {
+-        WriteOpts { create: Create::IfMissing, truncate: true, append: false, mode: None }
++        WriteOpts {
++            create: Create::IfMissing,
++            truncate: true,
++            append: false,
++            mode: None,
++            in_place: false,
++        }
++    }
++
++    /// Modify an existing document in place: never create, never truncate, and
++    /// never remove the file when the handle is dropped without `finish`.
++    pub fn in_place_existing() -> Self {
++        WriteOpts {
++            create: Create::Never,
++            truncate: false,
++            append: false,
++            mode: None,
++            in_place: true,
++        }
+     }
+ }
+ 
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-backend/src/transfer.rs ./rust/crates/fs-backend/src/transfer.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-backend/src/transfer.rs	2026-11-27 21:36:15.029644990 +0100
++++ ./rust/crates/fs-backend/src/transfer.rs	2026-11-30 03:11:41.455386132 +0100
+@@ -467,7 +467,7 @@
+     let mut input = src.open_read(sp, cx)?;
+     let mut output = dst.open_write(
+         dp,
+-        WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None },
++        WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None, in_place: false },
+         cx,
+     )?;
+     let mut buf = vec![0u8; STREAM_BUF];
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-jobs/src/engine.rs ./rust/crates/fs-jobs/src/engine.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-jobs/src/engine.rs	2026-11-27 22:37:29.547366384 +0100
++++ ./rust/crates/fs-jobs/src/engine.rs	2026-11-30 03:11:41.458981916 +0100
+@@ -1304,6 +1304,7 @@
+                 truncate: false,
+                 append: false,
+                 mode: None,
++                in_place: false,
+             };
+             match out_backend.open_write(&temp, opts, &cx) {
+                 Ok(w) => break (PackOut::Stream(w), temp),
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-local/src/tests.rs ./rust/crates/fs-local/src/tests.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-local/src/tests.rs	2026-11-30 02:33:44.828716679 +0100
++++ ./rust/crates/fs-local/src/tests.rs	2026-11-30 03:11:41.458325192 +0100
+@@ -528,7 +528,7 @@
+         .backend
+         .open_write(
+             &p,
+-            WriteOpts { create: Create::IfMissing, truncate: true, append: false, mode: None },
++            WriteOpts { create: Create::IfMissing, truncate: true, append: false, mode: None, in_place: false },
+             &c.cx(),
+         )
+         .unwrap();
+@@ -912,6 +912,29 @@
+     assert_eq!(&got[6..10], &[0u8; 4]);
+ }
+ 
++/// Review 3a F2: the overwrite that separates `pwrite` from "write, then
++/// truncate at the end of the write".  Every other `write_at` test either
++/// overwrites from offset 0 or extends past EOF, so a truncating implementation
++/// would pass them all; this one pins the size and the untouched tail.
++#[test]
++fn write_at_inside_longer_content_keeps_the_size_and_the_tail() {
++    let t = tmp();
++    let c = Ctx::new();
++    let name = "interior.bin";
++    std::fs::write(t.path().join(name), b"0123456789").unwrap();
++    let p = bp(&t.path().join(name));
++    let opts = WriteOpts { create: Create::Never, truncate: false, append: false, mode: None, in_place: false };
++    let mut h = c.backend.open_write(&p, opts, &c.cx()).unwrap();
++    assert_eq!(h.write_at(2, b"LL").unwrap(), 2);
++    h.finish().unwrap();
++
++    let got = std::fs::read(t.path().join(name)).unwrap();
++    assert_eq!(got.len(), 10, "an interior write must not change the size");
++    assert_eq!(&got[..2], b"01");
++    assert_eq!(&got[2..4], b"LL");
++    assert_eq!(&got[4..], b"456789", "the tail is untouched");
++}
++
+ #[test]
+ fn write_at_past_eof_fills_the_gap_with_zeros() {
+     let t = tmp();
+@@ -935,7 +958,7 @@
+     let t = tmp();
+     let c = Ctx::new();
+     let p = bp(&t.path().join("append.bin"));
+-    let opts = WriteOpts { create: Create::Exclusive, truncate: false, append: true, mode: None };
++    let opts = WriteOpts { create: Create::Exclusive, truncate: false, append: true, mode: None, in_place: false };
+     let mut h = c.backend.open_write(&p, opts, &c.cx()).unwrap();
+     let e = h.write_at(0, b"x").unwrap_err();
+     assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-net/tests/sftp_live.rs ./rust/crates/fs-net/tests/sftp_live.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-net/tests/sftp_live.rs	2026-11-27 21:45:16.471536600 +0100
++++ ./rust/crates/fs-net/tests/sftp_live.rs	2026-11-30 03:11:41.461088745 +0100
+@@ -514,6 +514,7 @@
+                     truncate: false,
+                     append: false,
+                     mode: Some(0o600),
++                    in_place: false,
+                 },
+                 &cx,
+             )
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-net/tests/sftp_phone.rs ./rust/crates/fs-net/tests/sftp_phone.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-net/tests/sftp_phone.rs	2026-11-27 21:45:16.473970589 +0100
++++ ./rust/crates/fs-net/tests/sftp_phone.rs	2026-11-30 03:11:41.463825227 +0100
+@@ -167,6 +167,7 @@
+                     truncate: false,
+                     append: false,
+                     mode: Some(0o600),
++                    in_place: false,
+                 },
+                 &cx,
+             )
+@@ -217,6 +218,7 @@
+                     truncate: false,
+                     append: false,
+                     mode: Some(0o600),
++                    in_place: false,
+                 },
+                 &cx,
+             )
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-root/src/bin/fake_rootd.rs ./rust/crates/fs-root/src/bin/fake_rootd.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-root/src/bin/fake_rootd.rs	2026-11-28 02:29:34.761066928 +0100
++++ ./rust/crates/fs-root/src/bin/fake_rootd.rs	2026-11-30 02:58:48.654566154 +0100
+@@ -10,6 +10,8 @@
+ //!   bad_id      — answers HELLO, then replies with a wrong id
+ //!   list_err    — answers HELLO, then sends one list batch, then an error frame
+ //!   err_hello   — answers HELLO with an error
++//!   wrong_hello — answers HELLO with an older protocol version (review 3a F3:
++//!                 a v3 daemon must be refused loudly, never parsed as v4)
+ //!   cancel_aware — HELLO and every request after the first are answered; the
+ //!                  first request is held until an OP_CANCEL for its id, which
+ //!                  it answers as Interrupted (review N8: a request that is
+@@ -126,6 +128,24 @@
+                 if op == OP_BYE {
+                     return;
+                 }
++            }
++            // Review 3a F3: a daemon built from an older tree speaks an older
++            // protocol.  The opcode set changed in v4, so a v4 client that kept
++            // using such a session would send `OP_WRITE_AT` frames a v3 daemon
++            // reads as `OP_WRITE` data — offset bytes written into the file.
++            // The handshake must refuse it and tear the session down.
++            "wrong_hello" => {
++                if op == OP_HELLO {
++                    let mut b = Vec::new();
++                    put_u16(&mut b, PROTOCOL_VERSION - 1);
++                    put_u32(&mut b, CHUNK as u32);
++                    reply(&mut out, OP_HELLO | 0x80, id, &b);
++                    continue;
++                }
++                // Refused the handshake: nothing after it is answered.
++                if op == OP_BYE {
++                    return;
++                }
+             }
+             _ => return,
+         }
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-root/src/client.rs ./rust/crates/fs-root/src/client.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-root/src/client.rs	2026-11-30 02:33:21.283892982 +0100
++++ ./rust/crates/fs-root/src/client.rs	2026-11-30 03:12:09.053653007 +0100
+@@ -1154,7 +1154,11 @@
+         let (_, out, generation) = self.request(OP_OPEN_WRITE, &body, cx)?;
+         let mut b = Body::new(&out);
+         let handle = b.u32().ok_or_else(|| protocol("handle"))?;
+-        {
++        if !o.in_place {
++            // A *new* target: if this session dies before `finish`, the next
++            // session treats the path as a leftover temp and removes it (R22).
++            // An in-place write names a file that existed before this handle,
++            // so it must never enter that list.
+             let mut st = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+             st.unfinished.push(p.clone());
+         }
+@@ -1167,6 +1171,7 @@
+             generation,
+             path: p.clone(),
+             append: o.append,
++            in_place: o.in_place,
+             written: 0,
+             hash: blake3::Hasher::new(),
+             finished: false,
+@@ -1407,6 +1412,7 @@
+                     truncate: true,
+                     append: false,
+                     mode,
++                    in_place: false,
+                 };
+                 let mut handle = self.open_write(&write_path, opts, cx)?;
+                 let mut buf = vec![0u8; CHUNK];
+@@ -1578,6 +1584,10 @@
+     /// Opened with `O_APPEND` in the daemon.  Linux `pwrite` appends on such
+     /// a file regardless of the offset, so a positional write cannot be honest.
+     append: bool,
++    /// The target existed before this handle and is modified in place.  An
++    /// unfinished handle must then only close, never remove (see
++    /// [`WriteOpts::in_place`] and `Drop` below).
++    in_place: bool,
+     written: u64,
+     hash: blake3::Hasher,
+     finished: bool,
+@@ -1764,10 +1774,15 @@
+                 op: OP_CLOSE_WRITE,
+                 body: close_body(self.handle),
+             });
+-            if !self.finished {
+-                // R22: an aborted write leaves no partial file behind.  The
+-                // remove is queued with the close, so a busy daemon cannot make
+-                // us skip either of them (N3).
++            if !self.finished && !self.in_place {
++                // R22: an aborted *new* target leaves no partial file behind.
++                // The remove is queued with the close, so a busy daemon cannot
++                // make us skip either of them (N3).
++                //
++                // An in-place handle is the exception: `self.path` is a file the
++                // caller already had, and dropping the handle (or failing to
++                // finish) must never delete it.  Provider write modes set
++                // `WriteOpts::in_place` for exactly this.
+                 let mut body = Vec::new();
+                 put_blob(&mut body, &self.path.to_bytes());
+                 put_u8(&mut body, 0);
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-root/src/proto.rs ./rust/crates/fs-root/src/proto.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-root/src/proto.rs	2026-11-30 02:32:54.860968596 +0100
++++ ./rust/crates/fs-root/src/proto.rs	2026-11-30 03:11:49.028947871 +0100
+@@ -327,6 +327,10 @@
+     put_u8(out, o.truncate as u8);
+     put_u8(out, o.append as u8);
+     put_u32(out, o.mode.unwrap_or(NONE_U32));
++    // `WriteOpts::in_place` is deliberately not on the wire: it only changes
++    // what the *client* does with an unfinished handle (never remove the
++    // target).  The daemon's open/create/truncate behaviour is identical, so
++    // encoding it would need a protocol bump for no gain.
+ }
+ 
+ pub fn decode_write_opts(b: &mut Body<'_>) -> Option<WriteOpts> {
+@@ -344,6 +348,9 @@
+         truncate,
+         append,
+         mode: if mode == NONE_U32 { None } else { Some(mode) },
++        // Client-side only; the daemon never removes a target because a handle
++        // was dropped.
++        in_place: false,
+     })
+ }
+ 
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-root/tests/review12.rs ./rust/crates/fs-root/tests/review12.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-root/tests/review12.rs	2026-11-28 01:32:45.772079195 +0100
++++ ./rust/crates/fs-root/tests/review12.rs	2026-11-30 03:11:41.475261103 +0100
+@@ -269,7 +269,7 @@
+     let cx = OpCtx::new(&t);
+     let target = dest.join("created.bin");
+     let mut w = be
+-        .open_write(&bp(&target), WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None }, &cx)
++        .open_write(&bp(&target), WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None, in_place: false }, &cx)
+         .unwrap();
+     w.write_all(b"hello").unwrap();
+     w.finish().unwrap();
+@@ -379,7 +379,7 @@
+ 
+     let started = Instant::now();
+     let err = be
+-        .open_write(&bp(&fifo), WriteOpts { create: Create::IfMissing, truncate: false, append: false, mode: None }, &cx)
++        .open_write(&bp(&fifo), WriteOpts { create: Create::IfMissing, truncate: false, append: false, mode: None, in_place: false }, &cx)
+         .err()
+         .expect("a FIFO must be refused for writing");
+     assert!(started.elapsed() < Duration::from_secs(2), "open_write blocked on the FIFO");
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-root/tests/review14.rs ./rust/crates/fs-root/tests/review14.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-root/tests/review14.rs	2026-11-28 03:07:11.081266726 +0100
++++ ./rust/crates/fs-root/tests/review14.rs	2026-11-30 03:11:41.476900914 +0100
+@@ -412,7 +412,7 @@
+     let mut w = be
+         .open_write(
+             &bp(&root.join("slow.bin")),
+-            WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None },
++            WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None, in_place: false },
+             &cx,
+         )
+         .expect("open_write");
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3b/rust/crates/fs-root/tests/root_backend.rs ./rust/crates/fs-root/tests/root_backend.rs
+--- /tmp/opencode/snap-phase3b/rust/crates/fs-root/tests/root_backend.rs	2026-11-30 02:33:51.330944155 +0100
++++ ./rust/crates/fs-root/tests/root_backend.rs	2026-11-30 03:12:42.053815054 +0100
+@@ -93,7 +93,7 @@
+     let mut w = be
+         .open_write(
+             &bp(&target),
+-            WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: Some(0o600) },
++            WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: Some(0o600), in_place: false },
+             &cx,
+         )
+         .unwrap();
+@@ -115,7 +115,7 @@
+     let mut w2 = be
+         .open_write(
+             &bp(&target),
+-            WriteOpts { create: Create::IfMissing, truncate: false, append: true, mode: None },
++            WriteOpts { create: Create::IfMissing, truncate: false, append: true, mode: None, in_place: false },
+             &cx,
+         )
+         .unwrap();
+@@ -436,6 +436,76 @@
+     assert!(!target.exists(), "an aborted write must not leave a file behind");
+ }
+ 
++/// Task 3b fix 1: the provider edits an **existing** document in place, so a
++/// dropped (unfinished) handle must only close — never remove the user's file.
++///
++/// The follow-up request is deliberate: it flushes the drop's pending queue, so
++/// a stray `OP_REMOVE` would run before the stat replies and the assertion
++/// would fail deterministically instead of racing a background flush.
++#[test]
++fn an_in_place_write_dropped_without_finish_keeps_the_existing_file() {
++    let root = work("in_place_drop");
++    let target = root.join("existing.bin");
++    fs::write(&target, b"0123456789").unwrap();
++    let be = backend();
++    let cancel = CancelToken::new();
++    let cx = OpCtx::new(&cancel);
++    let opts = WriteOpts {
++        create: Create::Never,
++        truncate: false,
++        append: false,
++        mode: None,
++        in_place: true,
++    };
++    {
++        let mut w = be.open_write(&bp(&target), opts, &cx).unwrap();
++        assert_eq!(w.write_at(2, b"LL").unwrap(), 2);
++        // Dropped without finish, like a caller whose process went away.
++    }
++    // Flush anything the drop queued, then look: the bytes written are there
++    // and the file still exists.
++    be.stat(&bp(&root), false, &cx).unwrap();
++    let got = fs::read(&target).expect("an in-place write must never remove the target");
++    assert_eq!(got, b"01LL456789");
++
++    // The same guard must hold across a session restart: an in-place write is
++    // not a "leftover temp", so a fresh session must not remove it either.
++    // (The drop above already ran; this asserts the path was never registered.)
++    be.stat(&bp(&target), false, &cx).unwrap();
++    assert_eq!(fs::read(&target).unwrap(), b"01LL456789");
++}
++
++/// Task 3b fix 1, failure path: a `finish` that fails (forced here with a
++/// cancelled token, so `wait_frame` returns `Interrupted` after the write
++/// landed) drops the handle through the same `Drop` as an abandoned one.
++/// `in_place` must keep the file.
++#[test]
++fn a_failed_in_place_finish_keeps_the_existing_file() {
++    let root = work("in_place_finish_error");
++    let target = root.join("existing.bin");
++    fs::write(&target, b"0123456789").unwrap();
++    let be = backend();
++    let cancel = CancelToken::new();
++    let cx = OpCtx::new(&cancel);
++    let opts = WriteOpts {
++        create: Create::Never,
++        truncate: false,
++        append: false,
++        mode: None,
++        in_place: true,
++    };
++    let mut w = be.open_write(&bp(&target), opts, &cx).unwrap();
++    assert_eq!(w.write_at(0, b"ab").unwrap(), 2);
++    cancel.cancel();
++    let e = w.finish().expect_err("a cancelled finish must fail");
++    assert!(e.is_interrupted(), "{e}");
++    // `finish` consumed the box; its Drop ran with `finished == false`.
++    let fresh = CancelToken::new();
++    be.stat(&bp(&root), false, &OpCtx::new(&fresh)).unwrap();
++    assert!(target.exists(), "a failed finish must not remove an in-place target");
++    assert_eq!(fs::read(&target).unwrap(), b"ab23456789");
++}
++
+ // ---------------------------------------------------------------------------
+ // Review 11: R1 (generation), R2 (strict walk), R4/R5/R12/R13 (client), R14.
+ 
+@@ -735,6 +805,44 @@
+     }
+ }
+ 
++/// Review 3a F3: a daemon that speaks an older protocol version must be refused
++/// with a `Protocol` error and its session torn down, never reused.  A v3
++/// daemon does not know `OP_WRITE_AT` (`0x27`): a client that carried on would
++/// have the offset bytes written into the file as `OP_WRITE` data.
++#[test]
++fn a_daemon_that_speaks_an_older_protocol_is_refused_and_replaced() {
++    let be = fake("wrong_hello");
++    let cancel = CancelToken::new();
++    let cx = OpCtx::new(&cancel);
++
++    let first = be
++        .stat(&BPath::parse(b"/").unwrap(), false, &cx)
++        .expect_err("a v3 daemon must not complete the handshake");
++    assert!(
++        matches!(first.kind, FsErrorKind::Protocol(_)),
++        "expected Protocol, got {:?} ({first})",
++        first.kind
++    );
++    assert!(
++        first.to_string().contains("version"),
++        "the error should name the version mismatch: {first}"
++    );
++    // Torn down: the refused child is gone, so the next call must start a new
++    // session (the generation changes) and be refused again rather than talk to
++    // the old one.
++    assert_eq!(be.daemon_pid(), None, "the refused session must be torn down");
++    let generation = be.generation();
++    let second = be
++        .stat(&BPath::parse(b"/").unwrap(), false, &cx)
++        .expect_err("the replacement daemon speaks the same old version");
++    assert!(matches!(second.kind, FsErrorKind::Protocol(_)), "{second}");
++    assert_ne!(
++        be.generation(),
++        generation,
++        "a refused session must be replaced, not reused"
++    );
++}
++
+ #[test]
+ fn positional_write_keeps_the_cursor_and_grows_past_eof() {
+     let root = work("write_at");
+@@ -766,14 +874,36 @@
+     assert_eq!(&got[8..], b"tail");
+ }
+ 
++/// Review 3a F2 (root half): an overwrite inside longer content changes
++/// exactly that range through the real daemon, not "write then truncate".
++#[test]
++fn positional_write_inside_longer_content_keeps_the_size_and_tail() {
++    let root = work("write_at_interior");
++    let be = backend();
++    let cancel = CancelToken::new();
++    let cx = OpCtx::new(&cancel);
++
++    let target = root.join("interior.bin");
++    fs::write(&target, b"0123456789").unwrap();
++    let opts = WriteOpts { create: Create::Never, truncate: false, append: false, mode: None, in_place: false };
++    let mut w = be.open_write(&bp(&target), opts, &cx).unwrap();
++    assert_eq!(w.write_at(2, b"LL").unwrap(), 2);
++    w.finish().unwrap();
++
++    let got = fs::read(&target).unwrap();
++    assert_eq!(got.len(), 10, "an interior write must not change the size");
++    assert_eq!(&got[..2], b"01");
++    assert_eq!(&got[2..4], b"LL");
++    assert_eq!(&got[4..], b"456789", "the tail is untouched");
++}
++
+ #[test]
+-fn positional_write_on_an_append_handle_is_unsupported() {
+-    let root = work("write_at_append");
++fn positional_write_on_an_append_handle_is_unsupported() {    let root = work("write_at_append");
+     let be = backend();
+     let cancel = CancelToken::new();
+     let cx = OpCtx::new(&cancel);
+     let target = root.join("append.bin");
+-    let opts = WriteOpts { create: Create::Exclusive, truncate: false, append: true, mode: None };
++    let opts = WriteOpts { create: Create::Exclusive, truncate: false, append: true, mode: None, in_place: false };
+     let mut w = be.open_write(&bp(&target), opts, &cx).unwrap();
+     let e = w.write_at(0, b"x").unwrap_err();
+     assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);

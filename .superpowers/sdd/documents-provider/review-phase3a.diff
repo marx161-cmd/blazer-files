@@ -1,0 +1,446 @@
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-backend/src/tests.rs ./rust/crates/fs-backend/src/tests.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-backend/src/tests.rs	2026-11-27 17:54:07.368227390 +0100
++++ ./rust/crates/fs-backend/src/tests.rs	2026-11-30 02:33:32.589288492 +0100
+@@ -525,3 +525,19 @@
+         Some(false)
+     );
+ }
++
++#[test]
++fn write_at_default_is_unsupported_on_a_backend_without_it() {
++    // MemWrite implements only the sequential path, so the trait default must
++    // answer honestly instead of pretending (and must not be io::ErrorKind::
++    // Other, which the FsError mapping would show as an errno-0 I/O failure).
++    let be = MemBackend::new();
++    be.dir(b"/d");
++    let token = CancelToken::new();
++    let cx = OpCtx::new(&token);
++    let mut w = be
++        .open_write(&path(b"/d/f"), WriteOpts::create_new(), &cx)
++        .unwrap();
++    let e = w.write_at(0, b"x").unwrap_err();
++    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-backend/src/traits.rs ./rust/crates/fs-backend/src/traits.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-backend/src/traits.rs	2026-11-27 20:28:15.172200484 +0100
++++ ./rust/crates/fs-backend/src/traits.rs	2026-11-30 02:32:35.885304746 +0100
+@@ -94,6 +94,14 @@
+     fn sync(&mut self) -> Result<(), FsError> {
+         Ok(())
+     }
++
++    /// Positional write at `offset`, mirroring [`ReadHandle::read_at`]: the
++    /// sequential cursor used by [`Write::write`] is not moved.  An offset
++    /// past the end extends the file (the gap reads as zeros).  A backend that
++    /// cannot write at an offset keeps this default.
++    fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> io::Result<usize> {
++        Err(io::Error::new(io::ErrorKind::Unsupported, "positional write unsupported"))
++    }
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-local/src/local.rs ./rust/crates/fs-local/src/local.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-local/src/local.rs	2026-11-27 20:12:13.695932251 +0100
++++ ./rust/crates/fs-local/src/local.rs	2026-11-30 02:32:50.977832747 +0100
+@@ -317,7 +317,7 @@
+                 .message("refusing to write a non-regular file"));
+         }
+         clear_nonblocking(&fd, p)?;
+-        Ok(Box::new(LocalWrite { file: File::from(fd) }))
++        Ok(Box::new(LocalWrite { file: File::from(fd), append: o.append }))
+     }
+ 
+     fn mkdir(&self, p: &BPath, mode: Option<u32>, _cx: &OpCtx<'_>) -> Result<(), FsError> {
+@@ -1056,6 +1056,9 @@
+ 
+ struct LocalWrite {
+     file: File,
++    /// Opened with `O_APPEND`.  Linux `pwrite` appends on such a file no
++    /// matter what offset is passed, so a positional write cannot be honest.
++    append: bool,
+ }
+ 
+ impl Write for LocalWrite {
+@@ -1077,6 +1080,16 @@
+     fn sync(&mut self) -> Result<(), FsError> {
+         rfs::fsync(&self.file).map_err(|e| FsError::from_errno(e.raw_os_error(), None))
+     }
++
++    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<usize> {
++        if self.append {
++            return Err(io::Error::new(
++                io::ErrorKind::Unsupported,
++                "positional write on an O_APPEND handle",
++            ));
++        }
++        self.file.write_at(buf, offset)
++    }
+ }
+ 
+ // Silence unused warning for `StatFlags` in this module's public surface.
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-local/src/tests.rs ./rust/crates/fs-local/src/tests.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-local/src/tests.rs	2026-11-27 17:54:52.360544346 +0100
++++ ./rust/crates/fs-local/src/tests.rs	2026-11-30 02:33:44.828716679 +0100
+@@ -890,3 +890,53 @@
+         .unwrap();
+     assert!(!a.exists());
+ }
++
++#[test]
++fn write_at_overwrites_a_range_and_keeps_the_sequential_cursor() {
++    let t = tmp();
++    let c = Ctx::new();
++    let name = "positional.bin";
++    let p = bp(&t.path().join(name));
++    let mut h = c.backend.open_write(&p, WriteOpts::create_new(), &c.cx()).unwrap();
++    h.write_all(b"hello").unwrap(); // the sequential cursor is now 5
++    let n = h.write_at(0, b"HELLO").unwrap();
++    assert_eq!(n, 5, "the whole range is overwritten");
++    h.write_at(10, b"XY").unwrap(); // past EOF: 5..10 reads as zeros
++    h.write_all(b"!").unwrap(); // must land at the old cursor (5), not at EOF
++    h.finish().unwrap();
++
++    let got = std::fs::read(t.path().join(name)).unwrap();
++    assert_eq!(got, b"HELLO!\0\0\0\0XY");
++    assert_eq!(got.len(), 12);
++    // The range that was not written still holds its old byte.
++    assert_eq!(&got[6..10], &[0u8; 4]);
++}
++
++#[test]
++fn write_at_past_eof_fills_the_gap_with_zeros() {
++    let t = tmp();
++    let c = Ctx::new();
++    let name = "gap.bin";
++    let p = bp(&t.path().join(name));
++    let mut h = c.backend.open_write(&p, WriteOpts::create_new(), &c.cx()).unwrap();
++    let n = h.write_at(8, b"tail").unwrap();
++    assert_eq!(n, 4);
++    assert_eq!(c.stat(&p).size, 12, "size grows with the positional write");
++    h.finish().unwrap();
++
++    let got = std::fs::read(t.path().join(name)).unwrap();
++    assert_eq!(got.len(), 12);
++    assert_eq!(&got[..8], &[0u8; 8]);
++    assert_eq!(&got[8..], b"tail");
++}
++
++#[test]
++fn write_at_on_an_append_handle_is_unsupported() {
++    let t = tmp();
++    let c = Ctx::new();
++    let p = bp(&t.path().join("append.bin"));
++    let opts = WriteOpts { create: Create::Exclusive, truncate: false, append: true, mode: None };
++    let mut h = c.backend.open_write(&p, opts, &c.cx()).unwrap();
++    let e = h.write_at(0, b"x").unwrap_err();
++    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-net/src/sftp.rs ./rust/crates/fs-net/src/sftp.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-net/src/sftp.rs	2026-11-27 22:34:43.736874264 +0100
++++ ./rust/crates/fs-net/src/sftp.rs	2026-11-30 02:33:24.128992515 +0100
+@@ -1434,6 +1434,34 @@
+ }
+ 
+ impl WriteHandle for SftpWrite {
++    fn write_at(&mut self, offset: u64, buf: &[u8]) -> std::io::Result<usize> {
++        let Some(file) = self.file.as_mut() else {
++            return Err(std::io::Error::other("closed"));
++        };
++        // SFTP's WRITE packet is addressed by offset; `russh-sftp`'s `File`
++        // keeps that offset in its own position field, so `seek` here is a
++        // local assignment (a Start seek needs no round trip), not a seek on
++        // a sequential stream.  Writes already queued by `poll_write` captured
++        // their offsets, so restoring the cursor afterwards cannot move them.
++        let r = run_chunk(
++            &self.rt,
++            self.op_timeout,
++            &self.cancel,
++            self.deadline,
++            async {
++                let cursor = file.stream_position().await?;
++                file.seek(std::io::SeekFrom::Start(offset)).await?;
++                let n = file.write(buf).await?;
++                file.seek(std::io::SeekFrom::Start(cursor)).await?;
++                Ok::<usize, std::io::Error>(n)
++            },
++        );
++        if r.is_err() {
++            abort_handle(&mut self.file, &self.session, &self.conn);
++        }
++        r
++    }
++
+     fn finish(mut self: Box<Self>) -> Result<(), FsError> {
+         if let Some(mut file) = self.file.take() {
+             let rt = Arc::clone(&self.rt);
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-net/src/smb.rs ./rust/crates/fs-net/src/smb.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-net/src/smb.rs	2026-11-27 21:48:48.135701673 +0100
++++ ./rust/crates/fs-net/src/smb.rs	2026-11-30 02:33:26.083060877 +0100
+@@ -1005,6 +1005,15 @@
+ }
+ 
+ impl WriteHandle for SmbWrite {
++    fn write_at(&mut self, offset: u64, buf: &[u8]) -> std::io::Result<usize> {
++        let file = self.file.as_ref().ok_or_else(|| std::io::Error::other("closed"))?;
++        let len = chunk_limit(buf.len());
++        // The SMB WRITE request carries its own offset; `pos` stays put.
++        file.get()
++            .write_at(&buf[..len], offset)
++            .map_err(|e| std::io::Error::other(e.to_string()))
++    }
++
+     fn finish(mut self: Box<Self>) -> Result<(), FsError> {
+         if let Some(guard) = self.file.take() {
+             guard.get().flush().map_err(|e| FsError::from_io(&e, None))?;
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-root/src/client.rs ./rust/crates/fs-root/src/client.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-root/src/client.rs	2026-11-30 00:00:30.914904842 +0100
++++ ./rust/crates/fs-root/src/client.rs	2026-11-30 02:33:21.283892982 +0100
+@@ -1166,6 +1166,7 @@
+             handle,
+             generation,
+             path: p.clone(),
++            append: o.append,
+             written: 0,
+             hash: blake3::Hasher::new(),
+             finished: false,
+@@ -1574,6 +1575,9 @@
+     handle: u32,
+     generation: u64,
+     path: BPath,
++    /// Opened with `O_APPEND` in the daemon.  Linux `pwrite` appends on such
++    /// a file regardless of the offset, so a positional write cannot be honest.
++    append: bool,
+     written: u64,
+     hash: blake3::Hasher,
+     finished: bool,
+@@ -1581,15 +1585,23 @@
+     cancel: CancelToken,
+ }
+ 
+-impl Write for RootWrite {
+-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++impl RootWrite {
++    /// One chunk over the wire.  `offset` selects `OP_WRITE_AT` (positional,
++    /// the daemon's sequential cursor is untouched); `None` is `OP_WRITE`,
++    /// which writes at that cursor.  The reply is checked only for an error;
++    /// the accepted count is the number of bytes sent, because the daemon
++    /// writes all of them or fails.
++    fn send_chunk(&mut self, op: u8, offset: Option<u64>, buf: &[u8]) -> std::io::Result<usize> {
+         let _busy = Activity::begin(&self.in_flight, &self.last_used);
+         if self.cancel.is_cancelled() {
+             return Err(cancelled_io());
+         }
+         let n = buf.len().min(CHUNK);
+-        let mut body = Vec::with_capacity(4 + n);
++        let mut body = Vec::with_capacity(4 + 8 + n);
+         put_u32(&mut body, self.handle);
++        if let Some(off) = offset {
++            put_u64(&mut body, off);
++        }
+         body.extend_from_slice(&buf[..n]);
+         let deadline = Instant::now() + REQUEST_TIMEOUT;
+         let (id, rx) = {
+@@ -1601,9 +1613,9 @@
+                 ));
+             }
+             flush_pending(&self.pending, &mut st);
+-            let (id, rx) = register(&mut st, OP_WRITE)
++            let (id, rx) = register(&mut st, op)
+                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+-            if !send_frame(&mut st, id, OP_WRITE, &body) {
++            if !send_frame(&mut st, id, op, &body) {
+                 teardown_locked(&mut st, "write write");
+                 return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "write failed"));
+             }
+@@ -1628,6 +1640,12 @@
+         self.written += n as u64;
+         Ok(n)
+     }
++}
++
++impl Write for RootWrite {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        self.send_chunk(OP_WRITE, None, buf)
++    }
+ 
+     fn flush(&mut self) -> std::io::Result<()> {
+         Ok(())
+@@ -1635,6 +1653,16 @@
+ }
+ 
+ impl WriteHandle for RootWrite {
++    fn write_at(&mut self, offset: u64, buf: &[u8]) -> std::io::Result<usize> {
++        if self.append {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::Unsupported,
++                "positional write on an O_APPEND handle",
++            ));
++        }
++        self.send_chunk(OP_WRITE_AT, Some(offset), buf)
++    }
++
+     fn finish(mut self: Box<Self>) -> Result<(), FsError> {
+         let _busy = Activity::begin(&self.in_flight, &self.last_used);
+         let mut body = Vec::new();
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-root/src/proto.rs ./rust/crates/fs-root/src/proto.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-root/src/proto.rs	2026-11-28 01:22:53.238987284 +0100
++++ ./rust/crates/fs-root/src/proto.rs	2026-11-30 02:32:54.860968596 +0100
+@@ -33,7 +33,7 @@
+ use fs_types::wire::{EntryRecord, NONE_I64, NONE_U32, NONE_U64};
+ use fs_types::{FileKind, Stat, StatFlags, TimeSpec};
+ 
+-pub const PROTOCOL_VERSION: u16 = 3;
++pub const PROTOCOL_VERSION: u16 = 4;
+ pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+ pub const CHUNK: usize = 256 * 1024;
+ 
+@@ -66,6 +66,9 @@
+ pub const OP_LINK: u8 = 0x24;
+ pub const OP_SYNC_DIR: u8 = 0x25;
+ pub const OP_SYMLINK_BENEATH: u8 = 0x26;
++/// Body: `u32 handle | u64 offset | data`.  Writes at `offset` without moving
++/// the handle's sequential cursor; `OP_WRITE` stays the cursor write.
++pub const OP_WRITE_AT: u8 = 0x27;
+ pub const OP_ERROR: u8 = 0x7f;
+ 
+ pub const LIST_BATCH: usize = 256;
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-root/src/server.rs ./rust/crates/fs-root/src/server.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-root/src/server.rs	2026-11-28 03:11:59.710398813 +0100
++++ ./rust/crates/fs-root/src/server.rs	2026-11-30 02:33:04.804316456 +0100
+@@ -522,6 +522,7 @@
+                 self.op_open_write(body)
+             }
+             OP_WRITE => self.op_write(body),
++            OP_WRITE_AT => self.op_write_at(body),
+             OP_SYNC => match body.u32().and_then(|h| self.writes.get_mut(&h)) {
+                 Some(h) => h
+                     .file
+@@ -888,6 +889,32 @@
+         Ok(out)
+     }
+ 
++    /// `OP_WRITE_AT`: same chunk limit and accounting as `OP_WRITE`, but the
++    /// offset comes from the frame and the file's sequential cursor is not
++    /// touched (`pwrite`).  `write_all_at` gives the same all-or-error
++    /// behaviour as the `write_all` in `op_write`, so a short write never
++    /// reaches the client as a silent truncation.
++    fn op_write_at(&mut self, body: &mut Body<'_>) -> Result<Vec<u8>, FsError> {
++        let handle = body.u32().ok_or_else(|| protocol("write_at handle"))?;
++        let offset = body.u64().ok_or_else(|| protocol("write_at offset"))?;
++        let data = body.rest().to_vec();
++        if data.len() > CHUNK {
++            return Err(protocol("write_at len"));
++        }
++        let h = self
++            .writes
++            .get_mut(&handle)
++            .ok_or_else(|| FsError::with_message(FsErrorKind::NotFound, "no write handle"))?;
++        h.file
++            .write_all_at(&data, offset)
++            .map_err(|e| FsError::with_message(FsErrorKind::Io { errno: e.raw_os_error().unwrap_or(0) }, e.to_string()))?;
++        h.hash.update(&data);
++        h.written = h.written.saturating_add(data.len() as u64);
++        let mut out = Vec::new();
++        put_u32(&mut out, data.len() as u32);
++        Ok(out)
++    }
++
+     fn op_read(&mut self, body: &mut Body<'_>) -> Result<Vec<u8>, FsError> {
+         let handle = body.u32().ok_or(protocol("read handle"))?;
+         let offset = body.u64().ok_or(protocol("read offset"))?;
+@@ -919,6 +946,7 @@
+     matches!(
+         op,
+         OP_WRITE
++            | OP_WRITE_AT
+             | OP_MKDIR
+             | OP_REMOVE
+             | OP_RENAME
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-root/tests/root_backend.rs ./rust/crates/fs-root/tests/root_backend.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-root/tests/root_backend.rs	2026-11-28 01:32:45.771561496 +0100
++++ ./rust/crates/fs-root/tests/root_backend.rs	2026-11-30 02:33:51.330944155 +0100
+@@ -734,3 +734,47 @@
+         assert!(text.contains("handshake") || text.contains("protocol") || text.contains("daemon"));
+     }
+ }
++
++#[test]
++fn positional_write_keeps_the_cursor_and_grows_past_eof() {
++    let root = work("write_at");
++    let be = backend();
++    let cancel = CancelToken::new();
++    let cx = OpCtx::new(&cancel);
++
++    let target = root.join("pos.bin");
++    let mut w = be
++        .open_write(&bp(&target), WriteOpts::create_new(), &cx)
++        .unwrap();
++    w.write_all(b"hello").unwrap(); // daemon cursor is now 5
++    assert_eq!(w.write_at(0, b"HELLO").unwrap(), 5);
++    assert_eq!(w.write_at(10, b"XY").unwrap(), 2); // past EOF
++    w.write_all(b"!").unwrap(); // must land at the daemon cursor (5)
++    w.finish().unwrap();
++    assert_eq!(fs::read(&target).unwrap(), b"HELLO!\0\0\0\0XY");
++
++    // Positional-only file: the gap reads as zeros and the size is right.
++    let gap = root.join("gap.bin");
++    let mut w = be
++        .open_write(&bp(&gap), WriteOpts::create_new(), &cx)
++        .unwrap();
++    assert_eq!(w.write_at(8, b"tail").unwrap(), 4);
++    w.finish().unwrap();
++    let got = fs::read(&gap).unwrap();
++    assert_eq!(got.len(), 12);
++    assert_eq!(&got[..8], &[0u8; 8]);
++    assert_eq!(&got[8..], b"tail");
++}
++
++#[test]
++fn positional_write_on_an_append_handle_is_unsupported() {
++    let root = work("write_at_append");
++    let be = backend();
++    let cancel = CancelToken::new();
++    let cx = OpCtx::new(&cancel);
++    let target = root.join("append.bin");
++    let opts = WriteOpts { create: Create::Exclusive, truncate: false, append: true, mode: None };
++    let mut w = be.open_write(&bp(&target), opts, &cx).unwrap();
++    let e = w.write_at(0, b"x").unwrap_err();
++    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3a/rust/crates/fs-types/src/error.rs ./rust/crates/fs-types/src/error.rs
+--- /tmp/opencode/snap-phase3a/rust/crates/fs-types/src/error.rs	2026-11-27 18:34:25.030754432 +0100
++++ ./rust/crates/fs-types/src/error.rs	2026-11-30 02:32:43.229561680 +0100
+@@ -219,6 +219,15 @@
+                 e.message = err.to_string();
+             }
+             e
++        } else if err.kind() == std::io::ErrorKind::Unsupported {
++            // A backend's honest "I cannot do that" (the default of
++            // `WriteHandle::write_at`) must not become `Io { errno: 0 }`.
++            FsError {
++                kind: FsErrorKind::NotSupported,
++                path,
++                other: None,
++                message: err.to_string(),
++            }
+         } else if err.kind() == std::io::ErrorKind::Interrupted {
+             FsError { kind: FsErrorKind::Interrupted, path, other: None, message: err.to_string() }
+         } else {
+@@ -290,6 +299,17 @@
+     }
+ 
+     #[test]
++    fn an_unsupported_io_error_is_not_supported_not_errno_zero() {
++        // The default `WriteHandle::write_at` returns this kind with no raw
++        // errno; it must reach the UI as NotSupported, not Io { errno: 0 }.
++        let e = std::io::Error::new(std::io::ErrorKind::Unsupported, "positional write unsupported");
++        assert_eq!(FsError::from_io(&e, None).kind, FsErrorKind::NotSupported);
++        // A real errno keeps its mapping.
++        let e = std::io::Error::from_raw_os_error(95);
++        assert_eq!(FsError::from_io(&e, None).kind, FsErrorKind::NotSupported);
++    }
++
++    #[test]
+     fn codes_are_stable_and_unique() {
+         let all = [
+             FsErrorKind::NotFound,

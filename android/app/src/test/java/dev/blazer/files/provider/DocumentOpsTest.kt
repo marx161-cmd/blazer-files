@@ -1,0 +1,327 @@
+package dev.blazer.files.provider
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The rules of the provider's create / delete / rename / move operations (task
+ * 3c), as plain Kotlin.
+ *
+ * The Rust half of the contract is pinned by
+ * `android/rust-jni/tests/fs_op.rs` (it calls the exported C ABI directly); this
+ * class pins the *provider-side* rules — the bridge numbers, the name rules, the
+ * path arithmetic a rename/move preserves, and the capability flags, so no flag
+ * promises an operation the provider would refuse.
+ */
+class DocumentOpsTest {
+
+    // ------------------------------------------------------------------ names
+
+    @Test
+    fun aNameIsOnePathSegmentOrNothing() {
+        for (bad in listOf("", ".", "..", "a/b", "/a", "a/", "a\u0000b", "\u0000")) {
+            assertNotNull("'$bad' must be refused", DocumentOps.nameProblem(bad))
+        }
+        for (good in listOf(
+            "a",
+            "report.pdf",
+            "..hidden",
+            "a..b",
+            ".hidden",
+            "a b",
+            "a\\b",
+            "..a",
+            "a.",
+            "ünïcode.txt",
+            "0123456789",
+        )) {
+            assertNull("'$good' is a legal name: ${DocumentOps.nameProblem(good)}", DocumentOps.nameProblem(good))
+        }
+    }
+
+    // ---------------------------------------------------------------- rel paths
+
+    @Test
+    fun theParentOfARelativePathIsItsFolderNotItsBytes() {
+        assertNull("the root has no parent", DocumentOps.parentRelOf(ByteArray(0)))
+        assertArrayEquals(ByteArray(0), DocumentOps.parentRelOf(bytes("a.txt")))
+        assertArrayEquals(bytes("dir"), DocumentOps.parentRelOf(bytes("dir/a.txt")))
+        assertArrayEquals(bytes("a/b"), DocumentOps.parentRelOf(bytes("a/b/c.txt")))
+        // A name that merely *contains* a dot is not a segment boundary.
+        assertArrayEquals(bytes("a.b"), DocumentOps.parentRelOf(bytes("a.b/c")))
+    }
+
+    @Test
+    fun theLastSegmentIsTheNameAndNeverTheFolder() {
+        assertArrayEquals(ByteArray(0), DocumentOps.lastSegmentOf(ByteArray(0)))
+        assertArrayEquals(bytes("c.txt"), DocumentOps.lastSegmentOf(bytes("a/b/c.txt")))
+        assertArrayEquals(bytes("c.txt"), DocumentOps.lastSegmentOf(bytes("c.txt")))
+        assertArrayEquals(bytes("b"), DocumentOps.lastSegmentOf(bytes("a/b")))
+    }
+
+    @Test
+    fun aChildRelIsTheFolderAndOneName() {
+        assertArrayEquals(bytes("x"), DocumentOps.childRelOf(ByteArray(0), bytes("x")))
+        assertArrayEquals(bytes("a/b"), DocumentOps.childRelOf(bytes("a"), bytes("b")))
+        assertArrayEquals(bytes("a/b/c"), DocumentOps.childRelOf(bytes("a/b"), bytes("c")))
+    }
+
+    // ----------------------------------------------------------------- rename
+
+    @Test
+    fun aRenameKeepsTheFolderAndOnlyChangesTheName() {
+        val source = doc("termux:ZGlyL29sZC50eHQ") // dir/old.txt
+        val renamed = DocumentOps.withName(source, "new name.txt")
+        assertNotNull(renamed)
+        assertEquals("termux", renamed!!.rootId)
+        assertArrayEquals(bytes("dir/new name.txt"), renamed.rel)
+        assertNull("no package on a path root", renamed.pkg)
+        // The id it returns is one the provider would hand out: the codec
+        // accepts it and re-encodes to the same string.
+        assertEquals("termux:ZGlyL25ldyBuYW1lLnR4dA", DocIds.encode(renamed))
+    }
+
+    @Test
+    fun aRenameOfTheRootOrToABadNameIsRefused() {
+        val root = doc("termux:")
+        assertNull("a root has no parent to keep", DocumentOps.withName(root, "x"))
+        val file = doc("termux:eA") // x
+        assertNull(DocumentOps.withName(file, "a/b"))
+        assertNull(DocumentOps.withName(file, ".."))
+        assertNull(DocumentOps.withName(file, ""))
+    }
+
+    @Test
+    fun aRenameInsideAPackageKeepsThePackage() {
+        val source = doc("apps:Y29tLnRlcm11eA:ZGlyL29sZA") // apps:com.termux, dir/old
+        val renamed = DocumentOps.withName(source, "new")
+        assertNotNull(renamed)
+        assertEquals("apps", renamed!!.rootId)
+        assertEquals("com.termux", renamed.pkg)
+        assertArrayEquals(bytes("dir/new"), renamed.rel)
+        assertEquals("apps:Y29tLnRlcm11eA:ZGlyL25ldw", DocIds.encode(renamed))
+    }
+
+    // -------------------------------------------------------------- op mapping
+
+    @Test
+    fun theBridgeNumbersAreTheContract() {
+        // `blazer_fs_core::abi::FS_OP_*` / `fsop.rs`, pinned by fs_op.rs on the
+        // other side of the bridge.  Renumbering either side alone would make a
+        // "new folder" delete something, so both ends state the numbers.
+        assertEquals(1, DocumentOps.FS_OP_MKDIR)
+        assertEquals(2, DocumentOps.FS_OP_CREATE_FILE)
+        assertEquals(3, DocumentOps.FS_OP_REMOVE)
+        assertEquals(4, DocumentOps.FS_OP_RENAME)
+        // FsErrorKind codes the provider branches on (see fs-types/src/error.rs).
+        assertEquals(2, DocumentOps.CORE_EXISTS)
+        assertEquals(5, DocumentOps.CORE_NOT_EMPTY)
+        assertEquals(8, DocumentOps.CORE_CROSS_DEVICE)
+    }
+
+    @Test
+    fun aDirectoryMimeTypeCreatesAFolderAndAnythingElseAFile() {
+        assertEquals(DocumentOps.FS_OP_MKDIR, DocumentOps.createOp(directory = true))
+        assertEquals(DocumentOps.FS_OP_CREATE_FILE, DocumentOps.createOp(directory = false))
+    }
+
+    // ------------------------------------------------------------------ flags
+
+    @Test
+    fun aFileAdvertisesEveryOperationTheProviderImplements() {
+        val file = DocumentOps.documentFlags(
+            kind = DocIds.Kind.LOCAL,
+            isDirectory = false,
+            isRoot = false,
+            canCreate = true,
+        )
+        // Write 1<<9, delete 1<<2, rename 1<<1.
+        assertEquals(0x00000200, DocumentOps.FLAG_SUPPORTS_WRITE)
+        assertEquals(0x00000004, DocumentOps.FLAG_SUPPORTS_DELETE)
+        assertEquals(0x00000002, DocumentOps.FLAG_SUPPORTS_RENAME)
+        assertEquals(
+            DocumentOps.FLAG_SUPPORTS_WRITE or DocumentOps.FLAG_SUPPORTS_DELETE or
+                DocumentOps.FLAG_SUPPORTS_RENAME,
+            file,
+        )
+        // A file is not a create target, whatever canCreate says.
+        assertTrue(
+            "a file never gets the directory flag",
+            file and DocumentOps.FLAG_DIR_SUPPORTS_CREATE == 0,
+        )
+    }
+
+    @Test
+    fun aDirectoryAdvertisesCreateOnlyWhereCreateIsImplemented() {
+        assertEquals("Document.FLAG_DIR_SUPPORTS_CREATE", 0x00000008, DocumentOps.FLAG_DIR_SUPPORTS_CREATE)
+        val withCreate = DocumentOps.documentFlags(
+            kind = DocIds.Kind.SYSTEM_ROOT,
+            isDirectory = true,
+            isRoot = false,
+            canCreate = true,
+        )
+        assertEquals(
+            DocumentOps.FLAG_DIR_SUPPORTS_CREATE or DocumentOps.FLAG_SUPPORTS_DELETE or
+                DocumentOps.FLAG_SUPPORTS_RENAME,
+            withCreate,
+        )
+        val withoutCreate = DocumentOps.documentFlags(
+            kind = DocIds.Kind.SYNTHETIC,
+            isDirectory = true,
+            isRoot = false,
+            canCreate = false,
+        )
+        assertEquals(
+            "a folder that cannot take children promises no create",
+            DocumentOps.FLAG_SUPPORTS_DELETE or DocumentOps.FLAG_SUPPORTS_RENAME,
+            withoutCreate,
+        )
+        assertTrue(withoutCreate and DocumentOps.FLAG_DIR_SUPPORTS_CREATE == 0)
+        assertTrue(
+            "a directory is not a writable file",
+            withCreate and DocumentOps.FLAG_SUPPORTS_WRITE == 0,
+        )
+    }
+
+    @Test
+    fun noRowAdvertisesMove() {
+        // Fix round 1 of 3c: `moveDocument` works only *inside* one root, and a
+        // cross-root move is a copy plus a delete that does not exist yet.  A
+        // flag cannot express "same root only", so the bit (1 << 6) is never set
+        // for any row — DocumentsUI must not offer a "Move to" that fails on use.
+        assertEquals(0x00000040, DocumentOps.FLAG_SUPPORTS_MOVE_NOT_ADVERTISED)
+        for (kind in DocIds.Kind.values()) {
+            for (isDirectory in listOf(false, true)) {
+                for (isRoot in listOf(false, true)) {
+                    for (canCreate in listOf(false, true)) {
+                        val flags = DocumentOps.documentFlags(kind, isDirectory, isRoot, canCreate)
+                        assertEquals(
+                            "$kind dir=$isDirectory root=$isRoot create=$canCreate",
+                            0,
+                            flags and DocumentOps.FLAG_SUPPORTS_MOVE_NOT_ADVERTISED,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aRootDocumentIsNeverDeletedRenamedOrMoved() {
+        // Every published root: the row is a folder you can create in, and
+        // nothing else.  Deleting `termux:` would delete Termux home.
+        for (kind in listOf(
+            DocIds.Kind.LOCAL,
+            DocIds.Kind.SYSTEM_ROOT,
+            DocIds.Kind.SYNTHETIC,
+        )) {
+            val flags = DocumentOps.documentFlags(
+                kind = kind,
+                isDirectory = true,
+                isRoot = true,
+                canCreate = true,
+            )
+            assertEquals("$kind root", DocumentOps.FLAG_DIR_SUPPORTS_CREATE, flags)
+        }
+    }
+
+    @Test
+    fun aNetworkDocumentAdvertisesNothingAtAll() {
+        // The core refuses every write, create, delete and rename on a place
+        // before it connects, so a flag would be a promise broken on use.
+        for (isDir in listOf(false, true)) {
+            for (isRoot in listOf(false, true)) {
+                assertEquals(
+                    "dir=$isDir root=$isRoot",
+                    0,
+                    DocumentOps.documentFlags(DocIds.Kind.NETWORK, isDir, isRoot, canCreate = true),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun onlyAPathBackedDirectoryTakesChildren() {
+        assertTrue(DocumentOps.canCreateIn(DocIds.Kind.LOCAL, hasPath = true))
+        assertTrue(DocumentOps.canCreateIn(DocIds.Kind.SYSTEM_ROOT, hasPath = true))
+        assertTrue("a package folder is a real directory", DocumentOps.canCreateIn(DocIds.Kind.SYNTHETIC, hasPath = true))
+        // `apps:` itself lists packages; it is not a folder to create in.
+        assertFalse(DocumentOps.canCreateIn(DocIds.Kind.SYNTHETIC, hasPath = false))
+        assertFalse(DocumentOps.canCreateIn(DocIds.Kind.NETWORK, hasPath = true))
+    }
+
+    @Test
+    fun aRootRowKeepsLocalOnlyAndAdvertisesCreate() {
+        // Root.FLAG_LOCAL_ONLY 1<<2, Root.FLAG_SUPPORTS_CREATE 1<<3.
+        assertEquals(0x00000004, DocumentOps.ROOT_FLAG_LOCAL_ONLY)
+        assertEquals(0x00000008, DocumentOps.ROOT_FLAG_SUPPORTS_CREATE)
+        for (kind in listOf(DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT)) {
+            assertEquals(
+                "$kind root",
+                DocumentOps.ROOT_FLAG_LOCAL_ONLY or DocumentOps.ROOT_FLAG_SUPPORTS_CREATE,
+                DocumentOps.rootFlags(kind),
+            )
+        }
+        // Review 3c F3: `apps:` lists packages and create there always fails
+        // ("not a folder"), so it must not offer New file/New folder.  Same
+        // rule as canCreateIn one row up.
+        assertEquals(
+            "the apps root is local-only, without create",
+            DocumentOps.ROOT_FLAG_LOCAL_ONLY,
+            DocumentOps.rootFlags(DocIds.Kind.SYNTHETIC),
+        )
+        assertTrue(
+            "no create bit for apps:",
+            DocumentOps.rootFlags(DocIds.Kind.SYNTHETIC) and
+                DocumentOps.ROOT_FLAG_SUPPORTS_CREATE == 0,
+        )
+        // A network root is not published at all; it still promises nothing.
+        assertEquals(
+            DocumentOps.ROOT_FLAG_LOCAL_ONLY,
+            DocumentOps.rootFlags(DocIds.Kind.NETWORK),
+        )
+    }
+
+    @Test
+    fun aRenameToTheSameNameIsNotARename() {
+        // Review 3c F4: DocumentsUI sends the unchanged name when OK is pressed
+        // without editing.  The provider returns the document unchanged; this
+        // rule decides it, so a host test pins it.
+        val file = doc("termux:ZGlyL29sZC50eHQ") // dir/old.txt
+        assertTrue(DocumentOps.isSameName(file, "old.txt"))
+        // A case change is a real rename, not "the same name": whether the
+        // filesystem allows it is the providers' business, not this rule's.
+        assertFalse(DocumentOps.isSameName(file, "OLD.TXT"))
+        assertFalse(DocumentOps.isSameName(file, "old.txt "))
+        assertFalse(DocumentOps.isSameName(file, "old"))
+        // The relative path as a whole is not a name.
+        assertFalse(DocumentOps.isSameName(file, "dir/old.txt"))
+    }
+
+    @Test
+    fun aSameNameCheckComparesBytesNotTheDisplayText() {
+        // A segment whose bytes are not valid UTF-8 displays with U+FFFD, and no
+        // Kotlin String encodes back to those bytes.  Because the rule compares
+        // raw bytes, the lossy display text is never "the same name", so a
+        // rename of such a document stays a real rename instead of a silent
+        // no-op on a look-alike file.
+        val raw = byteArrayOf('a'.code.toByte(), 0xFF.toByte())
+        val doc = doc(DocIds.encodePath("tmp", raw))
+        val lossy = String(raw, Charsets.UTF_8) // "a\uFFFD"
+        assertFalse(DocumentOps.isSameName(doc, lossy))
+        // Nor does the ISO-8859-1 spelling re-encode to those bytes.
+        assertFalse(DocumentOps.isSameName(doc, String(raw, Charsets.ISO_8859_1)))
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private fun bytes(text: String): ByteArray = text.toByteArray(Charsets.UTF_8)
+
+    private fun doc(id: String): DocIds.Doc =
+        DocIds.decode(id).getOrElse { error("bad test id '$id': ${it.message}") }
+}

@@ -1,0 +1,15 @@
+# Review proofs for study/14_review_root_fixes3.md.  Not part of any product
+# workspace; depends on the real crates by path and builds into the target dir
+# given by CARGO_TARGET_DIR (run.sh puts it under the work dir, outside the tree).
+[workspace]
+
+[package]
+name = "review14-proofs"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+fs-types = { path = "../../rust/crates/fs-types" }
+fs-backend = { path = "../../rust/crates/fs-backend" }
+fs-root = { path = "../../rust/crates/fs-root" }

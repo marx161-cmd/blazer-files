@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Narrow on purpose (review S4): only the primary shared volume is exposed, and
+  the picker no longer hands out FileProvider URIs at all (it uses the stock
+  ExternalStorageProvider for documents and trees).  This file is kept for
+  later sharing features; it must never be widened to "/".
+-->
+<paths>
+    <external-path name="primary" path="." />
+</paths>

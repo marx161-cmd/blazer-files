@@ -1,0 +1,1930 @@
+//! `fs-sort`: the automatic file sorter from design 03 section 7.
+//!
+//! Pure rule model and matching, destination templates, a plan that is also the
+//! dry run (including in-plan name reservation), execution as ONE job of the
+//! step-1 engine with a per-item source-unchanged re-check and a journal written
+//! as each item completes, undo, and a sort-on-arrival tracker on top of
+//! fs-local's inotify watcher.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use chrono::{Datelike, FixedOffset, TimeZone, Timelike};
+use fs_backend::{Backend, CancelToken, OpCtx, Registry};
+use fs_jobs::{
+    ExpectedFile, JobEngine, JobSpec, RunEvent, RunItem, RunOp, RunOutcome, RunSink,
+    SortConflict,
+};
+use fs_types::{BPath, FsError, Location, RootSpec};
+use serde::{Deserialize, Serialize};
+
+pub type RuleId = u64;
+
+// ---------------------------------------------------------------------------
+// Rule model (7.1)
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SortRule {
+    pub id: RuleId,
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub sources: Vec<SourceSpec>,
+    pub action: Action,
+    #[serde(default)]
+    pub matcher: Matcher,
+    #[serde(default)]
+    pub conflict: ConflictPolicy,
+    #[serde(default)]
+    pub triggers: Triggers,
+    #[serde(default = "one")]
+    pub schema_version: u32,
+}
+
+fn yes() -> bool {
+    true
+}
+fn one() -> u32 {
+    1
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SourceSpec {
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default = "default_depth")]
+    pub max_depth: u8,
+}
+fn default_depth() -> u8 {
+    32
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum Action {
+    Move { dest: DestSpec },
+    Copy { dest: DestSpec },
+    Delete,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DestSpec {
+    pub root: String,
+    #[serde(default = "flat")]
+    pub template: String,
+    #[serde(default)]
+    pub mirror_source_subdirs: bool,
+}
+fn flat() -> String {
+    String::new()
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConflictPolicy {
+    #[default]
+    Skip,
+    Overwrite,
+    RenameSuffix,
+    SkipIfIdentical,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Matcher {
+    #[serde(default)]
+    pub extensions: ExtSet,
+    #[serde(default)]
+    pub kinds: BTreeSet<Kind>,
+    #[serde(default)]
+    pub name: Option<NamePattern>,
+    #[serde(default)]
+    pub exclude: Vec<NamePattern>,
+    #[serde(default)]
+    pub min_size: Option<u64>,
+    #[serde(default)]
+    pub max_size: Option<u64>,
+    #[serde(default)]
+    pub min_age_days: Option<u32>,
+    #[serde(default)]
+    pub max_age_days: Option<u32>,
+    #[serde(default)]
+    pub include_hidden: bool,
+    #[serde(default = "yes")]
+    pub skip_incomplete: bool,
+}
+
+impl Default for Matcher {
+    fn default() -> Self {
+        Matcher {
+            extensions: ExtSet::Any,
+            kinds: BTreeSet::new(),
+            name: None,
+            exclude: Vec::new(),
+            min_size: None,
+            max_size: None,
+            min_age_days: None,
+            max_age_days: None,
+            include_hidden: false,
+            skip_incomplete: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub enum ExtSet {
+    #[default]
+    Any,
+    NoExt,
+    Set(BTreeSet<String>),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Image,
+    Video,
+    Audio,
+    Document,
+    Archive,
+    Apk,
+    Other,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum NamePattern {
+    Globs(Vec<String>),
+    Regex(String),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Triggers {
+    #[serde(default)]
+    pub on_arrival: Option<ArrivalCfg>,
+    #[serde(default)]
+    pub shortcut: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ArrivalCfg {
+    #[serde(default = "quiet_default")]
+    pub quiet_ms: u32,
+    #[serde(default = "settle_default")]
+    pub settle_checks: u8,
+}
+fn quiet_default() -> u32 {
+    2000
+}
+fn settle_default() -> u8 {
+    2
+}
+
+// ---------------------------------------------------------------------------
+// Pure matching (7.2)
+
+pub fn extension_of(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let dot = bytes.iter().rposition(|b| *b == b'.')?;
+    if dot == 0 || dot + 1 == bytes.len() {
+        return None;
+    }
+    // A dotfile like `.config.json` has `json`; `.gitignore` has none.
+    Some(name[dot + 1..].to_ascii_lowercase())
+}
+
+pub fn kind_of(ext: Option<&str>) -> Kind {
+    let Some(e) = ext else { return Kind::Other };
+    match e {
+        "jpg" | "jpeg" | "png" | "gif" | "heic" | "heif" | "webp" | "bmp" | "tiff" | "avif" => {
+            Kind::Image
+        }
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "3gp" | "ts" | "m4v" => Kind::Video,
+        "mp3" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "wav" => Kind::Audio,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "txt"
+        | "md" | "csv" | "json" | "xml" | "html" => Kind::Document,
+        "zip" | "tar" | "gz" | "bz2" | "xz" | "zst" | "7z" | "rar" => Kind::Archive,
+        "apk" | "apks" => Kind::Apk,
+        _ => Kind::Other,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FileFacts {
+    pub name: String,
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime: SystemTime,
+    pub hidden_path: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchVerdict {
+    Match,
+    Reject(RejectReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    Hidden,
+    Incomplete,
+    Extension,
+    Kind,
+    Name,
+    Excluded,
+    Size,
+    Age,
+    InvalidPattern,
+}
+
+pub struct CompiledMatcher {
+    pub include_hidden: bool,
+    pub skip_incomplete: bool,
+    extensions: ExtSet,
+    kinds: BTreeSet<Kind>,
+    name_globs: Vec<String>,
+    name_regex: Option<regex::Regex>,
+    exclude_globs: Vec<String>,
+    exclude_regex: Option<regex::Regex>,
+    min_size: Option<u64>,
+    max_size: Option<u64>,
+    min_age_ms: Option<u64>,
+    max_age_ms: Option<u64>,
+}
+
+pub fn compile(m: &Matcher) -> Result<CompiledMatcher, MatchError> {
+    let (name_globs, name_regex) = compile_pattern(m.name.as_ref())?;
+    let (exclude_globs, exclude_regex) = match m.exclude.first() {
+        Some(NamePattern::Regex(r)) => (Vec::new(), Some(compile_regex(r)?)),
+        Some(NamePattern::Globs(g)) => (g.clone(), None),
+        None => (Vec::new(), None),
+    };
+    let mut exclude_globs = exclude_globs;
+    for p in m.exclude.iter().skip(1) {
+        match p {
+            NamePattern::Globs(g) => exclude_globs.extend(g.clone()),
+            NamePattern::Regex(r) => {
+                return Err(MatchError(format!("mixed exclude patterns: {r}")))
+            }
+        }
+    }
+    Ok(CompiledMatcher {
+        include_hidden: m.include_hidden,
+        skip_incomplete: m.skip_incomplete,
+        extensions: m.extensions.clone(),
+        kinds: m.kinds.clone(),
+        name_globs,
+        name_regex,
+        exclude_globs,
+        exclude_regex,
+        min_size: m.min_size,
+        max_size: m.max_size,
+        min_age_ms: m.min_age_days.map(|d| d as u64 * 86_400_000),
+        max_age_ms: m.max_age_days.map(|d| d as u64 * 86_400_000),
+    })
+}
+
+fn compile_regex(p: &str) -> Result<regex::Regex, MatchError> {
+    regex::RegexBuilder::new(p)
+        .case_insensitive(true)
+        .build()
+        .map_err(|e| MatchError(e.to_string()))
+}
+
+fn compile_pattern(
+    p: Option<&NamePattern>,
+) -> Result<(Vec<String>, Option<regex::Regex>), MatchError> {
+    match p {
+        None => Ok((Vec::new(), None)),
+        Some(NamePattern::Globs(g)) => Ok((g.clone(), None)),
+        Some(NamePattern::Regex(r)) => Ok((Vec::new(), Some(compile_regex(r)?))),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchError(pub String);
+
+impl std::fmt::Display for MatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for MatchError {}
+
+pub fn matches(cm: &CompiledMatcher, f: &FileFacts, now: SystemTime) -> MatchVerdict {
+    use MatchVerdict::{Match, Reject};
+    if f.hidden_path && !cm.include_hidden {
+        return Reject(RejectReason::Hidden);
+    }
+    if cm.skip_incomplete && is_incomplete_name(&f.name) {
+        return Reject(RejectReason::Incomplete);
+    }
+    let ext = extension_of(&f.name);
+    match &cm.extensions {
+        ExtSet::Any => {}
+        ExtSet::NoExt => {
+            if ext.is_some() {
+                return Reject(RejectReason::Extension);
+            }
+        }
+        ExtSet::Set(set) => {
+            let Some(e) = &ext else {
+                return Reject(RejectReason::Extension);
+            };
+            if !set.iter().any(|s| s.eq_ignore_ascii_case(e)) {
+                return Reject(RejectReason::Extension);
+            }
+        }
+    }
+    if !cm.kinds.is_empty() && !cm.kinds.contains(&kind_of(ext.as_deref())) {
+        return Reject(RejectReason::Kind);
+    }
+    if !cm.name_globs.is_empty()
+        && !cm
+            .name_globs
+            .iter()
+            .any(|g| glob_match(&f.name.to_lowercase(), &g.to_lowercase()))
+    {
+        return Reject(RejectReason::Name);
+    }
+    if let Some(re) = &cm.name_regex {
+        if !re.is_match(&f.name) {
+            return Reject(RejectReason::Name);
+        }
+    }
+    for g in &cm.exclude_globs {
+        if glob_match(&f.name.to_lowercase(), &g.to_lowercase()) {
+            return Reject(RejectReason::Excluded);
+        }
+    }
+    if let Some(re) = &cm.exclude_regex {
+        if re.is_match(&f.name) {
+            return Reject(RejectReason::Excluded);
+        }
+    }
+    if let Some(min) = cm.min_size {
+        if f.size < min {
+            return Reject(RejectReason::Size);
+        }
+    }
+    if let Some(max) = cm.max_size {
+        if f.size > max {
+            return Reject(RejectReason::Size);
+        }
+    }
+    let age_ms = now.duration_since(f.mtime).map(|d| d.as_millis() as u64).unwrap_or(0);
+    if let Some(min) = cm.min_age_ms {
+        if age_ms < min {
+            return Reject(RejectReason::Age);
+        }
+    }
+    if let Some(max) = cm.max_age_ms {
+        if age_ms > max {
+            return Reject(RejectReason::Age);
+        }
+    }
+    Match
+}
+
+/// Glob matching, anchored, case-insensitive (callers lowercase).
+pub fn glob_match(name: &str, pattern: &str) -> bool {
+    let n: Vec<char> = name.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut ni, mut pi) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            ni += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn is_incomplete_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        ".crdownload",
+        ".part",
+        ".partial",
+        ".tmp",
+        ".temp",
+        ".download",
+        ".opdownload",
+        ".!ut",
+        ".aria2",
+        ".filepart",
+    ];
+    if SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+        return true;
+    }
+    if lower == ".nomedia" || lower.starts_with("~$") {
+        return true;
+    }
+    // MediaStore pending/trash names: .pending-<digits>-*, .trashed-<digits>-*
+    for prefix in [".pending-", ".trashed-"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 && rest[digits..].starts_with('-') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Destination templates
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateError(pub String);
+
+impl std::fmt::Display for TemplateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for TemplateError {}
+
+pub fn render_dest(
+    dest: &DestSpec,
+    f: &FileFacts,
+    src_root: &str,
+    tz: &FixedOffset,
+) -> Result<Vec<String>, TemplateError> {
+    let mut segments = Vec::new();
+    let mtime: chrono::DateTime<FixedOffset> = {
+        let secs = f
+            .mtime
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        tz.timestamp_opt(secs, 0).single().unwrap_or_else(|| {
+            tz.timestamp_opt(0, 0).single().unwrap()
+        })
+    };
+    let ext = extension_of(&f.name).unwrap_or_default();
+    let kind = format!("{:?}", kind_of(extension_of(&f.name).as_deref())).to_lowercase();
+    let source = Path::new(src_root)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mirror: Vec<String> = Path::new(&f.rel_path)
+        .parent()
+        .map(|p| {
+            p.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty() && s != "." && s != "..")
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if dest.mirror_source_subdirs {
+        segments.extend(mirror.clone());
+    }
+    if !dest.template.is_empty() {
+        if dest.template.starts_with('/') || dest.template.starts_with('\\') {
+            return Err(TemplateError("template is absolute".into()));
+        }
+        for part in dest.template.split('/') {
+            if part.is_empty() {
+                continue;
+            }
+            if part == ".." || part == "." {
+                return Err(TemplateError("template segment is dot/dotdot".into()));
+            }
+            if part == "{rel_dir}" {
+                segments.extend(mirror.clone());
+                continue;
+            }
+            let mut rendered = part.to_string();
+            rendered = rendered.replace("{year}", &format!("{:04}", mtime.year()));
+            rendered = rendered.replace("{month}", &format!("{:02}", mtime.month()));
+            rendered = rendered.replace("{month:02}", &format!("{:02}", mtime.month()));
+            rendered = rendered.replace("{day}", &format!("{:02}", mtime.day()));
+            rendered = rendered.replace("{day:02}", &format!("{:02}", mtime.day()));
+            rendered = rendered.replace("{hour}", &format!("{:02}", mtime.hour()));
+            rendered = rendered.replace("{ext}", &ext);
+            rendered = rendered.replace("{kind}", &kind);
+            rendered = rendered.replace("{source}", &source);
+            if rendered.contains('{') && rendered.contains('}') {
+                return Err(TemplateError(format!("unknown placeholder in {part}")));
+            }
+            if rendered.starts_with('/') || rendered.contains('\0') {
+                return Err(TemplateError("template produced an absolute/NUL path".into()));
+            }
+            if rendered == ".." {
+                return Err(TemplateError("template produced ..".into()));
+            }
+            segments.push(rendered);
+        }
+    }
+    if segments.iter().any(|s| s == ".." || s.is_empty()) {
+        return Err(TemplateError("template produced an empty or .. segment".into()));
+    }
+    Ok(segments)
+}
+
+// ---------------------------------------------------------------------------
+// Conflicts and plan
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictOutcome {
+    Proceed(PathBuf),
+    Overwrite(PathBuf),
+    Skip(PathBuf),
+}
+
+/// Case-folded reservation key: `/storage/emulated/0` is casefolded FUSE, so
+/// `IMG.JPG` and `img.jpg` are the same name there.  Folding every platform is
+/// conservative and prevents the data loss D1 describes.
+fn fold_path(p: &Path) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_lowercase())
+}
+
+pub fn resolve_conflict(
+    policy: ConflictPolicy,
+    wanted: &Path,
+    exists: impl Fn(&Path) -> bool,
+    reserved: &HashSet<PathBuf>,
+) -> ConflictOutcome {
+    let in_plan = reserved.contains(&fold_path(wanted));
+    let on_disk = exists(wanted);
+    let taken = |p: &Path| exists(p) || reserved.contains(&fold_path(p));
+    if !in_plan && !on_disk {
+        return ConflictOutcome::Proceed(wanted.to_path_buf());
+    }
+    match policy {
+        ConflictPolicy::Skip => ConflictOutcome::Skip(wanted.to_path_buf()),
+        // The executor compares the two files; plan keeps the item alive.
+        ConflictPolicy::SkipIfIdentical => ConflictOutcome::Proceed(wanted.to_path_buf()),
+        // A name already taken by an earlier item of this same run must never
+        // become an overwrite: that would destroy the first moved file.
+        ConflictPolicy::Overwrite if !in_plan => ConflictOutcome::Overwrite(wanted.to_path_buf()),
+        ConflictPolicy::Overwrite | ConflictPolicy::RenameSuffix => {
+            let name = wanted
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (stem, ext) = split_suffix(&name);
+            let mut n = 1u32;
+            loop {
+                let candidate = wanted.with_file_name(format!("{stem} ({n}){ext}"));
+                if !taken(&candidate) {
+                    return ConflictOutcome::Proceed(candidate);
+                }
+                n = n.saturating_add(1);
+                if n == u32::MAX {
+                    return ConflictOutcome::Skip(wanted.to_path_buf());
+                }
+            }
+        }
+    }
+}
+
+fn split_suffix(name: &str) -> (String, String) {
+    let bytes = name.as_bytes();
+    match bytes.iter().rposition(|b| *b == b'.') {
+        Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+        _ => (name.to_string(), String::new()),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ListedFile {
+    pub path: String,
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime: SystemTime,
+    pub mtime_ns: Option<i64>,
+    pub hidden: bool,
+    pub key: Option<fs_types::FileKey>,
+}
+
+pub trait DestView {
+    fn exists(&self, path: &Path) -> bool;
+}
+
+pub struct FsDestView {
+    pub paths: HashSet<PathBuf>,
+}
+
+impl DestView for FsDestView {
+    fn exists(&self, path: &Path) -> bool {
+        self.paths.contains(path)
+    }
+}
+#[derive(Debug, Clone)]
+pub struct PlanItem {
+    pub src: String,
+    pub dst: String,
+    pub size: u64,
+    pub mtime_ns: Option<i64>,
+    pub key: Option<fs_types::FileKey>,
+    pub conflict: ConflictOutcome,
+}
+
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub items: Vec<PlanItem>,
+    pub rejected: Vec<(String, RejectReason)>,
+    pub warnings: Vec<String>,
+    pub created_dirs: Vec<String>,
+    pub dest_roots: Vec<String>,
+}
+
+pub fn plan(
+    rule: &SortRule,
+    listing: &[ListedFile],
+    dest_view: &dyn DestView,
+    now: SystemTime,
+) -> Result<Plan, MatchError> {
+    // W5: an invalid rule must not reach a plan (and therefore not run).
+    let errors = validate(rule);
+    if !errors.is_empty() {
+        return Err(MatchError(
+            errors
+                .iter()
+                .map(|e| e.0.clone())
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
+    let cm = compile(&rule.matcher)?;
+    let tz = FixedOffset::east_opt(0).unwrap();
+    let mut out = Plan::default();
+    let mut sorted: Vec<&ListedFile> = listing.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut reserved: HashSet<PathBuf> = HashSet::new();
+    let (dest, policy) = match &rule.action {
+        Action::Move { dest } | Action::Copy { dest } => (Some(dest), rule.conflict),
+        Action::Delete => (None, rule.conflict),
+    };
+    if let Some(d) = dest {
+        out.dest_roots.push(d.root.clone());
+    }
+    let mut created: HashSet<String> = HashSet::new();
+    for f in sorted {
+        // W6: hidden is decided by the matcher (include_hidden), not here.
+        let facts = FileFacts {
+            name: f
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+            rel_path: f.rel_path.clone(),
+            size: f.size,
+            mtime: f.mtime,
+            hidden_path: f.hidden,
+        };
+        match matches(&cm, &facts, now) {
+            MatchVerdict::Match => {}
+            MatchVerdict::Reject(r) => {
+                out.rejected.push((f.path.clone(), r));
+                continue;
+            }
+        }
+        let Some(d) = dest else {
+            // W1: a DELETE is a real item (the engine removes it); it is
+            // never planned as Skip.
+            out.items.push(PlanItem {
+                src: f.path.clone(),
+                dst: String::new(),
+                size: f.size,
+                mtime_ns: f.mtime_ns,
+                key: f.key,
+                conflict: ConflictOutcome::Proceed(PathBuf::new()),
+            });
+            continue;
+        };
+        // W11: {source} is the source root this file actually came from.
+        let src_root = rule
+            .sources
+            .iter()
+            .filter(|s| f.path.starts_with(&format!("{}/", s.path.trim_end_matches('/'))))
+            .max_by_key(|s| s.path.len())
+            .map(|s| s.path.clone())
+            .unwrap_or_else(|| {
+                rule.sources
+                    .first()
+                    .map(|s| s.path.clone())
+                    .unwrap_or_default()
+            });
+        let segments = match render_dest(d, &facts, &src_root, &tz) {
+            Ok(s) => s,
+            Err(e) => {
+                out.warnings.push(format!("{}: {e}", f.path));
+                continue;
+            }
+        };
+        let mut wanted = PathBuf::from(&d.root);
+        for s in &segments {
+            wanted.push(s);
+            let dir = wanted.to_string_lossy().into_owned();
+            if dir != d.root && created.insert(dir.clone()) && !dest_view.exists(&wanted) {
+                out.created_dirs.push(dir);
+            }
+        }
+        wanted.push(&facts.name);
+        let outcome = resolve_conflict(policy, &wanted, |p| dest_view.exists(p), &reserved);
+        let dst_path = match &outcome {
+            ConflictOutcome::Proceed(p) => {
+                reserved.insert(fold_path(p));
+                p.clone()
+            }
+            ConflictOutcome::Overwrite(p) => p.clone(),
+            ConflictOutcome::Skip(p) => p.clone(),
+        };
+        out.items.push(PlanItem {
+            src: f.path.clone(),
+            dst: dst_path.to_string_lossy().into_owned(),
+            size: f.size,
+            mtime_ns: f.mtime_ns,
+            key: f.key,
+            conflict: outcome,
+        });
+    }
+    out.created_dirs.sort();
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Validation and safety (7.1 / 7.7)
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleError(pub String);
+
+/// Canonical comparison form: `/sdcard` and `/storage/self/primary` are the
+/// same tree as `/storage/emulated/0`, `//` and `.` disappear, and a trailing
+/// slash is irrelevant.  `..` is preserved so validation can reject it.
+fn normalize_rule_path(p: &str) -> String {
+    let mut s = p.trim().replace('\\', "/");
+    for alias in ["/sdcard", "/storage/self/primary"] {
+        if s == alias {
+            s = "/storage/emulated/0".into();
+        } else if let Some(rest) = s.strip_prefix(&format!("{alias}/")) {
+            s = format!("/storage/emulated/0/{rest}");
+        }
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in s.split('/') {
+        match part {
+            "" | "." => {}
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn is_under(child: &str, parent: &str) -> bool {
+    child == parent || child.starts_with(&format!("{}/", parent.trim_end_matches('/')))
+}
+
+fn has_dotdot(path: &str) -> bool {
+    path.split('/').any(|c| c == "..")
+}
+
+fn under_android_private(path: &str) -> bool {
+    let comps: Vec<&str> = path.split('/').collect();
+    comps
+        .windows(2)
+        .any(|w| w == ["Android", "data"] || w == ["Android", "obb"])
+}
+
+pub fn validate(rule: &SortRule) -> Vec<RuleError> {
+    let mut errors = Vec::new();
+    if rule.name.trim().is_empty() {
+        errors.push(RuleError("name is required".into()));
+    }
+    if rule.sources.is_empty() {
+        errors.push(RuleError("at least one source is required".into()));
+    }
+    let norm_sources: Vec<String> = rule
+        .sources
+        .iter()
+        .map(|s| normalize_rule_path(&s.path))
+        .collect();
+    for (i, s) in rule.sources.iter().enumerate() {
+        if has_dotdot(&s.path) {
+            errors.push(RuleError(format!("source contains ..: {}", s.path)));
+        }
+        let sroot = &norm_sources[i];
+        if sroot == "/" {
+            errors.push(RuleError("source is the filesystem root".into()));
+        }
+        if under_android_private(sroot) {
+            errors.push(RuleError(format!(
+                "source is under Android/data or Android/obb: {}",
+                s.path
+            )));
+        }
+        if rule.sources.iter().enumerate().any(|(j, o)| {
+            j != i
+                && o.recursive
+                && norm_sources[j] != *sroot
+                && is_under(sroot, &norm_sources[j])
+        }) {
+            errors.push(RuleError(format!(
+                "source is redundant under a recursive source: {}",
+                s.path
+            )));
+        }
+    }
+    if let Action::Move { dest } | Action::Copy { dest } = &rule.action {
+        if has_dotdot(&dest.root) {
+            errors.push(RuleError("destination contains ..".into()));
+        }
+        let droot = normalize_rule_path(&dest.root);
+        if dest.root.contains('\\') || dest.root.contains("/./") {
+            errors.push(RuleError("destination is not a normalised path".into()));
+        }
+        if norm_sources.contains(&droot) {
+            errors.push(RuleError("source equals destination".into()));
+        }
+        for (i, s) in rule.sources.iter().enumerate() {
+            let sroot = &norm_sources[i];
+            if s.recursive && is_under(&droot, sroot) {
+                errors.push(RuleError(format!(
+                    "destination is inside the recursive source {}",
+                    s.path
+                )));
+            }
+            if is_under(sroot, &droot) {
+                errors.push(RuleError(format!(
+                    "source {} is inside the destination",
+                    s.path
+                )));
+            }
+        }
+        let comps: Vec<&str> = droot.split('/').collect();
+        if comps.windows(2).any(|w| w == ["Android", "data"] || w == ["Android", "obb"]) {
+            errors.push(RuleError("destination is under Android/data or Android/obb".into()));
+        }
+        if !dest.template.is_empty() && dest.template.split('/').any(|s| s == "..") {
+            errors.push(RuleError("template contains ..".into()));
+        }
+    }
+    if let Some(max) = rule.matcher.max_size {
+        if let Some(min) = rule.matcher.min_size {
+            if min > max {
+                errors.push(RuleError("min size > max size".into()));
+            }
+        }
+    }
+    if let Some(max) = rule.matcher.max_age_days {
+        if let Some(min) = rule.matcher.min_age_days {
+            if min > max {
+                errors.push(RuleError("min age > max age".into()));
+            }
+        }
+    }
+    if let Err(e) = compile(&rule.matcher) {
+        errors.push(RuleError(format!("pattern: {e}")));
+    }
+    errors
+}
+
+// ---------------------------------------------------------------------------
+// Execution (7.3)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunHeader {
+    pub run_id: u64,
+    pub rule_id: RuleId,
+    pub rule_name: String,
+    pub dest_roots: Vec<String>,
+    pub created_dirs: Vec<String>,
+}
+
+pub fn execute(
+    engine: &JobEngine,
+    rule: &SortRule,
+    p: &Plan,
+    journal: &Path,
+    run_id: u64,
+) -> Result<u64, FsError> {
+    // W5: never execute an invalid rule, even if the caller skipped plan().
+    let errors = validate(rule);
+    if !errors.is_empty() {
+        return Err(FsError::invalid_name(&errors[0].0));
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(journal)
+        .map_err(|e| FsError::from_io(&e, None))?;
+    let writer = Arc::new(JournalWriter { file: Mutex::new(file), line_lock: journal_lock(journal) });
+    // NEW-2: a torn last line from a full disk must not be glued to the next
+    // run's Start line.
+    ensure_newline(&writer)?;
+    let header = RunHeader {
+        run_id,
+        rule_id: rule.id,
+        rule_name: rule.name.clone(),
+        dest_roots: p.dest_roots.clone(),
+        created_dirs: Vec::new(),
+    };
+    write_line(&writer, &JournalLine::Start(header))?;
+    let (op, conflict) = match &rule.action {
+        Action::Move { .. } => (RunOp::Move, rule.conflict),
+        Action::Copy { .. } => (RunOp::Copy, rule.conflict),
+        Action::Delete => (RunOp::Delete, rule.conflict),
+    };
+    let mut items = Vec::new();
+    let mut planned_replace: HashMap<String, bool> = HashMap::new();
+    for item in &p.items {
+        let dst = match item.conflict {
+            ConflictOutcome::Proceed(ref path) | ConflictOutcome::Overwrite(ref path) => {
+                path.clone()
+            }
+            ConflictOutcome::Skip(_) => continue,
+        };
+        let src = local_location(&item.src)?;
+        let dst_loc = if op == RunOp::Delete {
+            Location::new(RootSpec::Local, BPath::root())
+        } else {
+            local_location(&dst.to_string_lossy())?
+        };
+        if matches!(item.conflict, ConflictOutcome::Overwrite(_)) {
+            planned_replace.insert(src.path.display_lossy(), true);
+        }
+        items.push(RunItem {
+            src,
+            dst: dst_loc,
+            op,
+            expected: Some(ExpectedFile {
+                size: item.size,
+                mtime_ns: item.mtime_ns,
+                key: item.key,
+            }),
+            conflict: match conflict {
+                ConflictPolicy::Overwrite => SortConflict::Overwrite,
+                ConflictPolicy::RenameSuffix => SortConflict::RenameSuffix,
+                ConflictPolicy::SkipIfIdentical => SortConflict::SkipIfIdentical,
+                ConflictPolicy::Skip => SortConflict::Skip,
+            },
+        });
+    }
+    let writer2 = Arc::clone(&writer);
+    let op_name = match op {
+        RunOp::Move => "move",
+        RunOp::Copy => "copy",
+        RunOp::Delete => "delete",
+    };
+    let sink = RunSink(Arc::new(move |ev| {
+        match ev {
+            RunEvent::Intent(item) => {
+                let src = item.src.path.display_lossy();
+                let replaced = planned_replace.get(&src).copied().unwrap_or(false);
+                let dst = if item.op == RunOp::Delete {
+                    None
+                } else {
+                    Some(item.dst.path.display_lossy())
+                };
+                write_line(
+                    &writer2,
+                    &JournalLine::Intent {
+                        run_id,
+                        op: op_name.to_string(),
+                        src,
+                        dst,
+                        replaced,
+                    },
+                )?;
+            }
+            RunEvent::Done(r) => {
+                let meta = if r.outcome == RunOutcome::Done {
+                    r.dst.as_ref().and_then(|d| meta_of(&d.path))
+                } else {
+                    None
+                };
+                write_line(
+                    &writer2,
+                    &JournalLine::Done {
+                        run_id,
+                        op: op_name.to_string(),
+                        src: r.src.path.display_lossy(),
+                        dst: r.dst.as_ref().map(|d| d.path.display_lossy()),
+                        outcome: match r.outcome {
+                            RunOutcome::Done => "done",
+                            RunOutcome::Skipped => "skipped",
+                            RunOutcome::Failed => "failed",
+                        }
+                        .to_string(),
+                        error: r.error,
+                        size: meta.map(|m| m.0),
+                        mtime_ns: meta.and_then(|m| m.1),
+                        key: meta.and_then(|m| m.2),
+                    },
+                )?;
+            }
+            RunEvent::CreatedDir { path, key } => {
+                write_line(
+                    &writer2,
+                    &JournalLine::Dir {
+                        run_id,
+                        path: path.display_lossy(),
+                        key: key.map(|k| (k.a, k.b)),
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }));
+    Ok(engine.submit(JobSpec::RunPlan {
+        items,
+        sink: Some(sink),
+    }))
+}
+
+/// Append one journal line and fsync it: W2 requires the intent to be durable
+/// before the move, and a write failure must fail the run.
+/// One process-wide lock per journal path (M3).  Two runs sharing a journal
+/// must never interleave bytes inside a line, even though each `execute` has
+/// its own file handle.
+fn journal_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(m.entry(path.to_path_buf()).or_default())
+}
+
+struct JournalWriter {
+    file: Mutex<std::fs::File>,
+    line_lock: Arc<Mutex<()>>,
+}
+
+fn ensure_newline(writer: &JournalWriter) -> Result<(), FsError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let _line = writer.line_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = writer.file.lock().unwrap_or_else(|e| e.into_inner());
+    let len = f.metadata().map_err(|e| FsError::from_io(&e, None))?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    f.seek(SeekFrom::Start(len - 1))
+        .map_err(|e| FsError::from_io(&e, None))?;
+    let mut b = [0u8; 1];
+    f.read_exact(&mut b).map_err(|e| FsError::from_io(&e, None))?;
+    if b[0] != b'\n' {
+        f.seek(SeekFrom::End(0))
+            .map_err(|e| FsError::from_io(&e, None))?;
+        f.write_all(b"\n").map_err(|e| FsError::from_io(&e, None))?;
+        f.sync_data().map_err(|e| FsError::from_io(&e, None))?;
+    }
+    Ok(())
+}
+
+fn write_line(writer: &JournalWriter, line: &JournalLine) -> Result<(), FsError> {
+    // Serialize first, then emit the whole line with one write under the
+    // journal-wide lock; `to_writer` on an unbuffered File issued many small
+    // writes and let concurrent runs interleave.
+    let mut buf = serde_json::to_vec(line)
+        .map_err(|e| FsError::with_message(fs_types::FsErrorKind::Protocol(e.to_string()), "journal"))?;
+    buf.push(b'\n');
+    let _line = writer
+        .line_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut w = writer
+        .file
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    w.write_all(&buf).map_err(|e| FsError::from_io(&e, None))?;
+    w.sync_data().map_err(|e| FsError::from_io(&e, None))?;
+    Ok(())
+}
+
+type MetaTuple = (u64, Option<i64>, Option<(u64, u64)>);
+
+fn meta_of(path: &BPath) -> Option<MetaTuple> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.to_bytes();
+    let os = std::ffi::OsStr::from_bytes(&bytes);
+    let m = std::fs::metadata(std::path::Path::new(os)).ok()?;
+    use std::os::unix::fs::MetadataExt;
+    Some((
+        m.len(),
+        Some(m.mtime() * 1_000_000_000 + m.mtime_nsec()),
+        Some((m.dev(), m.ino())),
+    ))
+}
+
+fn local_location(path: &str) -> Result<Location, FsError> {
+    if path.is_empty() {
+        return Err(FsError::invalid_name("empty sort path"));
+    }
+    let p = BPath::parse_normalizing(path.as_bytes()).map_err(|e| {
+        FsError::invalid_name(format!("bad sort path {path:?}: {e}"))
+    })?;
+    if p.is_root() {
+        return Err(FsError::invalid_name("refusing the filesystem root"));
+    }
+    Ok(Location::new(RootSpec::Local, p))
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum JournalLine {
+    Start(RunHeader),
+    /// Written and fsynced before the filesystem operation.
+    Intent {
+        run_id: u64,
+        #[serde(default)]
+        op: String,
+        src: String,
+        dst: Option<String>,
+        #[serde(default)]
+        replaced: bool,
+    },
+    /// Written after the operation, with the resulting metadata.
+    Done {
+        run_id: u64,
+        #[serde(default)]
+        op: String,
+        src: String,
+        dst: Option<String>,
+        outcome: String,
+        error: Option<String>,
+        #[serde(default)]
+        size: Option<u64>,
+        #[serde(default)]
+        mtime_ns: Option<i64>,
+        #[serde(default)]
+        key: Option<(u64, u64)>,
+    },
+    /// A directory this run actually created (dev, ino recorded).
+    Dir {
+        run_id: u64,
+        path: String,
+        #[serde(default)]
+        key: Option<(u64, u64)>,
+    },
+    /// Marks one item as undone so a second undo is a no-op.
+    Undone {
+        run_id: u64,
+        src: String,
+        kind: String,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct UndoReport {
+    pub restored: usize,
+    pub deleted_copies: usize,
+    /// A copy whose destination no longer matches what the run wrote (D2):
+    /// it was edited, so undo refuses to delete it.
+    pub modified: usize,
+    pub failed: usize,
+    pub removed_dirs: usize,
+    /// Destinations this run overwrote on purpose (undo cannot restore the
+    /// previous file, and reports it).
+    pub lost_overwrites: usize,
+    /// Lines that could not be parsed (a torn write).  They are skipped; the
+    /// runs whose records are complete are still undone.
+    pub unparsable: usize,
+}
+
+struct IntentRec {
+    src: String,
+    dst: Option<String>,
+    op: String,
+    replaced: bool,
+}
+
+struct DoneRec {
+    outcome: String,
+    /// The destination actually written (H2), which may differ from the
+    /// planned name after a runtime rename.
+    dst: Option<String>,
+    size: Option<u64>,
+    mtime_ns: Option<i64>,
+    key: Option<(u64, u64)>,
+}
+
+/// Undo exactly one run.  Moves are restored through `move_node` (cross-volume
+/// safe), copies are deleted only on an exact metadata match, DELETE is refused,
+/// and every successful item records an `Undone` line so a second undo is a
+/// no-op.  Only directories this run created are removed, and only while they
+/// still have the recorded (dev, ino).
+pub fn undo(
+    journal: &Path,
+    backend: &dyn Backend,
+    cx: &OpCtx<'_>,
+    run_id: u64,
+) -> Result<UndoReport, FsError> {
+    let text = std::fs::read_to_string(journal).map_err(|e| FsError::from_io(&e, None))?;
+    let mut report = UndoReport::default();
+    let mut intents: Vec<IntentRec> = Vec::new();
+    let mut dones: HashMap<String, DoneRec> = HashMap::new();
+    let mut dirs: Vec<(String, Option<fs_types::FileKey>)> = Vec::new();
+    let mut undone: HashSet<String> = HashSet::new();
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let v = match serde_json::from_str::<JournalLine>(line) {
+            Ok(v) => v,
+            // NEW-2: a short write can tear any line.  Skip it and report it;
+            // other runs in this journal remain undoable.
+            Err(_) => {
+                let _ = idx;
+                report.unparsable += 1;
+                continue;
+            }
+        };
+        match v {
+            JournalLine::Start(_) => {}
+            JournalLine::Intent {
+                run_id: r,
+                op,
+                src,
+                dst,
+                replaced,
+            } if r == run_id => {
+                // The last intent for a source carries the resolved target.
+                let rec = IntentRec { src, dst, op, replaced };
+                if let Some(pos) = intents.iter().position(|x| x.src == rec.src) {
+                    intents[pos] = rec;
+                } else {
+                    intents.push(rec);
+                }
+            }
+            JournalLine::Done {
+                run_id: r,
+                op,
+                src,
+                dst,
+                outcome,
+                size,
+                mtime_ns,
+                key,
+                ..
+            } if r == run_id => {
+                // A torn Intent is reconstructed from a complete Done line,
+                // so the run is still undone as far as its Done lines prove.
+                if outcome == "done" && !intents.iter().any(|x| x.src == src) {
+                    intents.push(IntentRec {
+                        src: src.clone(),
+                        dst: dst.clone(),
+                        op,
+                        replaced: false,
+                    });
+                }
+                dones.insert(
+                    src,
+                    DoneRec { outcome, dst, size, mtime_ns, key },
+                );
+            }
+            JournalLine::Dir { run_id: r, path, key } if r == run_id => {
+                dirs.push((path, key.map(|(a, b)| fs_types::FileKey::new(a, b))));
+            }
+            JournalLine::Undone { run_id: r, src, .. } if r == run_id => {
+                undone.insert(src);
+            }
+            _ => {}
+        }
+    }
+    let writer = OpenOptions::new()
+        .append(true)
+        .open(journal)
+        .map_err(|e| FsError::from_io(&e, None))?;
+    let writer = Arc::new(JournalWriter {
+        file: Mutex::new(writer),
+        line_lock: journal_lock(journal),
+    });
+
+    for it in intents.iter().rev() {
+        if undone.contains(&it.src) {
+            continue;
+        }
+        if it.op == "delete" {
+            // The design makes DELETE permanent; undo refuses it.
+            report.failed += 1;
+            continue;
+        }
+        let done = dones.get(&it.src);
+        // H2: the done line records the destination actually written; the
+        // intent is only a fallback for a run that died mid-operation.
+        let Some(dst) = done.and_then(|d| d.dst.as_ref()).or(it.dst.as_ref()) else {
+            report.failed += 1;
+            continue;
+        };
+        let Ok(src_b) = BPath::parse_normalizing(it.src.as_bytes()) else {
+            report.failed += 1;
+            continue;
+        };
+        let Ok(dst_b) = BPath::parse_normalizing(dst.as_bytes()) else {
+            report.failed += 1;
+            continue;
+        };
+        if src_b.is_root() || dst_b.is_root() {
+            report.failed += 1;
+            continue;
+        }
+        let completed = match done {
+            Some(d) => d.outcome == "done",
+            None => {
+                // Intent-only: the process died between the rename and the
+                // done line.  Ask the filesystem where the file is.
+                let src_exists = backend.stat(&src_b, false, cx).is_ok();
+                let dst_exists = backend.stat(&dst_b, false, cx).is_ok();
+                !src_exists && dst_exists
+            }
+        };
+        if !completed {
+            continue;
+        }
+        if it.replaced {
+            report.lost_overwrites += 1;
+        }
+        let src_exists = backend.stat(&src_b, false, cx).is_ok();
+        let dst_exists = backend.stat(&dst_b, false, cx).is_ok();
+        if !dst_exists {
+            if src_exists {
+                write_line(
+                    &writer,
+                    &JournalLine::Undone {
+                        run_id,
+                        src: it.src.clone(),
+                        kind: it.op.clone(),
+                    },
+                )?;
+            } else {
+                report.failed += 1;
+            }
+            continue;
+        }
+        // H2: never move a file that is not the one this run wrote.  The done
+        // line's key/size is the identity check; a mismatch means the user
+        // replaced or edited it, so undo refuses instead of moving the wrong
+        // file back into the source folder.
+        if it.op != "copy" {
+            if let Some(d) = done {
+                if d.outcome == "done" {
+                    let cur = backend.stat(&dst_b, false, cx).ok();
+                    let same = match (cur, d.size, d.key) {
+                        (Some(st), Some(size), Some((ka, kb))) => {
+                            st.size == size && st.key == Some(fs_types::FileKey::new(ka, kb))
+                        }
+                        (Some(st), Some(size), None) => {
+                            st.size == size
+                                && (d.mtime_ns.is_none() || st.mtime_ns == d.mtime_ns)
+                        }
+                        _ => false,
+                    };
+                    if !same {
+                        report.modified += 1;
+                        report.failed += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if it.op == "copy" {
+            // D2: delete the copy only if it is still exactly what we wrote.
+            let want = done.and_then(|d| match (d.size, d.key) {
+                (Some(size), Some(key)) => Some((size, d.mtime_ns, key)),
+                _ => None,
+            });
+            let matches = match (want, backend.stat(&dst_b, false, cx).ok()) {
+                (Some((size, mtime, (ka, kb))), Some(st)) => {
+                    st.size == size
+                        && st.mtime_ns == mtime
+                        && st.key == Some(fs_types::FileKey::new(ka, kb))
+                }
+                _ => false,
+            };
+            if !matches {
+                report.modified += 1;
+                report.failed += 1;
+                continue;
+            }
+            match backend.remove(&dst_b, false, cx) {
+                Ok(()) => {
+                    report.deleted_copies += 1;
+                    write_line(
+                        &writer,
+                        &JournalLine::Undone {
+                            run_id,
+                            src: it.src.clone(),
+                            kind: it.op.clone(),
+                        },
+                    )?;
+                }
+                Err(_) => report.failed += 1,
+            }
+            continue;
+        }
+        // Move: restore through move_node so an EXDEV sort still undoes.
+        if src_exists {
+            // The original slot is occupied; never overwrite it.
+            report.failed += 1;
+            continue;
+        }
+        if let Some(parent) = src_b.parent() {
+            if backend.stat(&parent, false, cx).is_err() {
+                let _ = backend.mkdir(&parent, None, cx);
+            }
+        }
+        let opts = fs_backend::CopyOpts {
+            preserve: fs_backend::Preserve::Basic,
+            replace: false,
+            fsync: true,
+            follow_links: false,
+            atomic_replace: true,
+        };
+        let token = CancelToken::new();
+        let ucx = OpCtx::new(&token);
+        let mut prog = |_: u64| {};
+        match fs_backend::move_node(backend, &dst_b, backend, &src_b, &opts, &ucx, &mut prog) {
+            Ok(_) => {
+                report.restored += 1;
+                write_line(
+                    &writer,
+                    &JournalLine::Undone {
+                        run_id,
+                        src: it.src.clone(),
+                        kind: it.op.clone(),
+                    },
+                )?;
+            }
+            Err(_) => report.failed += 1,
+        }
+    }
+
+    dirs.sort_by_key(|(d, _)| std::cmp::Reverse(d.len()));
+    for (d, key) in dirs {
+        let Ok(p) = BPath::parse_normalizing(d.as_bytes()) else {
+            continue;
+        };
+        if p.is_root() {
+            continue;
+        }
+        let token = CancelToken::new();
+        let ucx = OpCtx::new(&token);
+        if backend.remove_dir_checked(&p, key, &ucx).is_ok() {
+            report.removed_dirs += 1;
+        }
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Sort on arrival (7.6)
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    last_event: SystemTime,
+    first_stat: Option<(u64, Option<i64>, Option<fs_types::FileKey>, SystemTime)>,
+}
+
+#[derive(Debug)]
+pub struct ArrivalTracker {
+    pub quiet: Duration,
+    pub settle: Duration,
+    pub allow_empty: bool,
+    candidates: HashMap<String, Candidate>,
+    pub suppressed: HashSet<String>,
+}
+
+impl ArrivalTracker {
+    pub fn new(quiet: Duration, settle: Duration) -> Self {
+        ArrivalTracker {
+            quiet,
+            settle,
+            allow_empty: false,
+            candidates: HashMap::new(),
+            suppressed: HashSet::new(),
+        }
+    }
+
+    pub fn on_change(&mut self, path: &str, now: SystemTime) -> bool {
+        if self.suppressed.contains(path) || is_incomplete_name(path.rsplit('/').next().unwrap_or(path)) {
+            return false;
+        }
+        self.candidates
+            .insert(path.to_string(), Candidate { last_event: now, first_stat: None });
+        true
+    }
+
+    /// Paths whose quiet period has elapsed and are ready for the settle check.
+    pub fn due(&self, now: SystemTime) -> Vec<String> {
+        self.candidates
+            .iter()
+            .filter(|(_, c)| {
+                now.duration_since(c.last_event)
+                    .map(|d| d >= self.quiet)
+                    .unwrap_or(false)
+            })
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    /// Feed two identical stat reads at least `settle` apart.  Returns true
+    /// once the file is complete.
+    pub fn confirm(
+        &mut self,
+        path: &str,
+        now: SystemTime,
+        size: u64,
+        mtime_ns: Option<i64>,
+        key: Option<fs_types::FileKey>,
+    ) -> bool {
+        if size == 0 && !self.allow_empty {
+            return false;
+        }
+        let Some(c) = self.candidates.get_mut(path) else {
+            return false;
+        };
+        match c.first_stat {
+            None => {
+                c.first_stat = Some((size, mtime_ns, key, now));
+                false
+            }
+            Some((s, m, k, at)) => {
+                let same = s == size && m == mtime_ns && k == key;
+                let elapsed = now.duration_since(at).map(|d| d >= self.settle).unwrap_or(false);
+                if same && elapsed {
+                    self.candidates.remove(path);
+                    true
+                } else if !same {
+                    c.first_stat = Some((size, mtime_ns, key, now));
+                    false
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn overflow(&mut self) {
+        self.candidates.clear();
+    }
+
+    pub fn suppress(&mut self, path: &str) {
+        self.suppressed.insert(path.to_string());
+    }
+
+    pub fn clear_suppressed(&mut self) {
+        self.suppressed.clear();
+    }
+}
+
+/// Test-only helper: run the tracker over a real fs-local watcher until one
+/// file settles, then return it.
+pub fn watch_one_for_test(
+    dir: &Path,
+    quiet: Duration,
+    settle: Duration,
+    timeout: Duration,
+) -> Option<PathBuf> {
+    let backend = fs_local::LocalBackend::new();
+    let bp = BPath::parse_normalizing(dir.as_os_str().as_encoded_bytes()).ok()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let guard = backend
+        .watch(
+            &bp,
+            Box::new(move |diff| {
+                for e in diff.added.iter().chain(diff.changed.iter()) {
+                    let _ = tx.send(e.name.clone());
+                }
+            }),
+        )
+        .ok()?;
+    let start = std::time::Instant::now();
+    let mut tracker = ArrivalTracker::new(quiet, settle);
+    while start.elapsed() < timeout {
+        if let Ok(name) = rx.recv_timeout(Duration::from_millis(100)) {
+            let path = dir.join(String::from_utf8_lossy(&name).to_string());
+            let ps = path.to_string_lossy().into_owned();
+            tracker.on_change(&ps, SystemTime::now());
+            std::thread::sleep(quiet);
+            let meta = std::fs::metadata(&path).ok()?;
+            let a = (meta.len(), meta.mtime_ns(), meta.ino_key());
+            let ok1 = tracker.confirm(&ps, SystemTime::now(), a.0, a.1, a.2);
+            std::thread::sleep(settle);
+            let meta = std::fs::metadata(&path).ok()?;
+            let b = (meta.len(), meta.mtime_ns(), meta.ino_key());
+            let ok2 = tracker.confirm(&ps, SystemTime::now(), b.0, b.1, b.2);
+            if ok1 || ok2 {
+                drop(guard);
+                return Some(path);
+            }
+        }
+    }
+    drop(guard);
+    None
+}
+
+trait MetaExt {
+    fn mtime_ns(&self) -> Option<i64>;
+    fn ino_key(&self) -> Option<fs_types::FileKey>;
+}
+impl MetaExt for std::fs::Metadata {
+    fn mtime_ns(&self) -> Option<i64> {
+        use std::os::unix::fs::MetadataExt;
+        Some(self.mtime() * 1_000_000_000 + self.mtime_nsec())
+    }
+    fn ino_key(&self) -> Option<fs_types::FileKey> {
+        use std::os::unix::fs::MetadataExt;
+        Some(fs_types::FileKey::new(self.dev(), self.ino()))
+    }
+}
+
+/// Collect files under a rule's sources (deterministic order).
+pub fn list_rule_files(
+    backend: &dyn Backend,
+    rule: &SortRule,
+    now: SystemTime,
+    cx: &OpCtx<'_>,
+) -> Result<Vec<ListedFile>, FsError> {
+    let mut out = Vec::new();
+    for src in &rule.sources {
+        let root = BPath::parse_normalizing(src.path.as_bytes())?;
+        let st = backend.stat(&root, false, cx)?;
+        // D6: never follow a symlinked directory, and track visited
+        // (dev, ino) so a bind-mount or link loop cannot multiply the walk.
+        let mut seen: HashSet<(u64, u64)> = HashSet::new();
+        if let Some(k) = st.key {
+            seen.insert((k.a, k.b));
+        }
+        let mut stack = vec![(root.clone(), 0usize, String::new())];
+        while let Some((dir, depth, rel)) = stack.pop() {
+            cx.check()?;
+            let mut entries = Vec::new();
+            backend.list(&dir, cx, &mut |e| {
+                entries.push(e);
+                std::ops::ControlFlow::Continue(())
+            })?;
+            for e in entries {
+                let child = dir.join(&e.name)?;
+                let name = String::from_utf8_lossy(&e.name).into_owned();
+                let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+                match e.stat.kind {
+                    fs_types::FileKind::Dir => {
+                        if !src.recursive || depth + 1 >= src.max_depth as usize {
+                            continue;
+                        }
+                        if let Some(k) = e.stat.key {
+                            if !seen.insert((k.a, k.b)) {
+                                continue;
+                            }
+                        }
+                        stack.push((child, depth + 1, child_rel));
+                    }
+                    fs_types::FileKind::File => {
+                        // W6: hidden if any component below the source is a
+                        // dot entry (.thumbnails, .trashed, …).
+                        let hidden = child_rel
+                            .split('/')
+                            .any(|c| c.starts_with('.') && c.len() > 1);
+                        out.push(ListedFile {
+                            path: child.display_lossy(),
+                            rel_path: child_rel,
+                            size: e.stat.size,
+                            mtime: e
+                                .stat
+                                .mtime_ns
+                                .and_then(|ns| SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(ns.max(0) as u64)))
+                                .unwrap_or(now),
+                            mtime_ns: e.stat.mtime_ns,
+                            hidden,
+                            key: e.stat.key,
+                        });
+                    }
+                    // Symlinked files and specials are not sorted implicitly.
+                    _ => {}
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// Destination view backed by the real filesystem (used by `watch_rule`).
+pub struct DiskDestView;
+
+impl DestView for DiskDestView {
+    fn exists(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+}
+
+/// A production sort-on-arrival wrapper: watches every source root, waits for
+/// a file to settle, then plans and executes one run for it.  The returned
+/// guard stops the watcher when dropped.
+pub struct RuleWatcher {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RuleWatcher {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+pub fn watch_rule(
+    engine: JobEngine,
+    rule: SortRule,
+    journal: PathBuf,
+) -> Result<RuleWatcher, FsError> {
+    let backend = fs_local::LocalBackend::new();
+    let (tx, rx) = std::sync::mpsc::channel::<(
+        String,
+        Vec<u8>,
+        u64,
+        Option<i64>,
+        Option<fs_types::FileKey>,
+    )>();
+    let mut guards: Vec<Box<dyn fs_backend::WatchGuard>> = Vec::new();
+    for src in &rule.sources {
+        let root = BPath::parse_normalizing(src.path.as_bytes())?;
+        let dir = src.path.trim_end_matches('/').to_string();
+        let tx = tx.clone();
+        let guard = backend.watch(
+            &root,
+            Box::new(move |diff| {
+                for e in diff.added.iter().chain(diff.changed.iter()) {
+                    let _ = tx.send((
+                        dir.clone(),
+                        e.name.clone(),
+                        e.stat.size,
+                        e.stat.mtime_ns,
+                        e.stat.key,
+                    ));
+                }
+            }),
+        )?;
+        guards.push(guard);
+    }
+    drop(tx);
+    let already = rule.triggers.on_arrival.clone().unwrap_or(ArrivalCfg {
+        quiet_ms: 2000,
+        settle_checks: 2,
+    });
+    let quiet = Duration::from_millis(already.quiet_ms as u64);
+    let settle = Duration::from_millis((already.quiet_ms / 2).max(50) as u64);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    let join = std::thread::Builder::new()
+        .name("blazer-sort-watch".into())
+        .spawn(move || {
+            let _guards = guards;
+            let mut tracker = ArrivalTracker::new(quiet, settle);
+            // NEW-7: content identity of the last sorted version.  A chmod
+            // changes the watcher fingerprint but not size/mtime/key, so it
+            // must not trigger another copy.
+            let mut last: std::collections::HashMap<String, LastIdent> =
+                std::collections::HashMap::new();
+            let skip_identical = matches!(rule.conflict, ConflictPolicy::SkipIfIdentical);
+            let mut run_id = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(1);
+            while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                match rx.recv_timeout(Duration::from_millis(150)) {
+                    Ok((dir, name, size, mtime_ns, key)) => {
+                        let path = format!(
+                            "{}/{}",
+                            dir.trim_end_matches('/'),
+                            String::from_utf8_lossy(&name)
+                        );
+                        let ident = (size, mtime_ns, key.map(|k| (k.a, k.b)), None);
+                        if last.get(&path) == Some(&ident) {
+                            // Only mode/ctime changed: no new content.
+                            continue;
+                        }
+                        if skip_identical {
+                            if let Some((s, m, _, prev)) = last.get(&path) {
+                                if *s == size && *m == mtime_ns {
+                                    if let (Some(a), Some(b)) = (file_hash(&path), *prev) {
+                                        if a == b {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        tracker.on_change(&path, SystemTime::now());
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                for path in tracker.due(SystemTime::now()) {
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let (size, mtime_ns, key) = (meta.len(), meta.mtime_ns(), meta.ino_key());
+                    let mut meta2 = meta;
+                    let confirmed = tracker.confirm(&path, SystemTime::now(), size, mtime_ns, key)
+                        || {
+                            std::thread::sleep(settle);
+                            match std::fs::metadata(&path) {
+                                Ok(m) => {
+                                    let ok = tracker.confirm(
+                                        &path,
+                                        SystemTime::now(),
+                                        m.len(),
+                                        m.mtime_ns(),
+                                        m.ino_key(),
+                                    );
+                                    meta2 = m;
+                                    ok
+                                }
+                                Err(_) => false,
+                            }
+                        };
+                    if !confirmed {
+                        continue;
+                    }
+                    let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                    let mtime = meta2
+                        .mtime_ns()
+                        .and_then(|ns| {
+                            SystemTime::UNIX_EPOCH
+                                .checked_add(Duration::from_nanos(ns.max(0) as u64))
+                        })
+                        .unwrap_or_else(SystemTime::now);
+                    let listing = vec![ListedFile {
+                        path: path.clone(),
+                        rel_path: name.clone(),
+                        size: meta2.len(),
+                        mtime,
+                        mtime_ns: meta2.mtime_ns(),
+                        hidden: name.starts_with('.'),
+                        key: meta2.ino_key(),
+                    }];
+                    let Ok(p) = plan(&rule, &listing, &DiskDestView, SystemTime::now()) else {
+                        continue;
+                    };
+                    if p.items.is_empty() {
+                        continue;
+                    }
+                    run_id += 1;
+                    if execute(&engine, &rule, &p, &journal, run_id).is_ok() {
+                        last.insert(
+                            path.clone(),
+                            (
+                                meta2.len(),
+                                meta2.mtime_ns(),
+                                meta2.ino_key().map(|k| (k.a, k.b)),
+                                if skip_identical { file_hash(&path) } else { None },
+                            ),
+                        );
+                    }
+                }
+            }
+        })
+        .map_err(|e| FsError::with_message(fs_types::FsErrorKind::Internal, e.to_string()))?;
+    Ok(RuleWatcher { stop, join: Some(join) })
+}
+
+type LastIdent = (u64, Option<i64>, Option<(u64, u64)>, Option<[u8; 32]>);
+
+fn file_hash(path: &str) -> Option<[u8; 32]> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+/// Build a registry with the local backend (convenience for callers/tests).
+pub fn local_registry() -> Registry {
+    let reg = Registry::new();
+    reg.register(
+        RootSpec::Local,
+        Arc::new(fs_local::LocalBackend::new()),
+    );
+    reg
+}

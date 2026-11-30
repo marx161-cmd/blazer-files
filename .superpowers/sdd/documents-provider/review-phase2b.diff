@@ -1,0 +1,984 @@
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2b/android/app/src/main/java/dev/blazer/files/logic/TreeBuilder.kt ./android/app/src/main/java/dev/blazer/files/logic/TreeBuilder.kt
+--- /tmp/opencode/snap-phase2b/android/app/src/main/java/dev/blazer/files/logic/TreeBuilder.kt	2026-11-27 21:33:57.386896750 +0100
++++ ./android/app/src/main/java/dev/blazer/files/logic/TreeBuilder.kt	2026-11-30 02:07:02.125619868 +0100
+@@ -41,6 +41,36 @@
+         return Result(out, truncated)
+     }
+ 
++    /**
++     * The directories a pane must have listed for [to] to appear as a row of
++     * [from], in order and inclusive of both ends; empty when [to] is not
++     * [from] or below it.
++     *
++     * [build] walks only into directories whose listing is loaded, and it stops
++     * at the first one that is not.  Navigating straight to a deep path (a
++     * picker's `EXTRA_INITIAL_URI`, a saved folder) therefore used to list only
++     * the target — and expand only the root rows above it — and show those root
++     * rows with nothing inside them: the directories between the two ends were
++     * never listed.
++     */
++    fun chain(from: PathBytes, to: PathBytes): List<PathBytes> {
++        if (!to.startsWith(from)) return emptyList()
++        val up = ArrayList<PathBytes>(8)
++        var p: PathBytes? = to
++        while (p != null) {
++            up.add(p)
++            if (p == from) {
++                up.reverse()
++                return up
++            }
++            // A path deeper than the row cap cannot be shown in a tree anyway.
++            if (up.size > MAX_DEPTH * 2) return emptyList()
++            p = p.parent
++        }
++        // Walked past the filesystem root without meeting `from`.
++        return emptyList()
++    }
++
+     /** @return true when the row cap stopped the walk */
+     private fun append(
+         dir: PathBytes,
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2b/android/app/src/main/java/dev/blazer/files/picker/PickActivity.kt ./android/app/src/main/java/dev/blazer/files/picker/PickActivity.kt
+--- /tmp/opencode/snap-phase2b/android/app/src/main/java/dev/blazer/files/picker/PickActivity.kt	2026-11-27 22:38:22.976358508 +0100
++++ ./android/app/src/main/java/dev/blazer/files/picker/PickActivity.kt	2026-11-30 01:37:58.102621840 +0100
+@@ -14,6 +14,8 @@
+ import dev.blazer.files.host.HostRegistry
+ import dev.blazer.files.host.HostSource
+ import dev.blazer.files.logic.PathBytes
++import dev.blazer.files.logic.PathRules
++import dev.blazer.files.provider.DocUri
+ import dev.blazer.files.ui.PaneActivity
+ import dev.blazer.files.ui.PaneFragment
+ import dev.blazer.files.ui.Row
+@@ -22,9 +24,12 @@
+  * The picker face of the `system` flavor.
+  *
+  * Contract from study 04 §2: the four actions with their extras, the result
+- * shapes and the grants.  Only real documents of the primary shared volume (via
+- * the stock ExternalStorageProvider) or of another app's provider are returned;
+- * a directory is never a document result.
++ * shapes and the grants.  The primary shared volume keeps returning stock
++ * `externalstorage` URIs (grants other apps already persisted stay valid);
++ * every other published root — Termux home, `/`, `/data/local/tmp` — is handed
++ * out as our own provider (`${applicationId}.doc`, see [DocUri]) since phase
++ * 2b.  A host tree keeps its own provider's URI and a directory is never a
++ * document result.
+  */
+ open class PickActivity : PaneActivity() {
+ 
+@@ -35,6 +40,13 @@
+     private var parsed = false
+     private var startPathComputed: String? = null
+ 
++    /**
++     * The Core location kind of the initial folder when the caller named it
++     * through one of our docIds (`termux:`, `tmp:`, `root:` are uid-0 paths the
++     * app itself cannot read), else -1 (no opinion).
++     */
++    private var initialKind: Int = -1
++
+     override fun isPicker(): Boolean = true
+ 
+     override fun pickerAllowsNewFolder(): Boolean = mode == MODE_TREE
+@@ -93,6 +105,14 @@
+             if (LocalDoc.isPrivateAppPath(this, path)) return default
+             return path
+         }
++        if (authority == DocUri.authority(packageName)) {
++            // Our own provider: the codec behind pathOf fails closed on an
++            // unknown root, bad base64 and `.`/`..` (review S2).
++            val (kind, path) = pathOfOurDocumentId(docId) ?: return default
++            if (LocalDoc.isPrivateAppPath(this, path)) return default
++            initialKind = kind
++            return path
++        }
+         // A provider tree: navigate to the matching host root without querying
+         // providers on the main thread (review N3).
+         for (ref in HostRegistry.cachedRoots()) {
+@@ -101,6 +121,24 @@
+         return default
+     }
+ 
++    /**
++     * The absolute path one of our docIds names and the kind to read it with,
++     * or null.
++     *
++     * A path whose bytes are not valid UTF-8 is refused here rather than
++     * navigated to: [PaneFragment.goTo] takes a String and re-encodes it as
++     * UTF-8, so the pane would land on the U+FFFD look-alike instead of the
++     * file the caller meant.
++     */
++    private fun pathOfOurDocumentId(docId: String): Pair<Int, String>? {
++        val decoded = DocUri.pathOf(docId) ?: return null
++        val bytes = decoded.second
++        val text = String(bytes, Charsets.UTF_8)
++        if (!text.toByteArray(Charsets.UTF_8).contentEquals(bytes)) return null
++        val path = PathRules.canonicalize(text) ?: return null
++        return decoded.first to path
++    }
++
+     override fun setupPicker() {
+         val title = intent?.getStringExtra(DocumentsContract.EXTRA_PROMPT)
+         supportActionBar?.title = if (!title.isNullOrEmpty()) {
+@@ -142,15 +180,20 @@
+             }
+ 
+             override fun enabled(row: Row): Boolean {
+-                if (row.isDir()) return true
++                // A root row is a folder (a place), never a document: it stays
++                // enabled and legible so the picker can be navigated through it.
++                if (row.isRootRow || row.isDir()) return true
+                 val mime = mimeOf(row)
+                 return MimeMatch.matchesAny(mimeFilters, mime)
+             }
+         }
+         panes().forEach { it.pickHandler = pickHandler }
+-        // No uid-0 rows in a picker: an app that opened us must never be able
+-        // to obtain a grant on a root path.
+-        panes().forEach { it.hideRootRows() }
++        // Root rows stay: phase 2b exists so a picker can reach Termux home,
++        // `/` and `/data/local/tmp` (full parity, user decision), and each of
++        // those is returned through our own provider.  Network places are still
++        // hidden — they have no provider root.  The private-path guard in
++        // resolveUri still refuses this app's own data dir.
++        panes().forEach { it.hideNetRows() }
+         // Stock hides documents that do not match the requested types (N5);
+         // directories stay so the user can navigate.
+         val filter: ((Row) -> Boolean)? = if (mode == MODE_TREE) {
+@@ -162,7 +205,11 @@
+ 
+         val start = initialPath()
+         if (start != PaneFragment.DEFAULT_DIR) {
+-            activeFragment().goTo(start)
++            // The pane views may not exist yet (this runs during onCreate):
++            // startAt takes the folder now, or as the first listing's folder,
++            // and the kind with it (`termux:`/`tmp:`/`root:` need uid 0).
++            val target = PathBytes.of(start)
++            panes().forEach { it.startAt(target, initialKind) }
+         }
+         if (mode == MODE_OPEN || mode == MODE_GET) {
+             val query = intent?.getCharSequenceExtra(Intent.EXTRA_CONTENT_QUERY)?.toString()
+@@ -199,8 +246,20 @@
+ 
+     /** Null when the folder may be granted, else the reason. */
+     private fun treeBlockedFor(path: PathBytes): String? {
+-        if (path.display.startsWith(HostRegistry.PREFIX)) return getString(R.string.picker_blocked)
+-        if (LocalDoc.treeBlocked(this, path.display)) return getString(R.string.picker_blocked)
++        val display = path.display
++        if (display.startsWith(HostRegistry.PREFIX)) return getString(R.string.picker_blocked)
++        if (DocUri.isPrimary(path.bytes)) {
++            // The shared volume keeps stock's rules: the volume root, Download
++            // itself, Android itself, Android/data|obb|sandbox, and the stock
++            // provider's own FLAG_DIR_BLOCKS_OPEN_DOCUMENT_TREE (review W6).
++            if (LocalDoc.treeBlocked(this, display)) return getString(R.string.picker_blocked)
++        } else if (DocUri.treeDocumentIdFor(Core.KIND_LOCAL, path.bytes) == null) {
++            // Outside the shared volume a grant goes through our own provider
++            // (phase 2b): Termux home, `/` and `/data/local/tmp` are intended
++            // (full parity, user decision).  Whatever the codec does not cover
++            // is still refused.
++            return getString(R.string.picker_blocked)
++        }
+         if (activeFragment().currentError() != null) return getString(R.string.picker_blocked)
+         return null
+     }
+@@ -243,7 +302,7 @@
+         if (uris.isEmpty()) {
+             toast(
+                 if (mode == MODE_TREE) getString(R.string.picker_blocked)
+-                else "Only files on the shared volume can be returned yet"
++                else "This file cannot be returned as a document"
+             )
+             return
+         }
+@@ -275,7 +334,14 @@
+         if (display.startsWith(HostRegistry.PREFIX)) {
+             return HostSource.uriFor(HostRegistry.treeOf(display), display)
+         }
+-        return LocalDoc.documentUri(display)
++        // The shared volume keeps the stock ExternalStorageProvider's URIs, so
++        // grants other apps already persisted stay valid.
++        if (DocUri.isPrimary(path.bytes)) return LocalDoc.documentUri(display)
++        // Everything else is ours: a null here means the path is outside every
++        // published root, and the caller is told instead of getting a URI that
++        // would fail on open.
++        val docId = DocUri.documentIdFor(Core.KIND_LOCAL, path.bytes) ?: return null
++        return DocumentsContract.buildDocumentUri(DocUri.authority(packageName), docId)
+     }
+ 
+     // ------------------------------------------------------------------
+@@ -288,7 +354,13 @@
+             toast(reason)
+             return
+         }
+-        val uri = LocalDoc.treeUri(path.display)
++        val uri = if (DocUri.isPrimary(path.bytes)) {
++            LocalDoc.treeUri(path.display)
++        } else {
++            DocUri.treeDocumentIdFor(Core.KIND_LOCAL, path.bytes)?.let {
++                DocumentsContract.buildTreeDocumentUri(DocUri.authority(packageName), it)
++            }
++        }
+         if (uri == null) {
+             toast(getString(R.string.picker_blocked))
+             return
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2b/android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt ./android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt
+--- /tmp/opencode/snap-phase2b/android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt	2026-11-30 00:53:16.442814869 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt	2026-11-30 01:29:17.785431575 +0100
+@@ -496,13 +496,15 @@
+     // ----------------------------------------------------------------- column
+ 
+     private fun addDocumentRow(cursor: MatrixCursor, doc: DocIds.Doc, file: File) {
++        // Named arguments: `mtimeMs` and `size` are both `Long?`, and a
++        // positional swap would compile and silently mis-fill two columns.
+         addRow(
+-            cursor,
+-            doc,
+-            DocIds.displayName(doc),
+-            mimeOf(file),
+-            if (file.isDirectory) null else file.length(),
+-            file.lastModified(),
++            cursor = cursor,
++            doc = doc,
++            displayName = DocIds.displayName(doc),
++            mime = mimeOf(file),
++            mtimeMs = file.lastModified(),
++            size = if (file.isDirectory) null else file.length(),
+         )
+     }
+ 
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2b/android/app/src/main/java/dev/blazer/files/provider/DocUri.kt ./android/app/src/main/java/dev/blazer/files/provider/DocUri.kt
+--- /tmp/opencode/snap-phase2b/android/app/src/main/java/dev/blazer/files/provider/DocUri.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/DocUri.kt	2026-11-30 01:28:27.743682456 +0100
+@@ -0,0 +1,167 @@
++package dev.blazer.files.provider
++
++import dev.blazer.files.host.HostRegistry
++import dev.blazer.files.logic.PathRules
++
++/**
++ * The picker side of our own DocumentsProvider (plan
++ * `2026-11-29-documents-provider`, phase 2b).
++ *
++ * `PickActivity` used to hand out `com.android.externalstorage.documents` URIs
++ * only, so nothing outside `/storage/emulated/0` could be returned to a caller.
++ * This maps a picker path to a document id of [DocIds] (the provider's own
++ * codec) and back, so the picker can build
++ * `content://<applicationId>.doc/document/<docId>` for every published root.
++ *
++ * Pure Kotlin on purpose: no Android type is touched, so the host test pins the
++ * mapping without Robolectric.  The provider's trust boundary stays in
++ * [DocIds]; this file only decides *which* root a path belongs to.
++ *
++ * The primary shared volume is deliberately **not** mapped here: the picker
++ * keeps returning `externalstorage` URIs for it ([isPrimary]), because grants
++ * taken with those URIs are already persisted by other apps.
++ */
++object DocUri {
++
++    // Core's location kinds, duplicated as `const` so this file has no Android
++    // imports (Core owns a Looper and cannot be initialised on the host).
++    // `DocUriTest` pins both numbers against `Core.KIND_LOCAL`/`Core.KIND_ROOT`.
++    const val KIND_LOCAL = 0
++    const val KIND_ROOT = 2
++
++    private const val SLASH: Byte = '/'.code.toByte()
++
++    private val PRIMARY = "/storage/emulated/0".toByteArray(Charsets.UTF_8)
++
++    /**
++     * The picker's pseudo-tree for SAF/`content://` sources (`/__host/<id>/…`).
++     * It is not a filesystem path, so a mapping to `root:` would name a file
++     * that cannot exist.  The picker resolves those through their own provider
++     * before asking this file; this is the second belt.
++     */
++    private val HOST = HostRegistry.PREFIX.trimEnd('/').toByteArray(Charsets.UTF_8)
++
++    /** The authority of our DocumentsProvider, as the manifest declares it. */
++    fun authority(applicationId: String): String = "$applicationId.doc"
++
++    /**
++     * The document id a document URI of ours carries for [path], or `null`
++     * when the path is not ours (a host tree, a network place, a relative or
++     * escaping path, or one outside every published root).
++     *
++     * [kind] is a `Core` location kind: only [KIND_LOCAL] and [KIND_ROOT]
++     * carry paths that the provider serves.
++     */
++    fun documentIdFor(kind: Int, path: ByteArray): String? {
++        if (kind != KIND_LOCAL && kind != KIND_ROOT) return null
++        // Same canonicalisation the pane and the provider use: rejects a
++        // relative path, a `.`/`..` segment and a NUL, and collapses `//`.
++        val canonical = PathRules.canonicalizeBytes(path) ?: return null
++        if (isHostPath(canonical)) return null
++        val root = longestRoot(canonical) ?: return null
++        val rootPath = root.path ?: return null
++        val rel = relativeTo(rootPath.toByteArray(Charsets.UTF_8), canonical) ?: return null
++        return try {
++            DocIds.encodePath(root.id, rel)
++        } catch (e: IllegalArgumentException) {
++            // A relative path the codec refuses cannot be published.
++            null
++        }
++    }
++
++    /**
++     * The document id for a tree grant of [path].  The provider publishes the
++     * same id form for a directory as for a file, so this is [documentIdFor]
++     * — kept separate because the two answers may diverge (a tree may later
++     * need its own grant shape).
++     */
++    fun treeDocumentIdFor(kind: Int, path: ByteArray): String? = documentIdFor(kind, path)
++
++    /**
++     * `(kind, absolute path bytes)` for one of our document ids, or `null` for
++     * an id we do not publish (`comrade`, `apps` — it has no single path —
++     * an unknown root, or a malformed id).
++     *
++     * Used for `EXTRA_INITIAL_URI`, which is untrusted: [DocIds.decode] is the
++     * gate, and it fails closed on a `..`/`.` segment and on bad base64.
++     */
++    fun pathOf(documentId: String): Pair<Int, ByteArray>? {
++        val doc = DocIds.decode(documentId).getOrNull() ?: return null
++        if (doc.pkg != null) return null
++        val root = DocIds.root(doc.rootId) ?: return null
++        val kind = when (root.kind) {
++            DocIds.Kind.LOCAL -> KIND_LOCAL
++            DocIds.Kind.SYSTEM_ROOT -> KIND_ROOT
++            // `apps` has no single filesystem path; `comrade` is not published.
++            DocIds.Kind.SYNTHETIC, DocIds.Kind.NETWORK -> return null
++        }
++        val base = (root.path ?: return null).toByteArray(Charsets.UTF_8)
++        return kind to join(base, doc.rel)
++    }
++
++    /**
++     * True for `/storage/emulated/0` and below, segment-aware (`/storage/emulated/0x`
++     * and `/storage/emulated/1/x` are not the primary volume).  Those paths keep
++     * returning `externalstorage` URIs, exactly as before this phase.
++     */
++    fun isPrimary(path: ByteArray): Boolean {
++        val canonical = PathRules.canonicalizeBytes(path) ?: return false
++        return isPrefix(PRIMARY, canonical)
++    }
++
++    // ------------------------------------------------------------------ internal
++
++    /**
++     * The longest published path root containing [canonical]: `tmp` beats
++     * `root` for `/data/local/tmp/x`, and `dl` beats `sd` under Download.
++     * Synthetic and network roots are not path roots and never match.
++     */
++    private fun longestRoot(canonical: ByteArray): DocIds.Root? {
++        var best: DocIds.Root? = null
++        var bestLength = -1
++        for (root in DocIds.roots()) {
++            if (root.kind == DocIds.Kind.SYNTHETIC || root.kind == DocIds.Kind.NETWORK) continue
++            val base = root.path ?: continue
++            val baseBytes = base.toByteArray(Charsets.UTF_8)
++            if (!isPrefix(baseBytes, canonical)) continue
++            if (baseBytes.size > bestLength) {
++                best = root
++                bestLength = baseBytes.size
++            }
++        }
++        return best
++    }
++
++    /** [path] with `base` removed, or `null` when [path] is not below [base]. */
++    private fun relativeTo(base: ByteArray, path: ByteArray): ByteArray? {
++        if (!isPrefix(base, path)) return null
++        if (path.size == base.size) return ByteArray(0)
++        // `base` already ends in '/' (the device root): the remainder follows
++        // directly.  Otherwise the separator at base.size is dropped.
++        val start = if (base[base.size - 1] == SLASH) base.size else base.size + 1
++        return path.copyOfRange(start, path.size)
++    }
++
++    /** `base` is a segment-aware prefix of `path` (`/a` does not contain `/ab`). */
++    private fun isPrefix(base: ByteArray, path: ByteArray): Boolean {
++        if (path.size < base.size) return false
++        for (i in base.indices) if (base[i] != path[i]) return false
++        if (path.size == base.size) return true
++        if (base[base.size - 1] == SLASH) return true
++        return path[base.size] == SLASH
++    }
++
++    private fun isHostPath(canonical: ByteArray): Boolean = isPrefix(HOST, canonical)
++
++    /** `base` + `/` + [rel], or [base] for the root document itself. */
++    private fun join(base: ByteArray, rel: ByteArray): ByteArray {
++        if (rel.isEmpty()) return base
++        val needsSlash = base[base.size - 1] != SLASH
++        val out = ByteArray(base.size + (if (needsSlash) 1 else 0) + rel.size)
++        System.arraycopy(base, 0, out, 0, base.size)
++        var at = base.size
++        if (needsSlash) out[at++] = SLASH
++        System.arraycopy(rel, 0, out, at, rel.size)
++        return out
++    }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2b/android/app/src/main/java/dev/blazer/files/ui/PaneFragment.kt ./android/app/src/main/java/dev/blazer/files/ui/PaneFragment.kt
+--- /tmp/opencode/snap-phase2b/android/app/src/main/java/dev/blazer/files/ui/PaneFragment.kt	2026-11-29 22:25:32.541282741 +0100
++++ ./android/app/src/main/java/dev/blazer/files/ui/PaneFragment.kt	2026-11-30 02:07:04.565705179 +0100
+@@ -127,6 +127,29 @@
+ 
+     /** The kind restored with the folder (R15); applied once the roots exist. */
+     private var pendingKindRestore: Int = -1
++
++    /**
++     * A folder asked for while this pane had no view yet (the picker's
++     * `EXTRA_INITIAL_URI` arrives during the activity's `onCreate`, before any
++     * `onViewCreated`).  [startAt] and the view-less [goTo] set it, and the
++     * fragment's own first listing starts there.
++     */
++    private var pendingStart: PathBytes? = null
++
++    /**
++     * The location kind the start folder's subtree must be read with (2 = uid 0
++     * through the root daemon), when the caller knows it — an initial URI into
++     * `termux:`, `tmp:` or `root:` names a path the app itself cannot read.
++     */
++    private var pendingStartKind: Int = -1
++
++    /**
++     * Set by a picker: network places have no DocumentsProvider root, so a pick
++     * could not return a document for one.  The roots list is filtered when it
++     * is built, because the picker asks for this before the view exists.
++     */
++    private var netRowsHidden = false
++
+     val selection = Selection()
+ 
+     private var sources: List<RootItem> = emptyList()
+@@ -177,6 +200,12 @@
+         } else {
+             currentDir = arg?.let { PathBytes.of(it) } ?: PathBytes.of(DEFAULT_DIR)
+         }
++        // A folder asked for before this fragment existed wins over the
++        // argument (see startAt).
++        pendingStart?.let {
++            currentDir = it
++            pendingStart = null
++        }
+     }
+ 
+     override fun onCreateView(
+@@ -239,7 +268,21 @@
+             }
+         })
+ 
++        // Consume a start folder that arrived before this view existed (see
++        // startAt); the first listing below starts there.
++        pendingStart?.let {
++            currentDir = it
++            pendingStart = null
++        }
+         sources = localSources()
++        // A picker offers no network place (see hideNetRows); the flag is set
++        // before this view exists, so filter here rather than when it is set.
++        if (netRowsHidden) sources = sources.filter { it.kind != Core.KIND_NET }
++        // The kind the caller named for the start folder (`termux:`, `tmp:`,
++        // `root:` are only readable as uid 0), applied like a restored one.
++        val startKind = pendingStartKind
++        pendingStartKind = -1
++        if (startKind >= 0) openedRootKind[currentRootFor(currentDir)] = startKind
+         // A pane restored inside a root folder must stay a root pane (R15).
+         if (pendingKindRestore >= 0) {
+             openedRootKind[currentRootFor(currentDir)] = pendingKindRestore
+@@ -269,6 +312,9 @@
+             p = p.parent
+         }
+         expanded.add(currentDir)
++        // A start/restored folder can be deep: every directory between it and
++        // its root row must be listed, or the tree walk stops before it.
++        listChainTo(currentDir)
+         rebuildRows()
+         ensureDir(currentDir, force = true)
+         syncWatches()
+@@ -428,6 +474,27 @@
+         return best
+     }
+ 
++    /**
++     * Expands and lists every directory from the nearest root row down to
++     * [target] ([TreeBuilder.chain]), so the tree walk can reach it.
++     *
++     * `TreeBuilder` descends only into a row that is in `expanded`, and stops at
++     * a directory whose listing is not loaded.  Navigating straight to a deep
++     * path — a picker's `EXTRA_INITIAL_URI`, a restored folder, a typed path —
++     * used to list only the target (and expand only the root rows above it): the
++     * rows were those root rows with nothing inside them (device test:
++     * `document/termux:enByb2Jl`).  Non-forced: an already-listed ancestor is
++     * reused.  The target itself is listed by the caller.
++     */
++    private fun listChainTo(target: PathBytes) {
++        if (sources.isEmpty()) return
++        for (dir in TreeBuilder.chain(currentRootFor(target), target)) {
++            expanded.add(dir)
++            if (dir == target) continue
++            ensureDir(dir, force = false)
++        }
++    }
++
+     private fun kindOf(path: PathBytes): Int {
+         if (netPlace != null) return Core.KIND_NET
+         var best: PathBytes? = null
+@@ -490,6 +557,10 @@
+     }
+ 
+     private fun rebuildRows() {
++        // Nothing to rebuild into before this pane's view exists: a caller may
++        // list early (the picker's initial folder did), and the first listing
++        // after onViewCreated rebuilds.  `adapter` is `lateinit`.
++        if (!::adapter.isInitialized) return
+         val out = ArrayList<Row>()
+         var truncated = false
+         val searchActive = searching || searchRows.isNotEmpty()
+@@ -579,7 +650,10 @@
+             return
+         }
+         node.loading = true
+-        if (path == currentDir) rebuildRows()
++        // A caller may list before the pane's view exists (the picker's
++        // initial folder used to crash exactly here); there is nothing to
++        // rebuild then, and the state above is already recorded.
++        if (path == currentDir && ::adapter.isInitialized) rebuildRows()
+         val tree = node.hostTree
+         val kind = node.kind
+         val appContext = requireContext().applicationContext
+@@ -689,10 +763,50 @@
+         syncWatch(path)
+     }
+ 
++    /** True once this pane can navigate: its view, adapter and host are up. */
++    private fun ready(): Boolean = ::adapter.isInitialized && isAdded && view != null && !destroyed
++
++    /**
++     * Start this pane in [path].
++     *
++     * The picker asks for its `EXTRA_INITIAL_URI` folder during the activity's
++     * `onCreate`, which can be before this fragment's view exists — [goTo] needs
++     * the adapter and the path bar then.  Before the view is ready the folder
++     * is remembered as the starting folder, and `onViewCreated`'s first listing
++     * uses it; once the view is up this is a normal [goTo].
++     */
++    fun startAt(path: PathBytes, kind: Int = -1) {
++        // Canonicalise the bytes, not the display string (non-UTF-8 names).
++        val clean = PathRules.canonicalizeBytes(path.bytes)?.let { PathBytes.of(it) } ?: return
++        if (ready()) {
++            if (kind >= 0) {
++                // Same bookkeeping as tapping the matching root row: the subtree
++                // under this key is listed with this kind from now on.
++                val key = currentRootFor(clean)
++                if ((openedRootKind[key] ?: 0) != kind) {
++                    resetTree()
++                    openedRootKind.clear()
++                    openedRootKind[key] = kind
++                }
++            }
++            goTo(clean)
++            return
++        }
++        pendingStart = clean
++        if (kind >= 0) pendingStartKind = kind
++        if (this::currentDir.isInitialized) currentDir = clean
++    }
++
+     fun goTo(target: PathBytes) {
+         // Canonicalise the bytes, not the display string: a non-UTF-8 name must
+         // survive navigation unchanged.
+         val clean = PathRules.canonicalizeBytes(target.bytes)?.let { PathBytes.of(it) } ?: return
++        if (!ready()) {
++            // Nothing to list into yet: this becomes the starting folder.
++            pendingStart = clean
++            if (this::currentDir.isInitialized) currentDir = clean
++            return
++        }
+         cancelSearch()
+         selection.clear()
+         currentDir = clean
+@@ -702,6 +816,10 @@
+             expanded.add(p)
+             p = p.parent
+         }
++        // The tree walk needs every directory from the nearest root row down to
++        // this one (see TreeBuilder.chain); a jump to a deep path used to list
++        // only the target and render the root rows empty.
++        listChainTo(clean)
+         ensureDir(clean, force = true) { if (!destroyed) scrollToPath(clean) }
+         renderPath()
+         host.onPaneTouched(paneIndex)
+@@ -1366,11 +1484,22 @@
+ 
+     fun isSearching(): Boolean = searching || searchRows.isNotEmpty()
+ 
+-    /** A picker must never expose the uid-0 tree or a network place to other apps. */
+-    fun hideRootRows() {
+-        sources = sources.filter { it.kind != 2 && it.kind != Core.KIND_NET }
++    /**
++     * A picker offers no network place: it has no DocumentsProvider root, so a
++     * pick could not return a document for one.
++     *
++     * Root rows are **not** hidden any more (phase 2b): a picker may reach
++     * Termux home, `/`, `/data/local/tmp` and the app list, because `resolveUri`
++     * hands those out as our own provider's URIs.  The picker's private-path
++     * guard is unchanged.  This is called before the view exists (see
++     * `PickActivity.setupPicker`), so the decision is kept as [netRowsHidden]
++     * and applied when the roots list is built.
++     */
++    fun hideNetRows() {
++        netRowsHidden = true
+         netPlace = null
+-        if (currentKind() == Core.KIND_NET) {
++        sources = sources.filter { it.kind != Core.KIND_NET }
++        if (::currentDir.isInitialized && currentKind() == Core.KIND_NET) {
+             goTo(DEFAULT_DIR)
+         }
+         if (isAdded && !destroyed && ::adapter.isInitialized) rebuildRows()
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2b/android/app/src/test/java/dev/blazer/files/DocUriTest.kt ./android/app/src/test/java/dev/blazer/files/DocUriTest.kt
+--- /tmp/opencode/snap-phase2b/android/app/src/test/java/dev/blazer/files/DocUriTest.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/test/java/dev/blazer/files/DocUriTest.kt	2026-11-30 01:28:45.671309084 +0100
+@@ -0,0 +1,201 @@
++package dev.blazer.files
++
++import dev.blazer.files.provider.DocIds
++import dev.blazer.files.provider.DocUri
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * The picker's own-provider mapping (plan 2026-11-29-documents-provider, phase
++ * 2b).
++ *
++ * `PickActivity` may hand out documents and trees outside the shared volume;
++ * those become our `content://<appId>.doc/...` URIs, whose document ids are the
++ * provider's own `DocIds` codec.  This is the pure half — no Android types, so
++ * the host JVM runs it — and the only place the two sides are tied together.
++ *
++ * The failure this guards against is silent: a path that maps to `null` makes
++ * the picker drop the document, and the caller receives either a cancel or a
++ * result without the file the user tapped.
++ */
++class DocUriTest {
++
++    private fun bytes(s: String): ByteArray = s.toByteArray(Charsets.UTF_8)
++
++    private fun id(kind: Int, path: String): String? = DocUri.documentIdFor(kind, bytes(path))
++
++    private fun idLocal(path: String): String? = id(Core.KIND_LOCAL, path)
++
++    private fun asPath(pair: Pair<Int, ByteArray>?): String? =
++        pair?.let { String(it.second, Charsets.UTF_8) }
++
++    private fun fail(message: String): Nothing = throw AssertionError(message)
++
++    // ------------------------------------------------------------ kinds/authority
++
++    /**
++     * The mapping takes Core's location kinds, but this file must stay free of
++     * Android imports, so it carries its own copies of the two numbers.  They
++     * are `const`, so this comparison is compile-time and never initialises
++     * Core (which owns a Looper) on the host.
++     */
++    @Test
++    fun theKindNumbersAreCoresLocationKinds() {
++        assertEquals(Core.KIND_LOCAL, DocUri.KIND_LOCAL)
++        assertEquals(Core.KIND_ROOT, DocUri.KIND_ROOT)
++    }
++
++    @Test
++    fun theAuthorityIsTheApplicationIdPlusDotDoc() {
++        assertEquals("dev.blazer.files.doc", DocUri.authority("dev.blazer.files"))
++        assertEquals("com.android.documentsui.doc", DocUri.authority("com.android.documentsui"))
++    }
++
++    // ------------------------------------------------------------ document ids
++
++    @Test
++    fun aPrimaryPathMapsToTheSdRoot() {
++        assertEquals(
++            DocIds.encodePath("sd", bytes("Music/x.mp3")),
++            idLocal("/storage/emulated/0/Music/x.mp3"),
++        )
++        assertEquals(
++            "the volume itself is the root document",
++            DocIds.encodePath("sd", ByteArray(0)),
++            idLocal("/storage/emulated/0"),
++        )
++    }
++
++    @Test
++    fun aPathUnderDownloadMapsToTheDownloadRoot() {
++        // `dl` is a published root on its own; the longest root wins.
++        assertEquals(
++            DocIds.encodePath("dl", bytes("report.pdf")),
++            idLocal("/storage/emulated/0/Download/report.pdf"),
++        )
++    }
++
++    @Test
++    fun aTermuxHomePathMapsToTheTermuxRoot() {
++        assertEquals(
++            DocIds.encodePath("termux", bytes(".bashrc")),
++            idLocal("/data/data/com.termux/files/home/.bashrc"),
++        )
++    }
++
++    @Test
++    fun aTmpPathMapsToTmpAndTheDeviceRootMapsToRoot() {
++        assertEquals(DocIds.encodePath("tmp", bytes("x")), idLocal("/data/local/tmp/x"))
++        assertEquals(DocIds.encodePath("root", bytes("system/build.prop")), idLocal("/system/build.prop"))
++        assertEquals("the device root itself", DocIds.encodePath("root", ByteArray(0)), idLocal("/"))
++    }
++
++    @Test
++    fun theLongestPublishedRootWins() {
++        // `/` covers everything, so `/data/local/tmp` must beat it.
++        assertEquals(DocIds.encodePath("tmp", bytes("x")), idLocal("/data/local/tmp/x"))
++        assertEquals(
++            "tmp is not a parent of tmpfoo",
++            DocIds.encodePath("root", bytes("data/local/tmpfoo/x")),
++            idLocal("/data/local/tmpfoo/x"),
++        )
++        assertEquals(DocIds.encodePath("root", bytes("data/local")), idLocal("/data/local"))
++    }
++
++    @Test
++    fun bothLocalAndRootKindsMap() {
++        // The picker browses as the app itself (kind 0); a root listing runs
++        // through uid 0 (kind 2).  The document id is a path either way.
++        assertEquals(idLocal("/system/build.prop"), id(Core.KIND_ROOT, "/system/build.prop"))
++    }
++
++    @Test
++    fun aTrailingSlashAndEmptySegmentsAreCollapsed() {
++        assertEquals(idLocal("/data/local/tmp/x"), idLocal("/data/local/tmp//x/"))
++    }
++
++    @Test
++    fun anythingThatIsNotOursIsNull() {
++        val tmp = bytes("/data/local/tmp/x")
++        assertNull("a SAF host tree is not a path", DocUri.documentIdFor(Core.KIND_HOST, tmp))
++        assertNull("a network place is not a path", DocUri.documentIdFor(Core.KIND_NET, tmp))
++        assertNull("the host pseudo-tree", idLocal("/__host/tree/123/name"))
++        assertNull("empty", idLocal(""))
++        assertNull("relative", idLocal("storage/emulated/0/x"))
++        assertNull("a dot-dot escape", idLocal("/data/local/tmp/../secret"))
++        assertNull(
++            "a NUL byte",
++            DocUri.documentIdFor(Core.KIND_LOCAL, bytes("/data/local/tmp/a\u0000b")),
++        )
++    }
++
++    // ------------------------------------------------------------ path back
++
++    @Test
++    fun theRoundTripSurvivesSpacesAndNonAscii() {
++        val paths = listOf(
++            "/data/data/com.termux/files/home/notes/diary 2026-11.txt" to Core.KIND_ROOT,
++            "/data/data/com.termux/files/home/日本語/メモ.txt" to Core.KIND_ROOT,
++            "/storage/emulated/0/Music/Björk – Jóga.mp3" to Core.KIND_LOCAL,
++            "/system/build.prop" to Core.KIND_ROOT,
++        )
++        for ((path, kind) in paths) {
++            val docId = idLocal(path) ?: fail("no document id for $path")
++            val back = DocUri.pathOf(docId)
++            assertEquals("kind of $path", kind, back?.first)
++            assertArrayEquals("path of $path", bytes(path), back?.second)
++        }
++    }
++
++    @Test
++    fun theRoundTripIsByteExactForANameThatIsNotUtf8() {
++        val raw = bytes("/data/data/com.termux/files/home/a").plus(0xFF.toByte()).plus('A'.code.toByte())
++        val docId = DocUri.documentIdFor(Core.KIND_LOCAL, raw) ?: fail("no document id for the raw path")
++        assertTrue("the raw path is under the termux root", docId.startsWith("termux:"))
++        assertArrayEquals(raw, DocUri.pathOf(docId)?.second)
++    }
++
++    @Test
++    fun pathOfReturnsTheCoreKindOfTheRoot() {
++        assertEquals(Core.KIND_LOCAL, DocUri.pathOf(DocIds.encodePath("sd", bytes("Music/x.mp3")))?.first)
++        assertEquals(Core.KIND_ROOT, DocUri.pathOf(DocIds.encodePath("termux", bytes(".bashrc")))?.first)
++        assertEquals(Core.KIND_ROOT, DocUri.pathOf(DocIds.encodePath("root", ByteArray(0)))?.first)
++        assertEquals("/", asPath(DocUri.pathOf(DocIds.encodePath("root", ByteArray(0)))))
++        assertEquals(
++            "/data/data/com.termux/files/home/a b",
++            asPath(DocUri.pathOf(DocIds.encodePath("termux", bytes("a b")))),
++        )
++    }
++
++    @Test
++    fun pathOfRejectsWhatWeDoNotPublish() {
++        assertNull("a network root is not a path root", DocUri.pathOf("comrade:"))
++        assertNull("the apps root has no path", DocUri.pathOf("apps:"))
++        assertNull("a package below apps", DocUri.pathOf(DocIds.encodeApps("com.termux", null)))
++        assertNull("an unknown root", DocUri.pathOf("nope:"))
++        assertNull("malformed base64", DocUri.pathOf("sd:!!!!"))
++        assertNull("non-canonical base64", DocUri.pathOf("sd:aa"))
++        assertNull("one field", DocUri.pathOf("sd"))
++        assertNull("empty", DocUri.pathOf(""))
++        assertNull("a dot-dot relative path", DocUri.pathOf("sd:Li4"))
++    }
++
++    // ------------------------------------------------------------ primary volume
++
++    @Test
++    fun thePrimaryVolumeIsRecognisedSegmentWise() {
++        assertTrue(DocUri.isPrimary(bytes("/storage/emulated/0")))
++        assertTrue(DocUri.isPrimary(bytes("/storage/emulated/0/x")))
++        assertTrue(DocUri.isPrimary(bytes("/storage/emulated/0/Music/x.mp3")))
++        assertFalse("a sibling name, not a child", DocUri.isPrimary(bytes("/storage/emulated/0x")))
++        assertFalse("another volume", DocUri.isPrimary(bytes("/storage/emulated/1/x")))
++        assertFalse(DocUri.isPrimary(bytes("/storage/emulated")))
++        assertFalse(DocUri.isPrimary(bytes("/")))
++        assertFalse(DocUri.isPrimary(bytes("/data/data/com.termux/files/home")))
++        assertFalse("relative", DocUri.isPrimary(bytes("storage/emulated/0/x")))
++    }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2b/android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt ./android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt
+--- /tmp/opencode/snap-phase2b/android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt	2026-11-30 00:46:42.212010907 +0100
++++ ./android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt	2026-11-30 01:29:20.894540249 +0100
+@@ -14,14 +14,17 @@
+  * the size reading 0 for every entry without an mtime.
+  *
+  * The row builder is pure Kotlin ([documentRowValues]), so the layout is pinned
+- * here without Android; `DOCUMENT_COLUMNS` is asserted to match by name.
++ * here by slot.  The column names are Android constants used only by the
++ * provider (`DOCUMENT_COLUMNS`), and this test deliberately does not restate
++ * them: a hard-coded copy of the names would look like a check of the provider's
++ * order while asserting nothing about it.  The slot meanings are documented at
++ * [documentRowValues] itself.
+  */
+ class DocumentRowValuesTest {
+ 
+     @Test
+     fun everyRowHasOneValuePerColumnInOrder() {
+-        // The cursor's column list, by name, in the order addRow fills it.
+-        val columns = listOf("id", "name", "mime", "flags", "mtime", "size")
++        val slotCount = 6 // DOCUMENT_COLUMNS: id, name, mime, flags, mtime, size
+         val values = documentRowValues(
+             documentId = "termux:",
+             displayName = "Termux home",
+@@ -31,7 +34,7 @@
+         )
+         assertEquals(
+             "one value per column, never a skipped slot",
+-            columns.size,
++            slotCount,
+             values.size,
+         )
+         assertEquals("termux:", values[0])
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase2b/android/app/src/test/java/dev/blazer/files/TreeBuilderTest.kt ./android/app/src/test/java/dev/blazer/files/TreeBuilderTest.kt
+--- /tmp/opencode/snap-phase2b/android/app/src/test/java/dev/blazer/files/TreeBuilderTest.kt	2026-11-27 21:36:57.199341045 +0100
++++ ./android/app/src/test/java/dev/blazer/files/TreeBuilderTest.kt	2026-11-30 02:06:08.862757674 +0100
+@@ -107,4 +107,105 @@
+         assertEquals(model.positions, result.rows.size)
+         assertTrue(!result.truncated)
+     }
++
++    // ---------------------------------------------------------- the chain
++
++    /**
++     * `goTo`/`EXTRA_INITIAL_URI` into a deep path used to list only the target,
++     * so the walk below the source root stopped at the first unlisted ancestor
++     * and the pane showed the root rows with nothing in them (device test of
++     * phase 2b: `document/termux:enByb2Jl`).  [TreeBuilder.chain] is what the
++     * pane lists instead, so the walk always has a path down to the target.
++     */
++    @Test
++    fun theChainFromARootToADeepPathIsSegmentAware() {
++        val termux = PathBytes.of("/data/data/com.termux/files/home")
++        val target = PathBytes.of("/data/data/com.termux/files/home/notes/a b.txt")
++        assertEquals(
++            "every directory that must be listed, in order",
++            listOf(termux, termux.child("notes"), target),
++            TreeBuilder.chain(termux, target),
++        )
++        assertEquals("the root itself", listOf(termux), TreeBuilder.chain(termux, termux))
++        assertEquals(
++            listOf(
++                PathBytes.ROOT,
++                PathBytes.of("/data"),
++                PathBytes.of("/data/local"),
++                PathBytes.of("/data/local/tmp"),
++            ),
++            TreeBuilder.chain(PathBytes.ROOT, PathBytes.of("/data/local/tmp")),
++        )
++        assertEquals(
++            "a child of the device root",
++            listOf(PathBytes.ROOT, PathBytes.of("/system")),
++            TreeBuilder.chain(PathBytes.ROOT, PathBytes.of("/system")),
++        )
++        assertTrue(
++            "a sibling name is not inside the root",
++            TreeBuilder.chain(termux, PathBytes.of("/data/data/com.termux/files/homex")).isEmpty(),
++        )
++        assertTrue(
++            "an ancestor is not below its descendant",
++            TreeBuilder.chain(PathBytes.of("/a/b"), PathBytes.of("/a")).isEmpty(),
++        )
++    }
++
++    @Test
++    fun anUnlistedAncestorHidesADeepDirectoryUntilTheChainIsListed() {
++        HostTestSupport.requireLibrary()
++        val ctx = HostTestSupport.context()
++        val root = HostTestSupport.workDir("tree_chain")
++        val docs = File(root, "Documents").apply { mkdirs() }
++        val photos = File(docs, "photos").apply { mkdirs() }
++        File(photos, "holiday.jpg").writeText("photo")
++        val parent = PathBytes.of(docs.absolutePath)
++        val target = PathBytes.of(photos.absolutePath)
++        val expanded = setOf(parent, target)
++        val photosModel = listing(ctx, photos)
++        val parentModel = listing(ctx, docs)
++
++        // The target is expanded *and* listed, but its parent is not: the walk
++        // stops at the parent, which is exactly the device's broken screen.
++        val broken = TreeBuilder.build(
++            parent,
++            expanded,
++            TreeBuilder.MAX_ROWS,
++            modelOf = { if (it == target) photosModel else null },
++        )
++        assertEquals("no rows without the ancestor's listing", 0, broken.rows.size)
++
++        // Listing the chain (what the chain returns) reaches the target's rows.
++        val chain = TreeBuilder.chain(parent, target)
++        assertEquals(listOf(parent, target), chain)
++        val models = mapOf(parent to parentModel, target to photosModel)
++        val fixed = TreeBuilder.build(
++            parent,
++            expanded,
++            TreeBuilder.MAX_ROWS,
++            modelOf = { models[it] },
++        )
++        assertTrue(
++            "the target has its own directory row",
++            fixed.rows.any { it.pathBytes == target && it.isDir() },
++        )
++        assertEquals(
++            "and its children follow it",
++            target.child("holiday.jpg"),
++            fixed.rows.last().pathBytes,
++        )
++        assertEquals("photos row + holiday.jpg", 2, fixed.rows.size)
++
++        // Listing the chain alone is not enough: the walk descends only into a
++        // directory that is in `expanded`.  The pane must expand the chain too
++        // (PaneFragment.listChainTo does both from one `chain` result).
++        val notExpanded = TreeBuilder.build(
++            parent,
++            setOf(parent),
++            TreeBuilder.MAX_ROWS,
++            modelOf = { models[it] },
++        )
++        assertEquals("the target row without its children", 1, notExpanded.rows.size)
++        assertTrue(notExpanded.rows.any { it.pathBytes == target && it.isDir() })
++    }
+ }

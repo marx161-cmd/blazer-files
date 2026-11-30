@@ -1,0 +1,22 @@
+[package]
+name = "fs-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Job engine: scan-then-transfer, conflicts, questions, progress snapshots, cancel"
+
+[dependencies]
+fs-types.workspace = true
+fs-backend.workspace = true
+crossbeam-channel.workspace = true
+fs-archive.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+fs-local.workspace = true
+tempfile.workspace = true
+zip.workspace = true
+tar.workspace = true
+blake3.workspace = true
+libc = "0.2"

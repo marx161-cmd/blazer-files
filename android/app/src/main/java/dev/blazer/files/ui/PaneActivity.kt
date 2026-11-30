@@ -1,0 +1,1232 @@
+package dev.blazer.files.ui
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.InputType
+import android.view.LayoutInflater
+import android.view.View
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.Toolbar
+import dev.blazer.files.Core
+import dev.blazer.files.Format
+import dev.blazer.files.R
+import dev.blazer.files.logic.Answers
+import dev.blazer.files.logic.GlassPalette
+import dev.blazer.files.logic.IconTable
+import dev.blazer.files.logic.NetStates
+import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.SelectionEntry
+import dev.blazer.files.ui.holo.HoloMode
+import dev.blazer.files.wire.JobSnapshot
+import dev.blazer.files.wire.PropertiesRecord
+import dev.blazer.files.wire.QuestionRecord
+
+/**
+ * The browser: two resident panes, the vertical action column between them,
+ * and the dialogs (sort, new folder, rename, delete, properties, search,
+ * transfer progress, conflict questions).
+ */
+open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listener, NetSession.Listener {
+
+    private lateinit var panes: PaneLayout
+    private lateinit var toolbar: Toolbar
+    private lateinit var destinationBar: View
+    private lateinit var destinationText: TextView
+    private lateinit var pickerBar: View
+    private lateinit var pickerSummary: TextView
+    private lateinit var pickerConfirm: Button
+
+    private lateinit var paneA: PaneFragment
+    private lateinit var paneB: PaneFragment
+    private var activePane = 0
+
+    private var progressDialog: AlertDialog? = null
+    private var progressViews: View? = null
+    private var progressJob: Long = 0
+
+    private var questionDialog: AlertDialog? = null
+    private var resumed = false
+    private val main = Handler(Looper.getMainLooper())
+
+    private var destinationMode = false
+    private var destinationMove = false
+    private var destinationSource: PaneFragment? = null
+
+    /** The host key dialog is state, like a job question: one at a time. */
+    private var hostKeyDialog: AlertDialog? = null
+    private var hostKeyShownFor: String? = null
+
+    // ------------------------------------------------------------------
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_pane)
+        applyEdgeToEdge(findViewById(R.id.root))
+
+        // Network places restore from the store before the panes build their
+        // roots list; the warm-up runs on its own pool (never the main thread).
+        NetSession.updatePlaces(loadPlaces())
+
+        toolbar = findViewById(R.id.toolbar)
+        setSupportActionBar(toolbar)
+        toolbar.title = getString(if (isPicker()) R.string.picker_title_open else R.string.app_name)
+        toolbar.inflateMenu(R.menu.pane)
+        if (isPicker()) {
+            // A picker has no network place: a place has no DocumentsProvider
+            // root, so a pick in one could only return a local path that is not
+            // the file shown (review F2).  The menu is the only entry point.
+            toolbar.menu.removeItem(R.id.menu_add_place)
+        }
+        toolbar.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                R.id.menu_display -> { showDisplayDialog(); true }
+                R.id.menu_theme -> { showThemeDialog(); true }
+                R.id.menu_sort -> { showSortDialog(); true }
+                R.id.menu_panes -> { togglePaneLayout(); true }
+                R.id.menu_holo -> { showHoloDialog(); true }
+                R.id.menu_add_place -> { showAddPlaceDialog(); true }
+                else -> false
+            }
+        }
+
+        panes = findViewById(R.id.panes)
+        destinationBar = findViewById(R.id.destination_bar)
+        destinationText = findViewById(R.id.destination_text)
+        pickerBar = findViewById(R.id.picker_bar)
+        pickerSummary = findViewById(R.id.picker_summary)
+        pickerConfirm = findViewById(R.id.picker_confirm)
+
+        val fm = supportFragmentManager
+        paneA = fm.findFragmentByTag(TAG_A) as? PaneFragment
+            ?: PaneFragment.newInstance(0, initialPath()).also {
+                fm.beginTransaction().add(R.id.pane_a, it, TAG_A).commitNow()
+            }
+        paneB = fm.findFragmentByTag(TAG_B) as? PaneFragment
+            ?: PaneFragment.newInstance(1, initialPath()).also {
+                fm.beginTransaction().add(R.id.pane_b, it, TAG_B).commitNow()
+            }
+
+        val dual = prefs.paneMode == 2 ||
+            (prefs.paneMode == 0 && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        panes.setDual(dual)
+        panes.showPane(activePane, false)
+
+        wireStrip()
+        renderDestinationBar()
+        if (isPicker()) {
+            // A picker must not offer destructive actions (review S5).
+            for (id in intArrayOf(
+                R.id.strip_copy,
+                R.id.strip_move,
+                R.id.strip_rename,
+                R.id.strip_delete,
+            )) {
+                findViewById<View>(id).visibility = View.GONE
+            }
+            if (destinationBar != null) destinationBar.visibility = View.GONE
+            pickerBar.visibility = View.VISIBLE
+            pickerConfirm.setOnClickListener { finishPick() }
+            findViewById<View>(R.id.picker_cancel).setOnClickListener { cancelPick() }
+            setupPicker()
+        } else {
+            ensureStorageAccess()
+            ensureNotificationPermission()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Transfers.addListener(this)
+        NetSession.addListener(this)
+        if (!isPicker()) NetSession.warmUp()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        showNextQuestion()
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
+    }
+
+    override fun onStop() {
+        Transfers.removeListener(this)
+        NetSession.removeListener(this)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            // Leaving the app for good: end every open question so no worker
+            // stays parked (review R1).
+            for (pending in Transfers.pendingQuestions()) {
+                Transfers.answer(
+                    pending.jobId,
+                    pending.question.questionId,
+                    Answers.dismissBit(pending.question),
+                    false,
+                )
+            }
+        } else {
+            // A recreate() (theme, dark mode, row size) or a configuration
+            // change: the question is state, not an event.  Drop the dialog
+            // WITHOUT answering it; the new instance re-shows it (review F8).
+            questionDialog?.setOnDismissListener(null)
+            questionDialog?.setOnCancelListener(null)
+        }
+        questionDialog?.dismiss()
+        questionDialog = null
+        hostKeyDialog?.dismiss()
+        hostKeyDialog = null
+        progressDialog?.dismiss()
+        super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val dual = prefs.paneMode == 2 ||
+            (prefs.paneMode == 0 && newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        panes.setDual(dual)
+    }
+
+    // ------------------------------------------------------------------
+    // picker hooks (overridden by PickActivity)
+
+    protected open fun isPicker(): Boolean = false
+    protected open fun initialPath(): String = PaneFragment.DEFAULT_DIR
+    protected open fun setupPicker() {}
+    protected open fun pickerAllowsNewFolder(): Boolean = false
+    protected open fun finishPick() {}
+    protected open fun cancelPick() {
+        setResult(RESULT_CANCELED)
+        finish()
+    }
+
+    protected fun activeFragment(): PaneFragment = if (activePane == 0) paneA else paneB
+
+    /**
+     * The pane an action applies to: the one that holds the selection, else the
+     * active pane.  Ticking in A and then touching B used to act on B's older
+     * selection (review F6).
+     */
+    protected fun actingFragment(): PaneFragment {
+        val active = activeFragment()
+        if (active.selectedItems().isNotEmpty()) return active
+        return panes().firstOrNull { it !== active && it.selectedItems().isNotEmpty() } ?: active
+    }
+
+    protected fun panes(): List<PaneFragment> = listOf(paneA, paneB)
+
+    fun otherFragment(): PaneFragment = if (activePane == 0) paneB else paneA
+
+    // ------------------------------------------------------------------
+    // runtime permissions (review R5)
+
+    private fun ensureStorageAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (Environment.isExternalStorageManager()) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.app_name)
+            .setMessage("All-files access is needed to browse shared storage.")
+            .setPositiveButton("Open settings") { _, _ ->
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:$packageName"),
+                        )
+                    )
+                }
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    private fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        if (prefs.notificationAsked) return
+        prefs.notificationAsked = true
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
+    }
+
+    // ------------------------------------------------------------------
+    // strip
+
+    private fun wireStrip() {
+        findViewById<View>(R.id.strip_up).setOnClickListener { actingFragment().up() }
+        findViewById<View>(R.id.strip_sort).setOnClickListener { showSortDialog() }
+        findViewById<View>(R.id.strip_refresh).setOnClickListener { actingFragment().refresh() }
+        findViewById<View>(R.id.strip_new).setOnClickListener { onNewFolderRequested(actingFragment()) }
+        findViewById<View>(R.id.strip_copy).setOnClickListener { onCopyRequested(actingFragment(), false) }
+        findViewById<View>(R.id.strip_copy).setOnLongClickListener { enterDestination(actingFragment(), false); true }
+        findViewById<View>(R.id.strip_move).setOnClickListener { onCopyRequested(actingFragment(), true) }
+        findViewById<View>(R.id.strip_move).setOnLongClickListener { enterDestination(actingFragment(), true); true }
+        findViewById<View>(R.id.strip_rename).setOnClickListener { onRenameRequested(actingFragment()) }
+        findViewById<View>(R.id.strip_delete).setOnClickListener { onDeleteRequested(actingFragment()) }
+        findViewById<View>(R.id.strip_properties).setOnClickListener { onPropertiesRequested(actingFragment()) }
+        findViewById<View>(R.id.strip_search).setOnClickListener { onSearchRequested(actingFragment()) }
+        findViewById<View>(R.id.strip_hidden).setOnClickListener { onHiddenToggled(actingFragment()) }
+        findViewById<View>(R.id.strip_select_all).setOnClickListener {
+            val pane = actingFragment()
+            if (pane.selectedItems().isEmpty()) pane.selectAllVisible() else pane.clearSelection()
+        }
+        findViewById<View>(R.id.strip_switch).setOnClickListener { onPaneSwiped() }
+    }
+
+    // ------------------------------------------------------------------
+    // pane host
+
+    override fun onPaneTouched(index: Int) {
+        if (activePane != index) {
+            activePane = index
+            if (!panes.dual) panes.showPane(index, true)
+            renderDestinationBar()
+        }
+        if (destinationMode) {
+            destinationText.text = getString(
+                R.string.transfer_destination,
+                Core.displayPath(activeFragment().currentPath().display),
+            )
+        }
+    }
+
+    override fun onPaneSwiped() {
+        activePane = 1 - activePane
+        panes.showPane(activePane, !panes.dual)
+        renderDestinationBar()
+    }
+
+    override fun onCopyRequested(source: PaneFragment, move: Boolean) {
+        if (isPicker()) return
+        val targets = source.selectedItems()
+        if (targets.isEmpty()) {
+            toast(getString(R.string.picker_none))
+            return
+        }
+        // In single-pane mode the other pane is invisible: pick the destination
+        // through the destination bar (review W3).  Both modes then confirm the
+        // source count, the sources and the exact destination (review F6).
+        if (!panes.dual) {
+            enterDestination(source, move)
+            return
+        }
+        val destPane = otherFragment()
+        confirmTransfer(source, destPane, targets, destPane.currentLocation(), move)
+    }
+
+    override fun onNewFolderRequested(source: PaneFragment) {
+        if (isPicker() && !pickerAllowsNewFolder()) return
+        val input = EditText(this)
+        input.hint = getString(R.string.action_new_folder)
+        input.setSingleLine(true)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.action_new_folder)
+            .setView(input)
+            .setPositiveButton(R.string.action_ok, null)
+            .setNegativeButton(R.string.action_cancel, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = input.text.toString().trim()
+                if (name.isEmpty() || name.contains('/') || name == "." || name == "..") {
+                    input.error = getString(R.string.error_generic)
+                } else {
+                    val location = source.currentLocation()
+                    val path = location.child(name.toByteArray())
+                    refuseIfHardBlocked(listOf(path)) {
+                        val job = Transfers.mkdir(this, location.toBridge(), path.path)
+                        if (job <= 0) toast(Core.lastError()) else showProgress()
+                    }
+                    dialog.dismiss()
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    override fun onRenameRequested(source: PaneFragment) {
+        if (isPicker()) return
+        val targets = source.selectedItems()
+        if (targets.size != 1) {
+            toast("Select exactly one item")
+            return
+        }
+        val target = targets[0]
+        val input = EditText(this)
+        input.setText(target.name)
+        input.setSingleLine(true)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.action_rename)
+            .setView(input)
+            .setPositiveButton(R.string.action_ok, null)
+            .setNegativeButton(R.string.action_cancel, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = input.text.toString().trim()
+                if (name.isEmpty() || name.contains('/') || name == "." || name == "..") {
+                    input.error = getString(R.string.error_generic)
+                    return@setOnClickListener
+                }
+                // An unedited field means "keep the name": send the exact
+                // listing bytes, never the lossy display string (F20).
+                val newName = if (name == target.name) {
+                    target.nameBytes
+                } else {
+                    name.toByteArray(Charsets.UTF_8)
+                }
+                dialog.dismiss()
+                confirmDestructive(R.string.action_rename, listOf(target)) {
+                    source.jobSourcesAsync(listOf(target)) { sources ->
+                        if (sources == null) return@jobSourcesAsync
+                        val job = Transfers.rename(this, sources[0], target.pathBytes, newName)
+                        if (job <= 0) toast(Core.lastError()) else showProgress()
+                        source.clearSelection()
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    override fun onDeleteRequested(source: PaneFragment) {
+        if (isPicker()) return
+        val targets = source.selectedItems()
+        if (targets.isEmpty()) {
+            toast(getString(R.string.picker_none))
+            return
+        }
+        confirmDestructive(R.string.action_delete, targets) { startDelete(source, targets) }
+    }
+
+    private fun startDelete(source: PaneFragment, targets: List<SelectionEntry>) {
+        source.jobSourcesAsync(targets) { sources ->
+            if (sources == null) return@jobSourcesAsync
+            val job = Transfers.delete(this, sources, targets.first().pathBytes)
+            if (job <= 0) {
+                toast(Core.lastError())
+            } else {
+                showProgress()
+                source.clearSelection()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // destructive-action confirmations (review R6, N4, N5, N6)
+
+    /** The second "system path" dialog: one decision, on the canonical path. */
+    private fun hardBlocked(path: String): Boolean =
+        dev.blazer.files.logic.PathDanger.hardBlocked(path, applicationInfo.dataDir)
+
+    /**
+     * Delete / move / rename / overwrite on a path outside the user's own
+     * storage gets the strong dialog (every full path, `root:` marked), and a
+     * path on the hard list gets a second confirmation that names it.
+     */
+    /**
+     * A confirmation whose positive button is destructive: red text, so the
+     * danger colour marks every "this removes something" tap.
+     */
+    private fun dangerConfirm(
+        titleRes: Int,
+        message: String,
+        positiveRes: Int,
+        onConfirmed: () -> Unit,
+    ): AlertDialog {
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(titleRes)
+            .setMessage(message)
+            .setPositiveButton(positiveRes) { _, _ -> onConfirmed() }
+            .setNegativeButton(R.string.action_cancel, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setTextColor(themeColor(R.attr.blazerDanger))
+        }
+        dialog.show()
+        return dialog
+    }
+
+    private fun confirmDestructive(
+        titleRes: Int,
+        targets: List<SelectionEntry>,
+        positiveRes: Int = R.string.action_delete,
+        onConfirmed: () -> Unit,
+    ) {
+        // ONE decision (PathDanger.grade, on both where a name sits and what it
+        // points at) covers delete, rename and the sources of a move (N4/N5/N6,
+        // S5).  Review 14 (M3): the plan ALWAYS has at least the ordinary
+        // dialog — including for a path in the user's own storage — so the job
+        // can never start without a confirmation; a system path adds its
+        // stronger dialogs on top.
+        val plan = dev.blazer.files.logic.DeleteConfirm.plan(
+            titleRes,
+            R.string.root_confirm_title,
+            targets,
+            applicationInfo.dataDir,
+        )
+        fun step(i: Int) {
+            if (i >= plan.size) {
+                onConfirmed()
+                return
+            }
+            val s = plan[i]
+            dangerConfirm(s.titleRes, s.message, positiveRes) { step(i + 1) }
+        }
+        step(0)
+    }
+
+    private fun refuseIfHardBlocked(paths: List<dev.blazer.files.logic.PaneLocation>, then: () -> Unit) {
+        val hard = paths.filter { hardBlocked(it.path.display) }
+        if (hard.isEmpty()) {
+            then()
+            return
+        }
+        val names = hard.joinToString("\n") { it.label() }
+        dangerConfirm(
+            R.string.root_confirm_title,
+            "This is a system path. Changing it can break the phone:\n\n$names",
+            R.string.action_delete,
+            then,
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // copy / move
+
+    private fun enterDestination(source: PaneFragment, move: Boolean) {
+        if (source.selectedItems().isEmpty()) {
+            toast(getString(R.string.picker_none))
+            return
+        }
+        destinationMode = true
+        destinationMove = move
+        destinationSource = source
+        // Move focus to the other pane; the user navigates it.
+        onPaneSwiped()
+        renderDestinationBar()
+    }
+
+    private fun renderDestinationBar() {
+        destinationBar.visibility = if (destinationMode) View.VISIBLE else View.GONE
+        if (!destinationMode) return
+        destinationText.text = getString(R.string.transfer_destination, activeFragment().currentLocation().label())
+        findViewById<Button>(R.id.destination_ok).text = getString(R.string.action_use_folder)
+        findViewById<Button>(R.id.destination_ok).setOnClickListener {
+            val source = destinationSource ?: return@setOnClickListener
+            val targets = source.selectedItems()
+            if (targets.isEmpty()) {
+                destinationMode = false
+                renderDestinationBar()
+                return@setOnClickListener
+            }
+            // The destination pane is the one on screen now; its location is
+            // one value with its own kind (review R3).
+            val destPane = activeFragment()
+            destinationMode = false
+            renderDestinationBar()
+            confirmTransfer(source, destPane, targets, destPane.currentLocation(), destinationMove)
+        }
+        findViewById<Button>(R.id.destination_cancel).setOnClickListener {
+            destinationMode = false
+            renderDestinationBar()
+        }
+    }
+
+    /**
+     * Asks before a copy or move: how many, from where (every folder, `root:`
+     * marked) and to exactly where (review F6).
+     */
+    private fun confirmTransfer(
+        source: PaneFragment,
+        destPane: PaneFragment,
+        targets: List<SelectionEntry>,
+        dest: dev.blazer.files.logic.PaneLocation,
+        move: Boolean,
+    ) {
+        val verb = if (move) getString(R.string.action_move) else getString(R.string.action_copy)
+        val folders = targets.map { it.parent.display }.distinct()
+        val message = buildString {
+            append(getString(R.string.picker_many, targets.size)).append('\n')
+            if (folders.size == 1) {
+                val rootSource = targets.any { it.kind == 2 }
+                append("from ").append(if (rootSource) "root:" + folders[0] else folders[0])
+            } else {
+                append("from ${folders.size} folders")
+            }
+            append('\n').append("to   ").append(dest.label())
+        }
+        AlertDialog.Builder(this)
+            .setTitle(verb)
+            .setMessage(message)
+            .setPositiveButton(verb) { _, _ ->
+                val go: () -> Unit = {
+                    if (hardBlocked(dest.path.display)) {
+                        refuseIfHardBlocked(listOf(dest)) {
+                            startTransfer(source, targets, dest, move)
+                        }
+                    } else {
+                        startTransfer(source, targets, dest, move)
+                    }
+                }
+                if (move) {
+                    // N4: a Move deletes every source, so the sources get the
+                    // same confirmation a Delete gets — taken from the same
+                    // ONE decision (PathDanger.grade), not a second rule here.
+                    confirmDestructive(R.string.action_move, targets, R.string.action_move) { go() }
+                } else {
+                    go()
+                }
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    private fun startTransfer(
+        source: PaneFragment,
+        targets: List<SelectionEntry>,
+        dest: dev.blazer.files.logic.PaneLocation,
+        move: Boolean,
+    ) {
+        source.jobSourcesAsync(targets) { sources ->
+            if (sources == null) return@jobSourcesAsync
+            val job = Transfers.copy(this, sources, dest.toBridge(), dest.path, move)
+            if (job <= 0) {
+                toast(Core.lastError())
+                return@jobSourcesAsync
+            }
+            source.clearSelection()
+            showProgress()
+        }
+    }
+
+    override fun onPropertiesRequested(source: PaneFragment) {
+        val target = source.actionTargets().firstOrNull() ?: return
+        showProperties(source, target)
+    }
+
+    override fun onSortRequested(source: PaneFragment) {
+        showSortDialog()
+    }
+
+    override fun onHiddenToggled(source: PaneFragment) {
+        val show = !prefs.showHidden
+        prefs.showHidden = show
+        paneA.setShowHidden(show)
+        paneB.setShowHidden(show)
+        toast(if (show) getString(R.string.sort_show_hidden) else "Hidden files off")
+    }
+
+    override fun onSearchRequested(source: PaneFragment) {
+        val input = EditText(this)
+        input.setSingleLine(true)
+        input.inputType = InputType.TYPE_CLASS_TEXT
+        input.hint = getString(R.string.action_search)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.action_search)
+            .setView(input)
+            .setPositiveButton(R.string.action_search) { _, _ ->
+                val q = input.text.toString()
+                if (q.isNotBlank()) source.startSearch(q)
+            }
+            .setNeutralButton(R.string.action_cancel, null)
+            .setNegativeButton(R.string.picker_none) { _, _ -> source.cancelSearch() }
+            .create()
+        dialog.show()
+    }
+
+    // ------------------------------------------------------------------
+    // dialogs
+
+    private fun showSortDialog() {
+        val keys = arrayOf(
+            getString(R.string.sort_name),
+            getString(R.string.sort_size),
+            getString(R.string.sort_date),
+            getString(R.string.sort_type),
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.sort_title)
+            .setSingleChoiceItems(keys, prefs.sortKey) { dialog, which ->
+                prefs.sortKey = which
+                paneA.setSort(prefs.sortKey, prefs.sortReverse)
+                paneB.setSort(prefs.sortKey, prefs.sortReverse)
+                dialog.dismiss()
+            }
+            .setPositiveButton(R.string.sort_reverse) { _, _ ->
+                prefs.sortReverse = !prefs.sortReverse
+                paneA.setSort(prefs.sortKey, prefs.sortReverse)
+                paneB.setSort(prefs.sortKey, prefs.sortReverse)
+            }
+            .setNeutralButton(R.string.sort_show_hidden) { _, _ ->
+                onHiddenToggled(activeFragment())
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    private fun showDisplayDialog() {
+        val items = arrayOf(getString(R.string.settings_row_height), getString(R.string.settings_text_size))
+        AlertDialog.Builder(this)
+            .setTitle(R.string.settings_title)
+            .setItems(items) { _, which ->
+                if (which == 0) showScaleDialog(true) else showScaleDialog(false)
+            }
+            .show()
+    }
+
+    private fun showScaleDialog(rowHeight: Boolean) {
+        val labels = arrayOf(
+            getString(R.string.settings_small),
+            getString(R.string.settings_medium),
+            getString(R.string.settings_large),
+        )
+        val current = if (rowHeight) prefs.rowHeight else prefs.textSize
+        AlertDialog.Builder(this)
+            .setTitle(if (rowHeight) R.string.settings_row_height else R.string.settings_text_size)
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                if (rowHeight) prefs.rowHeight = which else prefs.textSize = which
+                dialog.dismiss()
+                recreate()
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    private fun showThemeDialog() {
+        val styles = arrayOf(
+            GlassPalette.Style.GLASS,
+            GlassPalette.Style.LIGHT,
+            GlassPalette.Style.DARK,
+            GlassPalette.Style.OLED,
+            GlassPalette.Style.SYSTEM,
+        )
+        val labels = arrayOf(
+            getString(R.string.theme_glass) + " · " + GlassPalette.describeBackend(
+                GlassPalette.Style.GLASS, Build.VERSION.SDK_INT, blurActive
+            ),
+            getString(R.string.theme_light),
+            getString(R.string.theme_dark),
+            getString(R.string.theme_oled),
+            getString(R.string.theme_system),
+        )
+        val current = styles.indexOf(GlassPalette.styleOf(prefs.theme)).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.theme_title)
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                val style = styles[which]
+                prefs.theme = GlassPalette.prefOf(style)
+                BlazerActivity.applyNightMode(prefs.theme)
+                dialog.dismiss()
+                recreate()
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    private fun showHoloDialog() {
+        val labels = arrayOf(
+            getString(R.string.holo_off),
+            getString(R.string.holo_light),
+            getString(R.string.holo_strong),
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.theme_holo)
+            .setSingleChoiceItems(labels, prefs.holoMode) { dialog, which ->
+                prefs.holoMode = which
+                val mode = HoloMode.ofPref(which)
+                paneA.setHoloMode(mode)
+                paneB.setHoloMode(mode)
+                dialog.dismiss()
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------
+    // network places
+
+    /** comrade always exists; places the owner added live in the prefs store. */
+    private fun loadPlaces(): List<Place> {
+        val extra = ArrayList<Place>()
+        prefs.netPlaceEntries.forEachIndexed { index, line ->
+            dev.blazer.files.logic.NetPlaces.decode(line, 100 + index)?.let { extra.add(it) }
+        }
+        return dev.blazer.files.logic.NetPlaces.defaults() + extra
+    }
+
+    private fun showAddPlaceDialog() {
+        // The picker has no network place (see the menu guard in onCreate).
+        if (isPicker()) return
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(12), dp(24), dp(4))
+        }
+        val label = EditText(this).apply { hint = getString(R.string.net_place_label) }
+        val address = EditText(this).apply {
+            hint = getString(R.string.net_place_address)
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        val start = EditText(this).apply {
+            hint = getString(R.string.net_place_start)
+            setText("/")
+        }
+        box.addView(label)
+        box.addView(address)
+        box.addView(start)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.net_add_place)
+            .setView(box)
+            .setPositiveButton(R.string.action_ok, null)
+            .setNegativeButton(R.string.action_cancel, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val existing = NetSession.places
+                val id = dev.blazer.files.logic.NetPlaces.nextId(existing)
+                val parsed = dev.blazer.files.logic.NetPlaces.parseNewPlace(
+                    label.text.toString(),
+                    address.text.toString(),
+                    start.text.toString(),
+                    id,
+                )
+                parsed.onFailure { e ->
+                    address.error = e.message ?: getString(R.string.error_generic)
+                }
+                val place = parsed.getOrNull() ?: return@setOnClickListener
+                val entries = prefs.netPlaceEntries + dev.blazer.files.logic.NetPlaces.encode(place)
+                prefs.netPlaceEntries = entries
+                NetSession.updatePlaces(loadPlaces())
+                NetSession.warmPlace(place)
+                paneA.reloadSources()
+                paneB.reloadSources()
+                toast(getString(R.string.net_place_added, place.label))
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
+    override fun onNetChanged(placeId: Int) {
+        // Rows are refreshed by the panes; nothing else to do here.
+    }
+
+    /**
+     * A host key needs a decision.  An unknown key can be accepted once; a
+     * CHANGED key is a blocking warning and only "Replace" proceeds, with the
+     * old key removed from known_hosts by fs-net.
+     */
+    override fun onHostKey(place: Place, offer: NetStates.Offer) {
+        if (isFinishing || hostKeyDialog?.isShowing == true) return
+        val key = "${place.id}|${offer.fingerprint}"
+        if (hostKeyShownFor == key) return
+        hostKeyShownFor = key
+        val changed = offer.changed || offer.revoked
+        val host = place.host(NetSession.hostIndex(place))
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.net_host_key_title)
+            .setMessage(NetStates.hostKeyText(offer, place.label, host))
+            .setPositiveButton(
+                if (changed) R.string.net_host_key_replace else R.string.net_host_key_accept
+            ) { _, _ ->
+                val done: (Boolean, String) -> Unit = { ok, message ->
+                    if (ok) {
+                        toast(getString(R.string.net_connecting))
+                        paneA.refresh()
+                        paneB.refresh()
+                    } else {
+                        toast(getString(R.string.net_host_key_failed, message))
+                    }
+                }
+                if (changed) NetSession.replace(place, offer.fingerprint, done)
+                else NetSession.accept(place, offer.fingerprint, done)
+            }
+            .setNegativeButton(R.string.net_host_key_cancel) { _, _ ->
+                NetSession.reportFailure(
+                    place,
+                    NetStates.CODE_HOST_KEY_UNKNOWN,
+                    "host key not confirmed",
+                )
+            }
+            .create()
+        dialog.setOnShowListener {
+            if (changed) {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                    .setTextColor(themeColor(R.attr.blazerDanger))
+            }
+        }
+        dialog.setOnDismissListener {
+            if (hostKeyDialog === dialog) {
+                hostKeyDialog = null
+                hostKeyShownFor = null
+            }
+        }
+        hostKeyDialog = dialog
+        dialog.show()
+    }
+
+    private fun togglePaneLayout() {
+        prefs.paneMode = (prefs.paneMode + 1) % 3
+        toast(
+            when (prefs.paneMode) {
+                0 -> "Follow orientation"
+                1 -> "Single pane"
+                else -> "Dual pane"
+            }
+        )
+        recreate()
+    }
+
+    private fun showProperties(source: PaneFragment, target: SelectionEntry) {
+        val view = LayoutInflater.from(this).inflate(android.R.layout.simple_list_item_1, null) as TextView
+        view.setPadding(48, 32, 48, 16)
+        view.text = getString(R.string.props_computing)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.props_title)
+            .setView(view)
+            .setPositiveButton(R.string.action_ok, null)
+            .create()
+        dialog.show()
+
+        fun describe(record: PropertiesRecord?): String {
+            if (record == null) return getString(R.string.error_generic)
+            val sb = StringBuilder()
+            sb.append(getString(R.string.props_name)).append(": ").append(record.name).append('\n')
+            sb.append(getString(R.string.props_path)).append(": ").append(target.displayPath).append('\n')
+            sb.append(getString(R.string.props_type)).append(": ")
+                .append(Format.typeLabel(record.entry.effectiveKind)).append('\n')
+            if (record.isDir) {
+                if (record.isRecursive) {
+                    sb.append(getString(R.string.props_contains)).append(": ")
+                        .append(record.files).append(" files, ").append(record.dirs).append(" folders\n")
+                    sb.append(getString(R.string.props_recursive_size)).append(": ")
+                        .append(Format.size(record.apparent)).append(" (").append(Format.size(record.allocated))
+                        .append(" on disk)\n")
+                }
+            } else {
+                sb.append(getString(R.string.props_size)).append(": ")
+                    .append(Format.size(record.entry.size)).append('\n')
+                record.entry.mtimeNs?.let {
+                    sb.append(getString(R.string.props_modified)).append(": ")
+                        .append(Format.date(it)).append('\n')
+                }
+                record.entry.btimeNs?.let {
+                    sb.append(getString(R.string.props_created)).append(": ")
+                        .append(Format.date(it)).append('\n')
+                }
+                record.entry.atimeNs?.let {
+                    sb.append(getString(R.string.props_accessed)).append(": ")
+                        .append(Format.date(it)).append('\n')
+                }
+            }
+            record.entry.mode?.let {
+                sb.append(getString(R.string.props_mode)).append(": ").append(Format.octal(it)).append(' ')
+                    .append(Format.mode(it)).append('\n')
+            }
+            record.entry.uid?.let { uid ->
+                sb.append(getString(R.string.props_owner)).append(": ").append(uid)
+                    .append(':').append(record.entry.gid ?: 0).append('\n')
+            }
+            return sb.toString()
+        }
+
+        source.loadProperties(target, true) { record ->
+            if (!isFinishing) view.text = describe(record)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // progress
+
+    private fun showProgress() {
+        if (progressDialog?.isShowing == true) return
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_transfer, null)
+        progressViews = view
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.transfer_copying)
+            .setView(view)
+            .setPositiveButton(R.string.action_background, null)
+            .setNeutralButton(R.string.action_pause, null)
+            .setNegativeButton(R.string.action_cancel, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { dialog.dismiss() }
+            buttonIcon(
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE),
+                IconTable.drawableForAction(IconTable.Action.CANCEL),
+                IconTable.TEAL,
+            )
+            buttonIcon(
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL),
+                IconTable.drawableForAction(IconTable.Action.PAUSE),
+                IconTable.TEAL,
+            )
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val job = Transfers.find(progressJob)
+                if (job != null) {
+                    if (job.isPaused) Transfers.resume(job.id) else Transfers.pause(job.id)
+                }
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                Transfers.find(progressJob)?.let { Transfers.cancel(it.id) }
+            }
+        }
+        dialog.setOnDismissListener {
+            progressDialog = null
+            progressViews = null
+        }
+        progressDialog = dialog
+        dialog.show()
+        updateProgress()
+    }
+
+    private fun updateProgress() {
+        val view = progressViews ?: return
+        val dialog = progressDialog ?: return
+        if (!dialog.isShowing) return
+        val jobs = Transfers.activeJobs()
+        if (jobs.isEmpty()) {
+            dialog.dismiss()
+            return
+        }
+        val job = jobs.first()
+        progressJob = job.id
+        dialog.setTitle(
+            when (job.state) {
+                JobSnapshot.STATE_SCANNING -> getString(R.string.transfer_scanning)
+                else -> job.title()
+            }
+        )
+        val file = view.findViewById<TextView>(R.id.tv_file)
+        val counts = view.findViewById<TextView>(R.id.tv_counts)
+        val speed = view.findViewById<TextView>(R.id.tv_speed)
+        val dest = view.findViewById<TextView>(R.id.tv_dest)
+        val bar = view.findViewById<ProgressBar>(R.id.bar_total)
+
+        file.text = job.name.ifEmpty { job.title() }
+        counts.text = getString(R.string.transfer_files, job.filesDone.toString(), job.filesTotal.toString()) +
+            if (job.filesTotal == 0L) "  ·  " + Format.size(job.bytesDone) else ""
+        val eta = Format.eta(job.bytesTotal - job.bytesDone, job.rate)
+        speed.text = buildString {
+            if (job.rate > 0) append(getString(R.string.transfer_speed, Format.size(job.rate)))
+            if (eta != null) {
+                if (isNotEmpty()) append("   ")
+                append(getString(R.string.transfer_eta, eta))
+            }
+        }
+        dest.text = job.destination?.let { getString(R.string.transfer_destination, Core.displayPath(it.display)) }
+            .orEmpty()
+        if (job.bytesTotal > 0) {
+            bar.isIndeterminate = false
+            bar.progress = ((job.bytesDone * 1000) / job.bytesTotal).toInt()
+        } else {
+            bar.isIndeterminate = true
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).text =
+            if (job.isPaused) getString(R.string.action_resume) else getString(R.string.action_pause)
+        buttonIcon(
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL),
+            IconTable.drawableForAction(
+                if (job.isPaused) IconTable.Action.RESUME else IconTable.Action.PAUSE
+            ),
+            IconTable.TEAL,
+        )
+    }
+
+    /** A small tinted icon in a dialog button (the Daemon set, tinted at runtime). */
+    private fun buttonIcon(button: Button, drawableRes: Int, tint: Int) {
+        val d = androidx.core.content.ContextCompat.getDrawable(this, drawableRes)?.mutate()
+        d?.setTint(tint)
+        button.setCompoundDrawablesRelativeWithIntrinsicBounds(d, null, null, null)
+        button.compoundDrawablePadding = dp(6)
+    }
+
+    // ------------------------------------------------------------------
+    // questions
+
+    override fun onJobsChanged() {
+        updateProgress()
+        if (resumed) showNextQuestion()
+    }
+
+    override fun onAllDone() {
+        val last = Transfers.allJobs().lastOrNull()
+        if (last != null) {
+            when (last.state) {
+                JobSnapshot.STATE_DONE -> toast(getString(R.string.transfer_finished))
+                JobSnapshot.STATE_CANCELLED -> toast(getString(R.string.transfer_cancelled))
+                JobSnapshot.STATE_FAILED -> toast(last.errorText ?: getString(R.string.transfer_failed))
+            }
+        }
+        paneA.refresh()
+        paneB.refresh()
+    }
+
+    override fun onQuestion(job: Transfers.Job, question: QuestionRecord) {
+        if (resumed) showNextQuestion()
+    }
+
+    /**
+     * Shows the first pending question, if any.  Questions are re-fetched state
+     * (review R1): a question raised while this screen was stopped is shown as
+     * soon as it resumes.
+     */
+    private fun showNextQuestion() {
+        if (!resumed || questionDialog != null) return
+        val pending = Transfers.pendingQuestions().firstOrNull() ?: return
+        val job = Transfers.find(pending.jobId) ?: return
+        askQuestion(job, pending.question)
+    }
+
+    private fun askQuestion(job: Transfers.Job, q: QuestionRecord) {
+        if (isFinishing) return
+        val options = Answers.offered(q)
+        if (options.isEmpty()) {
+            // Always end in an answer: if nothing is offered, cancel.
+            Transfers.answer(job.id, q.questionId, Answers.dismissBit(q), false)
+            return
+        }
+        var answered = false
+        fun send(bit: Int, all: Boolean, rename: String?) {
+            if (answered) return
+            answered = true
+            val rc = Transfers.answer(job.id, q.questionId, bit, all, rename)
+            if (rc != 0) {
+                // The core refused (stale id or a mask we mis-read).  Re-show
+                // with the fresh question instead of parking the job.
+                main.postDelayed({ showNextQuestion() }, 800)
+            }
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(4))
+        }
+        box.addView(TextView(this).apply {
+            text = questionText(q)
+            textSize = 14f
+        })
+        val applyAll = CheckBox(this).apply {
+            text = Answers.APPLY_ALL
+            visibility = if (Answers.supportsApplyAll(q)) View.VISIBLE else View.GONE
+        }
+        box.addView(applyAll)
+        var renameField: EditText? = null
+        if (options.any { it.bit == QuestionRecord.A_RENAME }) {
+            renameField = EditText(this).apply {
+                // No suggestion from the core: leave it empty instead of
+                // pre-filling the conflicting name, which would just re-ask
+                // (review F21).
+                setText(q.suggestedName)
+                hint = "New name"
+                setSingleLine(true)
+            }
+            box.addView(renameField)
+        }
+
+        lateinit var dialog: AlertDialog
+        for (option in options) {
+            box.addView(Button(this).apply {
+                text = option.label
+                setOnClickListener {
+                    if (option.bit == QuestionRecord.A_RENAME) {
+                        val typed = renameField?.text?.toString()?.trim()
+                        if (typed.isNullOrEmpty()) {
+                            renameField?.error = "Enter a name"
+                            return@setOnClickListener
+                        }
+                        send(option.bit, false, typed)
+                    } else {
+                        send(option.bit, applyAll.isChecked && option.supportsApplyAll, null)
+                    }
+                    dialog.dismiss()
+                }
+            })
+        }
+
+        dialog = AlertDialog.Builder(this)
+            .setTitle(Answers.titleFor(q, job.kind))
+            .setView(box)
+            .setOnCancelListener {
+                // Back or an outside tap must still close the question.
+                send(Answers.dismissBit(q), false, null)
+            }
+            .create()
+        dialog.setOnDismissListener {
+            if (!answered) send(Answers.dismissBit(q), false, null)
+            questionDialog = null
+            main.post { showNextQuestion() }
+        }
+        questionDialog = dialog
+        dialog.show()
+    }
+
+    private fun questionText(q: QuestionRecord): String = when (q.kind) {
+        QuestionRecord.Q_CONFLICT -> buildString {
+            append(getString(R.string.transfer_question_conflict, q.dstName.ifEmpty { q.srcName }))
+            if (q.hasDst) {
+                append("\n\n")
+                append("existing: ").append(Format.size(q.dstSize))
+                q.dstMtimeNs?.let { append(", ").append(Format.date(it)) }
+                append("\nnew: ").append(Format.size(q.srcSize))
+                q.srcMtimeNs?.let { append(", ").append(Format.date(it)) }
+            }
+        }
+        QuestionRecord.Q_INTO_ITSELF ->
+            "“${q.srcName}” is inside “${q.dstName}” — it cannot be copied or moved into itself."
+        QuestionRecord.Q_OVER_ITSELF ->
+            "“${q.srcName}” is the same item as the target."
+        QuestionRecord.Q_ERROR -> q.errorMessage.ifEmpty { q.srcName }
+        else -> q.errorMessage.ifEmpty { q.srcName }
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    // ------------------------------------------------------------------
+
+    protected fun setPickerSummary(text: String) {
+        pickerSummary.text = text
+    }
+
+    protected fun setPickerConfirmLabel(label: String) {
+        pickerConfirm.text = label
+    }
+
+    protected fun setPickerConfirmEnabled(enabled: Boolean) {
+        pickerConfirm.isEnabled = enabled
+    }
+
+    protected fun toast(text: String) {
+        if (isFinishing) return
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    }
+
+    companion object {
+        private const val TAG_A = "paneA"
+        private const val TAG_B = "paneB"
+        private const val REQ_NOTIFICATIONS = 41
+    }
+}

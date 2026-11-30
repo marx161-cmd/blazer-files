@@ -1,0 +1,29 @@
+[package]
+name = "fs-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SMB and SFTP backends (blocking trait, internal runtime only)"
+
+[dependencies]
+fs-types.workspace = true
+fs-backend.workspace = true
+smb.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+tokio.workspace = true
+time.workspace = true
+# known_hosts hashed entries (|1|salt|hmac-sha1) and base64 fields.
+hmac = "0.12"
+sha1 = "0.10"
+data-encoding = "2"
+
+[dev-dependencies]
+tempfile.workspace = true
+fs-local.workspace = true
+fs-archive.workspace = true
+zip.workspace = true
+
+[[example]]
+name = "smb_probe"

@@ -1,0 +1,3040 @@
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/NativeBridge.kt ./android/app/src/main/java/dev/blazer/files/NativeBridge.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/NativeBridge.kt	2026-11-30 03:02:28.346196547 +0100
++++ ./android/app/src/main/java/dev/blazer/files/NativeBridge.kt	2026-11-30 04:11:50.828563403 +0100
+@@ -81,6 +81,16 @@
+     /** Flushes without closing (a read-only handle refuses); 0 or negative. */
+     external fun nativeDocFsync(handle: Long): Int
+ 
++    /**
++     * Truncates the handle's document to 0 bytes; 0 or a negative typed code (a
++     * read-only handle refuses).
++     *
++     * Separate from [nativeDocOpen] on purpose: the provider opens **without**
++     * truncating, creates the proxy fd, and only then truncates, so a failure
++     * before this call (including a refused fd) leaves the file intact.
++     */
++    external fun nativeDocTruncate(handle: Long): Int
++
+     /** The size a proxy fd reports, or -1 when unknown (check the error code). */
+     external fun nativeDocSize(handle: Long): Long
+ 
+@@ -91,6 +101,25 @@
+      */
+     external fun nativeDocClose(handle: Long): Int
+ 
++    // one-shot filesystem operations (provider create / delete / rename)
++    /**
++     * One operation on one location: `op` is `DocumentOps.FS_OP_*` (1 mkdir,
++     * 2 exclusive empty file, 3 remove a file or empty directory, 4 rename),
++     * `other` is the rename destination (null otherwise), `mode` is creation
++     * mode bits (0 = default).  Returns 0, or a negative typed error code that
++     * `documentOps` maps; the text is in [nativeLastError].
++     *
++     * Every one of these is refused for a network place before any connection
++     * is opened, and a rename never replaces an existing name.
++     */
++    external fun nativeFsOp(
++        ctx: Long,
++        op: Int,
++        location: ByteArray,
++        other: ByteArray?,
++        mode: Int,
++    ): Int
++
+     // live refresh
+     external fun nativeWatchStart(ctx: Long, location: ByteArray): Long
+     external fun nativeWatchPoll(handle: Long): ByteArray?
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/picker/PickActivity.kt ./android/app/src/main/java/dev/blazer/files/picker/PickActivity.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/picker/PickActivity.kt	2026-11-30 02:18:30.103718239 +0100
++++ ./android/app/src/main/java/dev/blazer/files/picker/PickActivity.kt	2026-11-30 03:51:38.099201965 +0100
+@@ -429,18 +429,28 @@
+     }
+ 
+     private fun createNamed(name: String, mime: String) {
+-        val dir = activeFragment().currentPath()
+-        if (LocalDoc.treeUri(dir.display) == null) {
+-            // CREATE outside the shared volume needs a DocumentsProvider of our
+-            // own; refuse instead of creating a file the caller cannot open.
+-            toast("Saving is only supported on the shared volume yet")
++        val pane = activeFragment()
++        val dir = pane.currentPath()
++        // The pane's own backend decides where a create goes, never the path
++        // text: a network place's remote path can look exactly like a local one.
++        val place = DocUri.createPlace(pane.currentKind(), dir.bytes) ?: run {
++            toast(getString(R.string.error_generic))
+             return
+         }
+         // createDocument wants the *document* URI of the parent directory, not
+         // the tree URI.
+-        val parent = LocalDoc.documentUri(dir.display) ?: run {
+-            toast("Saving is only supported on the shared volume yet")
+-            return
++        val parent = if (place.primaryVolume) {
++            // The shared volume keeps the stock ExternalStorageProvider's URIs,
++            // exactly as the open and tree results do, so grants other apps
++            // already persisted stay valid.
++            LocalDoc.documentUri(dir.display) ?: run {
++                toast(getString(R.string.error_generic))
++                return
++            }
++        } else {
++            // Outside it only our own provider can create: Termux home, `/`,
++            // `/data/local/tmp` (phase 3c).
++            DocumentsContract.buildDocumentUri(DocUri.authority(packageName), place.documentId)
+         }
+         val created = runCatching {
+             DocumentsContract.createDocument(contentResolver, parent, mime, name)
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt ./android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt	2026-11-30 03:02:45.712807594 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/BlazerDocumentsProvider.kt	2026-11-30 05:31:24.730413004 +0100
+@@ -12,10 +12,12 @@
+ import java.io.File
+ import java.io.FileNotFoundException
+ import java.io.IOException
++import java.nio.file.Files
++import java.nio.file.LinkOption
+ import java.util.Locale
+ 
+ /**
+- * Our own DocumentsProvider (plan `2026-11-29-documents-provider`, phases 1-2).
++ * Our own DocumentsProvider (plan `2026-11-29-documents-provider`, phases 1-3).
+  *
+  * Six roots are published: `sd` and `dl` are read with `java.io.File` exactly as
+  * in phase 1; `termux`, `apps`, `root` and `tmp` are served by the Rust core
+@@ -27,8 +29,16 @@
+  * where a write can actually be served, and `openDocument` accepts all six
+  * Android modes.  Local roots keep a real kernel fd with the matching mode;
+  * root kinds get a seekable proxy fd whose callback serves both directions.
+- * No create, delete, rename or move yet, so no `FLAG_DIR_SUPPORTS_CREATE` and
+- * no other capability flag.  A docId is decoded by [DocIds] and anything
++ *
++ * Create / delete / rename / move (phase 3c): one directory can take new
++ * children where create is implemented (`FLAG_DIR_SUPPORTS_CREATE`), every
++ * published root advertises `Root.FLAG_SUPPORTS_CREATE`, and a document is
++ * deleted, renamed or moved only when that operation can actually be served.
++ * Removal is single-node (a non-empty folder is refused, never walked) and a
++ * move never crosses roots (that is a copy, a job-engine task).  A network
++ * place advertises none of these and is refused.
++ *
++ * A docId is decoded by [DocIds] and anything
+  * outside the published roots fails with `FileNotFoundException`, so the
+  * default `DocumentsProvider` behaviour cannot leak a root we did not intend to
+  * publish.
+@@ -60,9 +70,9 @@
+             row.add(Root.COLUMN_ROOT_ID, docId)
+             row.add(Root.COLUMN_DOCUMENT_ID, docId)
+             row.add(Root.COLUMN_TITLE, root.title)
+-            // Local files only; no SUPPORTS_CREATE, because create is not
+-            // implemented and a flag would be a promise we break on use.
+-            row.add(Root.COLUMN_FLAGS, Root.FLAG_LOCAL_ONLY)
++            // Local files only; create inside the root is advertised where it
++            // is implemented (the `apps:` root lists packages, so it is not).
++            row.add(Root.COLUMN_FLAGS, DocumentOps.rootFlags(root.kind))
+         }
+         return cursor
+     }
+@@ -325,6 +335,324 @@
+         return DocIds.isChild(parent, child)
+     }
+ 
++    // ------------------------------------------------- create / delete / rename
++
++    /**
++     * Create one document under [parentDocumentId] and return its id.
++     *
++     * `mimeType == MIME_TYPE_DIR` is the framework's "new folder" request and
++     * becomes one `mkdir`; anything else is one empty file created
++     * **exclusively**, so an existing name is refused instead of truncated.
++     * Both are durable before this returns (the core's `finish`), because the
++     * caller queries and opens the new id in a separate call.
++     *
++     * The name is one path segment (see [DocumentOps.nameProblem]); a name with
++     * a separator, a NUL or a `.`/`..` step is refused rather than sanitised.
++     * Nothing is chmod-ed or chown-ed here: for a root kind the daemon's
++     * owner-inherit (a new file takes its folder's owner and label) is what
++     * makes the file usable by whoever owns that folder.
++     */
++    override fun createDocument(
++        parentDocumentId: String,
++        mimeType: String,
++        displayName: String,
++    ): String {
++        val parent = published(parentDocumentId)
++        DocumentOps.nameProblem(displayName)?.let {
++            throw FileNotFoundException("cannot create '$displayName': $it")
++        }
++        val directory = mimeType == Document.MIME_TYPE_DIR
++        return when (kindOf(parent)) {
++            DocIds.Kind.NETWORK ->
++                throw FileNotFoundException("root not published: ${parent.rootId}")
++            // `apps:` itself lists packages; it is not a folder to create in,
++            // even though its children (packages) are.
++            DocIds.Kind.SYNTHETIC -> {
++                requireFolder(parent)
++                createRoot(parent, displayName, directory)
++            }
++            DocIds.Kind.LOCAL -> createLocal(parent, displayName, directory)
++            DocIds.Kind.SYSTEM_ROOT -> createRoot(parent, displayName, directory)
++        }
++    }
++
++    /** Refuses the synthetic `apps:` node, which names a listing, not a folder. */
++    private fun requireFolder(doc: DocIds.Doc) {
++        if (doc.pkg == null && kindOf(doc) == DocIds.Kind.SYNTHETIC) {
++            throw FileNotFoundException("not a folder: ${DocIds.encode(doc)}")
++        }
++    }
++
++    /** Phase 1 storage: a real directory entry, `mkdir`/`O_EXCL` and nothing else. */
++    private fun createLocal(parent: DocIds.Doc, name: String, directory: Boolean): String {
++        val dir = fileFor(parent)
++        if (!dir.isDirectory) {
++            throw FileNotFoundException("not a directory: ${DocIds.encode(parent)}")
++        }
++        // `name` has no separator (checked by the caller); the canonical parent
++        // is inside the root, so the child is too.
++        val child = File(dir, name)
++        if (present(child)) throw FileNotFoundException("already exists: $name")
++        val created = try {
++            if (directory) child.mkdir() else child.createNewFile()
++        } catch (e: SecurityException) {
++            false
++        } catch (e: IOException) {
++            // `createNewFile()` returns false only for EEXIST and throws for
++            // every other errno: EACCES (a picker in `sd:` → `Android/data`,
++            // which all-files access does not cover), ENAMETOOLONG (a name over
++            // NAME_MAX; `nameProblem` has no length cap), ENOSPC.  This method's
++            // contract is FileNotFoundException — a checked IOException would
++            // cross the content-provider boundary undeclared (review 3c F1).
++            false
++        }
++        if (!created) throw FileNotFoundException("cannot create '$name'")
++        return childDocId(parent, name.toByteArray(Charsets.UTF_8))
++            ?: throw FileNotFoundException("cannot address the new document '$name'")
++    }
++
++    /** A root-kind folder: one `mkdir`/exclusive create through the core. */
++    private fun createRoot(parent: DocIds.Doc, name: String, directory: Boolean): String {
++        val encoded = childDocId(parent, name.toByteArray(Charsets.UTF_8))
++            ?: throw FileNotFoundException("cannot address '$name' in ${DocIds.encode(parent)}")
++        val child = DocIds.decode(encoded).getOrElse {
++            throw FileNotFoundException("cannot address '$name' in ${DocIds.encode(parent)}")
++        }
++        val location = rootLocation(child)
++        val result = ProviderIo.create(location, directory)
++        if (!result.ok) {
++            if (result.code == DocumentOps.CORE_EXISTS) {
++                throw FileNotFoundException("already exists: $name")
++            }
++            throw FileNotFoundException(
++                "cannot create '$name' in ${DocIds.encode(parent)}${result.reason}${sessionNote()}"
++            )
++        }
++        return encoded
++    }
++
++    /**
++     * Delete one file, symlink or **empty** directory.
++     *
++     * A non-empty directory is `UnsupportedOperationException("folder is not
++     * empty")` — never a recursive delete: a document provider has no conflict
++     * question to ask, so a tree delete here would be unrecoverable.  A root
++     * document (`termux:`, `apps:<pkg>`) is refused outright.
++     */
++    override fun deleteDocument(documentId: String) {
++        val doc = published(documentId)
++        if (doc.rel.isEmpty()) {
++            throw UnsupportedOperationException("a root cannot be deleted")
++        }
++        when (kindOf(doc)) {
++            DocIds.Kind.NETWORK ->
++                throw FileNotFoundException("root not published: ${doc.rootId}")
++            DocIds.Kind.LOCAL -> deleteLocal(doc)
++            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> deleteRoot(doc)
++        }
++    }
++
++    private fun deleteLocal(doc: DocIds.Doc) {
++        // The entry, not what a final symlink points at: the row is the link,
++        // so deleting it must unlink the link and leave its target alone.
++        val file = fileFor(doc, followFinalLink = false)
++        if (!present(file)) throw FileNotFoundException("no document: ${DocIds.encode(doc)}")
++        if (isDirectoryEntry(file)) {
++            val children = try {
++                file.listFiles()
++            } catch (e: SecurityException) {
++                null
++            } ?: throw FileNotFoundException("cannot list: ${DocIds.encode(doc)}")
++            if (children.isNotEmpty()) throw UnsupportedOperationException("folder is not empty")
++        }
++        val deleted = try {
++            file.delete()
++        } catch (e: SecurityException) {
++            false
++        }
++        if (!deleted) throw FileNotFoundException("cannot delete: ${DocIds.encode(doc)}")
++    }
++
++    private fun deleteRoot(doc: DocIds.Doc) {
++        val result = ProviderIo.remove(rootLocation(doc))
++        if (result.ok) return
++        // The daemon's rmdir answer for a folder with entries: the only error
++        // that must reach the caller as "not empty" rather than as a failure.
++        if (result.code == DocumentOps.CORE_NOT_EMPTY) {
++            throw UnsupportedOperationException("folder is not empty")
++        }
++        throw FileNotFoundException(
++            "cannot delete ${DocIds.encode(doc)}${result.reason}${sessionNote()}"
++        )
++    }
++
++    /**
++     * Rename one document inside its own folder and return the new id.
++     *
++     * The parent is preserved byte for byte, so this can never move the
++     * document: a name with a separator is refused, not interpreted.  An
++     * existing name is refused in both directions (the core's rename is
++     * `no_replace`, the local path checks first), so a rename never replaces
++     * another document.
++     */
++    override fun renameDocument(documentId: String, displayName: String): String {
++        val source = published(documentId)
++        if (source.rel.isEmpty()) {
++            throw UnsupportedOperationException("a root cannot be renamed")
++        }
++        DocumentOps.nameProblem(displayName)?.let {
++            throw FileNotFoundException("cannot rename to '$displayName': $it")
++        }
++        // Renaming to the name it already has is not a rename.  DocumentsUI's
++        // dialog sends exactly this when OK is pressed without editing the name,
++        // and both branches would otherwise fail: the local one on `present(to)`
++        // (that is the source itself) and the daemon one on `RENAME_NOREPLACE`.
++        if (DocumentOps.isSameName(source, displayName)) return DocIds.encode(source)
++        val target = DocumentOps.withName(source, displayName)
++            ?: throw FileNotFoundException("cannot address '$displayName'")
++        return when (kindOf(source)) {
++            DocIds.Kind.NETWORK ->
++                throw FileNotFoundException("root not published: ${source.rootId}")
++            DocIds.Kind.LOCAL -> moveLocal(source, target)
++            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> moveRoot(source, target)
++        }
++    }
++
++    /**
++     * Move one document to another folder of the **same** root.
++     *
++     * Only a same-root move is implemented: the core's rename refuses to cross
++     * two backends (a network place, another root), and a cross-root move needs
++     * a copy plus a delete — a job-engine task with progress and conflicts, not
++     * something a provider call may do behind the caller's back.  A cross-root
++     * request is therefore `UnsupportedOperationException`, never an implicit
++     * copy.  [sourceParentDocumentId] has to name the folder the document is
++     * really in, so a caller cannot move something it never listed.
++     */
++    override fun moveDocument(
++        sourceDocumentId: String,
++        sourceParentDocumentId: String,
++        targetParentDocumentId: String,
++    ): String {
++        val source = published(sourceDocumentId)
++        val fromParent = published(sourceParentDocumentId)
++        val toParent = published(targetParentDocumentId)
++        if (source.rel.isEmpty()) {
++            throw UnsupportedOperationException("a root cannot be moved")
++        }
++        if (!isInParent(source, fromParent)) {
++            throw FileNotFoundException("no document in that folder: $sourceDocumentId")
++        }
++        if (source.rootId != toParent.rootId) {
++            throw UnsupportedOperationException(
++                "moving a document between two roots needs a copy and is not supported yet"
++            )
++        }
++        requireFolder(toParent)
++        val target = docUnder(toParent, DocumentOps.lastSegmentOf(source.rel))
++            ?: throw FileNotFoundException(
++                "cannot address '${DocIds.displayName(source)}' in ${DocIds.encode(toParent)}"
++            )
++        if (target.rel.contentEquals(source.rel)) return sourceDocumentId
++        return when (kindOf(source)) {
++            DocIds.Kind.NETWORK ->
++                throw FileNotFoundException("root not published: ${source.rootId}")
++            DocIds.Kind.LOCAL -> moveLocal(source, target)
++            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> moveRoot(source, target)
++        }
++    }
++
++    /**
++     * One local rename: `File.renameTo`, which is a rename and never a copy.
++     *
++     * `renameTo` is deliberate.  `Files.move` without `ATOMIC_MOVE` falls back
++     * to copy + delete on `EXDEV`, which is exactly the implicit cross-filesystem
++     * copy this provider must not do; a failed `renameTo` is reported instead.
++     *
++     * An existing destination is refused **unless it is the source itself**: a
++     * case-only rename (`a.txt` → `A.txt`) on a case-insensitive volume resolves
++     * both names to one entry, and refusing it would make the case change
++     * impossible.  This mirrors `fs-local`'s own same-`(dev,ino)` escape for
++     * `RENAME_NOREPLACE` (`local.rs`, W4).  On a case-sensitive volume the two
++     * names are simply different files, so nothing changes there.
++     */
++    private fun moveLocal(source: DocIds.Doc, target: DocIds.Doc): String {
++        val from = fileFor(source, followFinalLink = false)
++        val to = fileFor(target, followFinalLink = false)
++        if (!present(from)) throw FileNotFoundException("no document: ${DocIds.encode(source)}")
++        val dir = to.parentFile
++            ?: throw FileNotFoundException("cannot move to the root of a place")
++        if (!dir.isDirectory) {
++            throw FileNotFoundException("not a directory: ${DocIds.encode(target)}")
++        }
++        if (present(to) && !sameEntry(from, to)) {
++            throw FileNotFoundException("already exists: ${DocIds.displayName(target)}")
++        }
++        val moved = try {
++            from.renameTo(to)
++        } catch (e: SecurityException) {
++            false
++        }
++        if (!moved) {
++            throw FileNotFoundException(
++                "cannot move ${DocIds.encode(source)} to '${DocIds.displayName(target)}'"
++            )
++        }
++        return DocIds.encode(target)
++    }
++
++    /** One root-kind rename through the core; a cross-backend move is typed. */
++    private fun moveRoot(source: DocIds.Doc, target: DocIds.Doc): String {
++        val result = ProviderIo.rename(rootLocation(source), rootLocation(target))
++        if (result.ok) return DocIds.encode(target)
++        if (result.code == DocumentOps.CORE_EXISTS) {
++            throw FileNotFoundException("already exists: ${DocIds.displayName(target)}")
++        }
++        if (result.code == DocumentOps.CORE_CROSS_DEVICE) {
++            throw UnsupportedOperationException(
++                "moving a document between two filesystems needs a copy and is not supported yet"
++            )
++        }
++        throw FileNotFoundException(
++            "cannot move ${DocIds.encode(source)} to '${DocIds.displayName(target)}'" +
++                result.reason + sessionNote()
++        )
++    }
++
++    /** True when [child] really sits directly inside [parent] of the same root. */
++    private fun isInParent(child: DocIds.Doc, parent: DocIds.Doc): Boolean {
++        if (child.rootId != parent.rootId || child.pkg != parent.pkg) return false
++        val expected = DocumentOps.parentRelOf(child.rel) ?: return false
++        return expected.contentEquals(parent.rel)
++    }
++
++    /** The canonical id of a child of [parent] named [name], or null. */
++    private fun docUnder(parent: DocIds.Doc, name: ByteArray): DocIds.Doc? {
++        val encoded = childDocId(parent, name) ?: return null
++        return DocIds.decode(encoded).getOrNull()
++    }
++
++    /** True when both names are the same filesystem entry (a case-only rename). */
++    private fun sameEntry(a: File, b: File): Boolean = try {
++        Files.isSameFile(a.toPath(), b.toPath())
++    } catch (e: Exception) {
++        false
++    }
++
++    /** True when the entry exists, without following a final symlink. */
++    private fun present(file: File): Boolean = try {
++        Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
++    } catch (e: Exception) {
++        file.exists()
++    }
++
++    /** True when the entry is a real directory (a symlink to one is not). */
++    private fun isDirectoryEntry(file: File): Boolean = try {
++        Files.isDirectory(file.toPath(), LinkOption.NOFOLLOW_LINKS)
++    } catch (e: Exception) {
++        file.isDirectory
++    }
++
+     // ------------------------------------------------------------------ names
+ 
+     /** An application label for an apps package document, when one resolves. */
+@@ -453,10 +781,14 @@
+      * cannot be addressed and ISO-8859-1 is *not* reversible there.  Such a
+      * name fails closed instead of silently resolving to a different file.
+      *
+-     * The result is canonicalised and checked to stay inside the root, so a
+-     * symlink cannot be used to read outside it.
++     * The result is checked to stay inside the root, so a symlink cannot be
++     * used to read outside it.  [followFinalLink] decides what the returned
++     * [File] is for: `true` (reading, creating inside) resolves the final
++     * symlink, so a link inside the root is served like `ls -L`; `false`
++     * (deleting, renaming) keeps the entry, so the link itself is what is
++     * deleted or renamed and its target is never touched.
+      */
+-    private fun fileFor(doc: DocIds.Doc): File {
++    private fun fileFor(doc: DocIds.Doc, followFinalLink: Boolean = true): File {
+         val root = DocIds.root(doc.rootId)
+         val base = root?.path ?: throw FileNotFoundException("not a path root: ${doc.rootId}")
+         val baseBytes = base.toByteArray(Charsets.UTF_8)
+@@ -465,8 +797,10 @@
+         if (!name.toByteArray(Charsets.UTF_8).contentEquals(pathBytes)) {
+             throw FileNotFoundException("name is not valid UTF-8 (phase 1 cannot address it)")
+         }
+-        return canonicalInside(base, File(name))
++        val entry = File(name)
++        val inside = canonicalInside(base, entry)
+             ?: throw FileNotFoundException("outside the root: $doc")
++        return if (followFinalLink) inside else entry
+     }
+ 
+     /**
+@@ -535,9 +869,10 @@
+     /**
+      * One document row.  [Document.COLUMN_SIZE] is set for files only, and
+      * [Document.COLUMN_LAST_MODIFIED] only when the backend knows a time.
+-     * Flags come from [documentFlags]: a writable file gets
+-     * `FLAG_SUPPORTS_WRITE` only where a write can actually be served, and a
+-     * directory gets none (create is phase 3c, with its flag).
++     * Flags come from [DocumentOps.documentFlags]: write, create, delete and
++     * rename only where the operation can actually be served, nothing for a
++     * network place, and no `FLAG_SUPPORTS_MOVE` while a cross-root move is
++     * refused.
+      */
+     private fun addRow(
+         cursor: MatrixCursor,
+@@ -552,13 +887,19 @@
+         // order are the whole contract (see documentRowValues).
+         // Named arguments on purpose: `mtimeMs` and `size` are both `Long?`, and
+         // swapping them would compile and silently mis-fill two columns.
++        val kind = kindOf(doc)
+         val values = documentRowValues(
+             documentId = DocIds.encode(doc),
+             displayName = displayName,
+             mime = mime,
+             mtimeMs = mtimeMs,
+             size = size,
+-            flags = documentFlags(kindOf(doc), isDirectory = mime == Document.MIME_TYPE_DIR),
++            flags = DocumentOps.documentFlags(
++                kind = kind,
++                isDirectory = mime == Document.MIME_TYPE_DIR,
++                isRoot = doc.rel.isEmpty(),
++                canCreate = DocumentOps.canCreateIn(kind, hasPath = doc.pkg != null || kind != DocIds.Kind.SYNTHETIC),
++            ),
+         )
+         for (value in values) row.add(value)
+     }
+@@ -651,8 +992,8 @@
+  * used to put the size in the date column (and leave the size 0).  Pure Kotlin
+  * on purpose: no Android type is touched, so the host test can pin the layout.
+  *
+- * [flags] is the capability word: `FLAG_SUPPORTS_WRITE` for a file that can be
+- * written through the provider, 0 otherwise (see [documentFlags]).
++ * [flags] is the capability word: what the document can actually do through the
++ * provider (`DocumentOps.documentFlags`), 0 where nothing is implemented.
+  */
+ internal fun documentRowValues(
+     documentId: String,
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/provider/DocumentOps.kt ./android/app/src/main/java/dev/blazer/files/provider/DocumentOps.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/provider/DocumentOps.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/DocumentOps.kt	2026-11-30 05:30:18.250088869 +0100
+@@ -0,0 +1,215 @@
++package dev.blazer.files.provider
++
++/**
++ * The rules of the provider's create / delete / rename / move operations (task
++ * 3c), as plain Kotlin.
++ *
++ * Nothing here touches an Android type, so the host tests pin every rule
++ * without Robolectric, and [BlazerDocumentsProvider] is the only place that
++ * turns a rule into a call.  The op numbers and the error codes are the bridge
++ * contract (`android/rust-jni/src/abi.rs`, `fsop.rs`), pinned by
++ * `DocumentOpsTest` against `NativeBridge`'s documentation and by
++ * `rust-jni/tests/fs_op.rs` against the core.
++ *
++ * Capability flags are computed here rather than inline in the provider so that
++ * "advertise only what is implemented" is one pure function with tests, not a
++ * claim spread over three call sites.
++ */
++internal object DocumentOps {
++
++    // -------------------------------------------------------------- contract
++
++    /** `blazer_fs_op` op numbers (`blazer_fs_core::abi::FS_OP_*`). */
++    const val FS_OP_MKDIR = 1
++    const val FS_OP_CREATE_FILE = 2
++    const val FS_OP_REMOVE = 3
++    const val FS_OP_RENAME = 4
++
++    /** The typed core codes these rules have to recognise. */
++    const val CORE_EXISTS = 2
++    const val CORE_NOT_EMPTY = 5
++    const val CORE_CROSS_DEVICE = 8
++
++    /**
++     * The op one create request means: `Document.MIME_TYPE_DIR` is the
++     * framework's "new folder" and becomes `mkdir`; anything else is one empty
++     * file.
++     */
++    fun createOp(directory: Boolean): Int = if (directory) FS_OP_MKDIR else FS_OP_CREATE_FILE
++
++    // `DocumentsContract.Document` / `Root` capability bits, restated as values
++    // (the unit-test android.jar zeroes every constant field, so a test that
++    // read them from the framework would assert 0 == 0).
++    /** `Document.FLAG_SUPPORTS_WRITE`. */
++    const val FLAG_SUPPORTS_WRITE = 0x00000200
++    /** `Document.FLAG_SUPPORTS_DELETE`. */
++    const val FLAG_SUPPORTS_DELETE = 0x00000004
++    /** `Document.FLAG_SUPPORTS_RENAME`. */
++    const val FLAG_SUPPORTS_RENAME = 0x00000002
++    /** `Document.FLAG_DIR_SUPPORTS_CREATE` (a directory that takes new children). */
++    const val FLAG_DIR_SUPPORTS_CREATE = 0x00000008
++    /** `Root.FLAG_SUPPORTS_CREATE` (the picker may create inside this root). */
++    const val ROOT_FLAG_SUPPORTS_CREATE = 0x00000008
++    /** `Root.FLAG_LOCAL_ONLY`. */
++    const val ROOT_FLAG_LOCAL_ONLY = 0x00000004
++
++    /**
++     * `Document.FLAG_SUPPORTS_MOVE` (1 << 6).
++     *
++     * **Deliberately not advertised.**  `moveDocument` is implemented only inside
++     * one root; a move to another root is a copy plus a delete, which does not
++     * exist yet, so the provider throws there.  A flag cannot say "same root
++     * only", and DocumentsUI's "Move to" would offer folders it cannot move to —
++     * so the bit is never set.  The value is kept here for the test that pins
++     * that, and so the next round finds it by name.
++     */
++    const val FLAG_SUPPORTS_MOVE_NOT_ADVERTISED = 0x00000040
++
++    // ------------------------------------------------------------------ names
++
++    /**
++     * Why [name] cannot be a new document name, or `null` when it can.
++     *
++     * A name is one path segment: a separator would create somewhere else, a
++     * NUL is not addressable, and `.`/`..` are directory steps, not names.  The
++     * check is on the *decoded* text the caller sent, so a name it could not
++     * mean is refused instead of being quietly reinterpreted.
++     */
++    fun nameProblem(name: String): String? {
++        if (name.isEmpty()) return "the name is empty"
++        if (name == "." || name == "..") return "the name is a directory step"
++        for (c in name) {
++            if (c == '/') return "the name contains a separator"
++            if (c == '\u0000') return "the name contains a NUL byte"
++        }
++        return null
++    }
++
++    /** [rel] without its last segment, or `null` when [rel] is the root itself. */
++    fun parentRelOf(rel: ByteArray): ByteArray? {
++        if (rel.isEmpty()) return null
++        var at = rel.size
++        while (at > 0 && rel[at - 1] != SLASH) at--
++        return if (at <= 1) ByteArray(0) else rel.copyOfRange(0, at - 1)
++    }
++
++    /** [rel]'s last segment; empty for an empty [rel]. */
++    fun lastSegmentOf(rel: ByteArray): ByteArray {
++        var at = rel.size
++        while (at > 0 && rel[at - 1] != SLASH) at--
++        return rel.copyOfRange(at, rel.size)
++    }
++
++    /** [parentRel] + `/` + [name], or just [name] below the root. */
++    fun childRelOf(parentRel: ByteArray, name: ByteArray): ByteArray {
++        if (parentRel.isEmpty()) return name
++        val out = ByteArray(parentRel.size + 1 + name.size)
++        System.arraycopy(parentRel, 0, out, 0, parentRel.size)
++        out[parentRel.size] = SLASH
++        System.arraycopy(name, 0, out, parentRel.size + 1, name.size)
++        return out
++    }
++
++    /**
++     * [source] with its last segment replaced by [name], or `null` when the
++     * codec refuses it ([source] is a root, or the name is not addressable).
++     *
++     * The parent is preserved byte for byte: a rename inside the same folder
++     * never changes the folder.
++     */
++    fun withName(source: DocIds.Doc, name: String): DocIds.Doc? {
++        val parent = parentRelOf(source.rel) ?: return null
++        if (nameProblem(name) != null) return null
++        val rel = childRelOf(parent, name.toByteArray(Charsets.UTF_8))
++        val encoded = try {
++            if (source.pkg != null) {
++                DocIds.encodeApps(source.pkg, rel)
++            } else {
++                DocIds.encodePath(source.rootId, rel)
++            }
++        } catch (e: IllegalArgumentException) {
++            return null
++        }
++        return DocIds.decode(encoded).getOrNull()
++    }
++
++    /**
++     * True when [name] is already the document's own name, so a "rename" to it
++     * is not a rename at all (pressing OK in DocumentsUI's dialog without
++     * editing the name sends exactly this).
++     *
++     * Compared as **bytes** against the path segment, not through
++     * [DocIds.displayName]: a name whose bytes are not valid UTF-8 displays with
++     * replacement characters, and comparing the display text would then claim
++     * two different names are equal.  A case change is not "the same name" —
++     * that is a real rename, handled by the providers' own rules.
++     */
++    fun isSameName(source: DocIds.Doc, name: String): Boolean =
++        lastSegmentOf(source.rel).contentEquals(name.toByteArray(Charsets.UTF_8))
++
++    // ------------------------------------------------------------------ flags
++
++    /**
++     * True when a directory of [kind] can take new children.  [hasPath] is
++     * false only for the synthetic `apps:` node itself, which names a listing
++     * of packages rather than a directory.
++     */
++    fun canCreateIn(kind: DocIds.Kind, hasPath: Boolean): Boolean = when (kind) {
++        DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT -> true
++        DocIds.Kind.SYNTHETIC -> hasPath
++        DocIds.Kind.NETWORK -> false
++    }
++
++    /**
++     * The capability word of one document row.
++     *
++     * - a network document advertises nothing: every write, create, delete and
++     *   rename on a place is refused in the core before it connects, so a flag
++     *   would be a promise we break on use;
++     * - a file advertises write, delete and rename;
++     * - a directory advertises delete and rename, plus
++     *   [FLAG_DIR_SUPPORTS_CREATE] when [canCreate] says new children can be
++     *   created in it;
++     * - a **root** document (`termux:`, `apps:`, `apps:<pkg>`) is never
++     *   deleted or renamed — deleting `termux:` would delete Termux home — so it
++     *   only ever keeps the create flag its directories need.
++     *
++     * Everything advertised here is implemented.  `moveDocument` works only
++     * inside one root, and a flag cannot express that, so
++     * [FLAG_SUPPORTS_MOVE_NOT_ADVERTISED] is never set (a "Move to" for another
++     * root would fail on use).
++     */
++    fun documentFlags(
++        kind: DocIds.Kind,
++        isDirectory: Boolean,
++        isRoot: Boolean,
++        canCreate: Boolean,
++    ): Int {
++        if (kind == DocIds.Kind.NETWORK) return 0
++        var flags = if (isDirectory) {
++            if (canCreate) FLAG_DIR_SUPPORTS_CREATE else 0
++        } else {
++            FLAG_SUPPORTS_WRITE
++        }
++        if (isRoot) return flags
++        flags = flags or FLAG_SUPPORTS_DELETE or FLAG_SUPPORTS_RENAME
++        return flags
++    }
++
++    /**
++     * The flags of one published root row.
++     *
++     * `Root.FLAG_SUPPORTS_CREATE` is advertised only where create *inside the
++     * root* is implemented: every path root can (local storage and the root
++     * daemon both serve it), but the synthetic `apps:` root lists packages and
++     * `createDocument` there always fails ("not a folder"), so it must not offer
++     * "New file"/"New folder".  Same rule as [canCreateIn], one row up.
++     */
++    fun rootFlags(kind: DocIds.Kind): Int = when (kind) {
++        DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT ->
++            ROOT_FLAG_LOCAL_ONLY or ROOT_FLAG_SUPPORTS_CREATE
++        DocIds.Kind.SYNTHETIC, DocIds.Kind.NETWORK -> ROOT_FLAG_LOCAL_ONLY
++    }
++
++    private const val SLASH: Byte = '/'.code.toByte()
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/provider/DocUri.kt ./android/app/src/main/java/dev/blazer/files/provider/DocUri.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/provider/DocUri.kt	2026-11-30 01:28:27.743682456 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/DocUri.kt	2026-11-30 03:51:33.168029844 +0100
+@@ -109,6 +109,31 @@
+         return isPrefix(PRIMARY, canonical)
+     }
+ 
++    /**
++     * Where a CREATE under one picker path has to be served.
++     *
++     * @property primaryVolume `true` = the stock ExternalStorageProvider (the
++     *   shared volume keeps its URIs, so grants other apps already persisted
++     *   stay valid); `false` = our own provider, whose parent document id is
++     *   [documentId].
++     */
++    class CreatePlace(val primaryVolume: Boolean, val documentId: String)
++
++    /**
++     * The provider a create under [kind]/[path] goes through, or `null` when
++     * none can serve it (a network place, a host tree, a path outside every
++     * published root).
++     *
++     * [kind] is the pane's own backend kind, never guessed from the path text:
++     * a network place's remote path may look exactly like a local one, and
++     * creating a *local* file at a name the caller saw on the server would be
++     * the phase-2b F2 mistake in write form.
++     */
++    fun createPlace(kind: Int, path: ByteArray): CreatePlace? {
++        val documentId = documentIdFor(kind, path) ?: return null
++        return CreatePlace(isPrimary(path), documentId)
++    }
++
+     // ------------------------------------------------------------------ internal
+ 
+     /**
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/provider/OpenMode.kt ./android/app/src/main/java/dev/blazer/files/provider/OpenMode.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/provider/OpenMode.kt	2026-11-30 03:07:57.494784790 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/OpenMode.kt	2026-11-30 04:12:13.179343998 +0100
+@@ -21,6 +21,12 @@
+  *
+  * Code 4 exists because `rwt` is read+write *and* truncating, and codes 0-3
+  * cannot express that combination.
++ *
++ * `truncate` is the mode's *intent*, served by a separate `nativeDocTruncate`
++ * call the provider makes only after the fd exists (fix round 1 of task 3c: a
++ * truncating open that could still fail emptied a file it reported an error
++ * for).  The core open never truncates, and a `w` fd's reported size is 0 from
++ * the handoff.
+  */
+ internal class OpenMode private constructor(
+     val text: String,
+@@ -28,7 +34,10 @@
+     val native: Int,
+     val read: Boolean,
+     val write: Boolean,
+-    /** Truncate at open (the core does it; the fd mode must not repeat it). */
++    /**
++     * This mode asks for a **truncated** file.  The open does not do it: the
++     * provider truncates last, through `nativeDocTruncate` (see [ProviderIo]).
++     */
+     val truncate: Boolean,
+     /** Every write lands at the end; the caller's offset is ignored. */
+     val append: Boolean,
+@@ -66,23 +75,9 @@
+     }
+ }
+ 
+-/** `Document.FLAG_SUPPORTS_WRITE` (the host test pins the value). */
+-internal const val FLAG_SUPPORTS_WRITE = 0x00000200
+-
+-/**
+- * The document flags for one row.  A file is writable only when a write can
+- * actually be served: local storage and the root kinds can; a network place
+- * cannot yet (review 3a F1 refuses its write modes), so it never advertises
+- * one.  Directories get no flag at all — `FLAG_DIR_SUPPORTS_CREATE` arrives
+- * together with `createDocument` in phase 3c, never before.
+- */
+-internal fun documentFlags(kind: DocIds.Kind, isDirectory: Boolean): Int {
+-    if (isDirectory) return 0
+-    return when (kind) {
+-        DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> FLAG_SUPPORTS_WRITE
+-        DocIds.Kind.NETWORK -> 0
+-    }
+-}
++// The mode table, the high-water size and the errno map of a proxy fd live
++// here; the row's capability flags (including `FLAG_SUPPORTS_WRITE`) are
++// `DocumentOps.documentFlags`, beside the operations they advertise.
+ 
+ /**
+  * The size a writable proxy fd reports after `written` bytes were written at
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt ./android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt	2026-11-30 03:16:48.009420455 +0100
++++ ./android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt	2026-11-30 05:30:29.587485240 +0100
+@@ -14,6 +14,7 @@
+ import dev.blazer.files.wire.ListingModel
+ import dev.blazer.files.wire.PropertiesRecord
+ import java.io.FileNotFoundException
++import java.io.IOException
+ 
+ /**
+  * The DocumentsProvider's own core session, and the proxy fds it hands out.
+@@ -32,6 +33,10 @@
+  * Read and write: [open] takes an [OpenMode]; a read-only mode serves `onRead`
+  * only, a write mode `onWrite`/`onFsync`, and `rw`/`rwt` both.  A mode the
+  * handle was not opened for is refused with `EBADF` instead of pretending.
++ *
++ * Create / delete / rename: [create], [remove] and [rename] are one synchronous
++ * core call each on the calling (binder) thread — a document provider has to
++ * answer those before it returns, and each is a single bounded call.
+  */
+ object ProviderIo {
+ 
+@@ -137,10 +142,17 @@
+      * A proxy fd has to be able to answer `onGetSize`, so a document whose size
+      * cannot be resolved fails the open instead of serving -1.
+      *
+-     * On any failure after the native handle was opened, `nativeDocClose` runs
+-     * in the `finally`: it finishes a write handle, so a refused open does not
+-     * leave half-open handles behind.  Provider writes are in place, so even a
+-     * handle that cannot be finished never removes the document.
++     * **Truncation is the last step** (fix round 1, closing F1's remaining
++     * window): the core open never truncates, this method creates the proxy fd,
++     * and only then truncates a `w`/`wt`/`rwt` document.  Whatever fails before
++     * that point — the open, the size, the fd itself — leaves the file exactly as
++     * it was.  A refused truncation closes the fd and reports the errno; the file
++     * is untouched because a failed `open(O_TRUNC)` truncates nothing.
++     *
++     * On any failure after the native handle was opened, `nativeDocClose` runs in
++     * the `finally`: it finishes a write handle, so a refused open does not leave
++     * half-open handles behind.  Provider writes are in place, so even a handle
++     * that cannot be finished never removes the document.
+      */
+     internal fun open(location: ByteArray, mode: OpenMode): ParcelFileDescriptor {
+         val app = appContext ?: throw FileNotFoundException("the provider was not initialised")
+@@ -148,7 +160,11 @@
+         var docHandle = NativeBridge.nativeDocOpen(ctx, location, mode.native)
+         if (docHandle <= 0) throw FileNotFoundException(lastErrorText())
+         try {
+-            var size = NativeBridge.nativeDocSize(docHandle)
++            // What the fd reports at handoff.  A truncating mode will be empty
++            // before the fd is handed out (below), so 0 is the honest answer; the
++            // core's own figure is the size *at open* and is only asked for a
++            // mode that keeps the content.
++            var size = if (mode.truncate) 0L else NativeBridge.nativeDocSize(docHandle)
+             if (size < 0) {
+                 // -1 is "unknown" but also -NotFound: the error code says which.
+                 if (NativeBridge.nativeLastErrorCode() != 0) {
+@@ -158,14 +174,43 @@
+                 size = statSize(ctx, location)
+                 if (size < 0) throw FileNotFoundException("the size of this document is unknown")
+             }
+-            val fd = storageManager(app).openProxyFileDescriptor(
+-                proxyMode(mode),
+-                DocCallback(docHandle, size, mode),
+-                ioHandler(),
+-            )
++            val handle = docHandle
++            val fd = try {
++                storageManager(app).openProxyFileDescriptor(
++                    proxyMode(mode),
++                    DocCallback(handle, size, mode),
++                    ioHandler(),
++                )
++            } catch (e: IOException) {
++                // `openProxyFileDescriptor` declares IOException, and this
++                // method's contract is FileNotFoundException: a checked
++                // exception would cross the content-provider boundary
++                // undeclared (review 3c F2, same class).  Nothing has been
++                // truncated — the `finally` closes the handle.
++                throw FileNotFoundException("cannot open a document fd: ${e.message}")
++            }
+             // The callback owns the handle from here; the finally block must not
+             // close it.
+             docHandle = 0L
++            if (mode.truncate) {
++                val rc = NativeBridge.nativeDocTruncate(handle)
++                if (rc < 0) {
++                    val errno = errnoForCoreCode(-rc)
++                    val text = lastErrorText()
++                    // The typed message is what makes a logcat useful; the
++                    // caller gets the declared exception with the same text and
++                    // the errno (review 3c F2: ErrnoException is a
++                    // RuntimeException and must not escape openDocument).
++                    Log.w(TAG, "truncating a document at open failed: $text")
++                    // Closing the fd releases the callback, whose onRelease
++                    // closes the handle.  If even that fails, the handle is left
++                    // for the daemon's own idle shutdown (a leak, never data).
++                    runCatching { fd.close() }.onFailure {
++                        Log.w(TAG, "closing the refused document fd failed: ${it.message}")
++                    }
++                    throw FileNotFoundException("cannot truncate: $text (errno $errno)")
++                }
++            }
+             return fd
+         } finally {
+             if (docHandle > 0) NativeBridge.nativeDocClose(docHandle)
+@@ -173,11 +218,12 @@
+     }
+ 
+     /**
+-     * The fd mode for the proxy.  Truncation already happened in the core at
+-     * open and appending is the handle's own semantics, so neither
+-     * `MODE_TRUNCATE` nor `MODE_APPEND` is passed: a second truncation on an fd
+-     * whose reported size is already the new one would be a racy duplicate, and
+-     * FUSE's append handling would fight the handle's `O_APPEND` semantics.
++     * The fd mode for the proxy.  A `w`/`wt`/`rwt` document is truncated by the
++     * provider *after* this fd exists (`nativeDocTruncate`), and appending is the
++     * handle's own semantics, so neither `MODE_TRUNCATE` nor `MODE_APPEND` is
++     * passed: a `MODE_TRUNCATE` here would truncate before the fd can still fail
++     * (exactly the window this ordering closes), and FUSE's append handling would
++     * fight the handle's `O_APPEND` semantics.
+      */
+     private fun proxyMode(mode: OpenMode): Int = when {
+         mode.read && mode.write -> ParcelFileDescriptor.MODE_READ_WRITE
+@@ -289,6 +335,55 @@
+         }
+     }
+ 
++    // ------------------------------------------------- create / delete / rename
++
++    /**
++     * Create one directory or one empty file under one location.
++     *
++     * [directory] selects the op through [DocumentOps.createOp], so the
++     * framework's "new folder" (`MIME_TYPE_DIR`) and "new file" requests cannot
++     * drift apart from the bridge's numbers.  A file is created **exclusively**:
++     * an existing name is the typed `Exists` code and nothing is truncated.
++     * Both are finished before this returns, so the caller can hand out the new
++     * docId immediately.
++     */
++    fun create(location: ByteArray, directory: Boolean, mode: Int = 0): OpResult =
++        fsOp(DocumentOps.createOp(directory), location, null, mode)
++
++    /**
++     * Remove one file/symlink or one **empty** directory.  A folder with
++     * entries is the typed `CORE_NOT_EMPTY` code: never a recursive delete.
++     */
++    fun remove(location: ByteArray): OpResult =
++        fsOp(DocumentOps.FS_OP_REMOVE, location, null, 0)
++
++    /**
++     * Rename one location to another inside one backend.  An existing
++     * destination is `CORE_EXISTS` (nothing is replaced); a destination served
++     * by another backend is `CORE_CROSS_DEVICE` (a copy, not a rename).
++     */
++    fun rename(from: ByteArray, to: ByteArray): OpResult =
++        fsOp(DocumentOps.FS_OP_RENAME, from, to, 0)
++
++    /**
++     * One `nativeFsOp` call on the calling (binder) thread, like `stat`/`list`:
++     * the framework expects these provider calls to answer synchronously, and
++     * every one is a single bounded core call.
++     *
++     * The typed code is read from the same thread immediately after the call,
++     * so two binder threads cannot read each other's failure.
++     */
++    private fun fsOp(op: Int, location: ByteArray, other: ByteArray?, mode: Int): OpResult {
++        val ctx = try {
++            context()
++        } catch (t: Throwable) {
++            return OpResult(false, 0, t.message ?: "provider IO is not available")
++        }
++        val rc = NativeBridge.nativeFsOp(ctx, op, location, other, mode)
++        if (rc == 0) return OpResult(true, 0, null)
++        return OpResult(false, NativeBridge.nativeLastErrorCode(), lastErrorText())
++    }
++
+     // ------------------------------------------------------------------ session
+ 
+     /**
+@@ -349,6 +444,20 @@
+         /** `": <reason>"` for an exception message, empty when there is none. */
+         val reason: String get() = if (error.isNullOrEmpty()) "" else ": $error"
+     }
++
++    /**
++     * One filesystem operation's outcome: success, or the typed core [code]
++     * (positive, as `FsErrorKind` reports it; 0 when the failure is not a core
++     * one) plus that call's error text.
++     *
++     * The code is what lets the provider tell `Exists` (refuse a create) and
++     * `NotEmpty` (refuse a folder delete) from an ordinary failure; the text is
++     * for the exception message.
++     */
++    class OpResult internal constructor(val ok: Boolean, val code: Int, val error: String?) {
++        /** `": <reason>"` for an exception message, empty when there is none. */
++        val reason: String get() = if (error.isNullOrEmpty()) "" else ": $error"
++    }
+ 
+     /**
+      * True when *this* provider session is usable: its own native context
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt ./android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt	2026-11-30 03:05:16.475613662 +0100
++++ ./android/app/src/test/java/dev/blazer/files/DocBridgeTest.kt	2026-11-30 04:12:45.127459778 +0100
+@@ -63,14 +63,22 @@
+         val file = File(dir, "w.txt")
+         file.writeText("0123456789")
+ 
+-        // "w" truncates at open; the size the fd reports is the new one.
++        // "w" opens *without* truncating: truncation is a separate step the
++        // provider runs after the proxy fd exists (fix round 1 of 3c).  Until
++        // that step the size is still the old one and the bytes are intact.
+         val handle = NativeBridge.nativeDocOpen(
+             ctx,
+             HostTestSupport.loc(file.absolutePath),
+             OpenMode.NATIVE_WRITE,
+         )
+         assertTrue("open: ${NativeBridge.nativeLastError()}", handle > 0)
++        assertEquals(10L, NativeBridge.nativeDocSize(handle))
++        assertEquals("an open must not truncate", "0123456789", file.readText())
++
++        // The truncating step: size 0 from here, and the file really is empty.
++        assertEquals(0, NativeBridge.nativeDocTruncate(handle))
+         assertEquals(0L, NativeBridge.nativeDocSize(handle))
++        assertEquals("the truncation emptied the file", "", file.readText())
+ 
+         assertEquals(3, NativeBridge.nativeDocWrite(handle, 0, "abc".toByteArray()))
+         // Interior overwrite: the tail must survive (it would not if the JNI
+@@ -79,8 +87,8 @@
+         assertEquals(0, NativeBridge.nativeDocFsync(handle))
+         assertEquals(0, NativeBridge.nativeDocClose(handle))
+ 
+-        // The "w" open truncated first: "abc" at 0, then "LL" at 6 with a
+-        // zero-filled gap, so the file is 8 bytes.
++        // The truncated open started from an empty file: "abc" at 0, then "LL"
++        // at 6 with a zero-filled gap, so the file is 8 bytes.
+         assertEquals("abc\u0000\u0000\u0000LL", String(file.readBytes(), Charsets.ISO_8859_1))
+ 
+         // "rw" keeps the content.
+@@ -120,6 +128,9 @@
+         assertTrue(NativeBridge.nativeDocWrite(handle, 0, byteArrayOf(1)) < 0)
+         assertEquals(12, NativeBridge.nativeLastErrorCode()) // NotSupported
+         assertTrue(NativeBridge.nativeDocFsync(handle) < 0)
++        // A read-only handle has no truncation either.
++        assertTrue(NativeBridge.nativeDocTruncate(handle) < 0)
++        assertEquals(12, NativeBridge.nativeLastErrorCode()) // NotSupported
+         assertEquals("a refused write changed nothing", "x", file.readText())
+         assertEquals(0, NativeBridge.nativeDocClose(handle))
+ 
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/test/java/dev/blazer/files/DocUriTest.kt ./android/app/src/test/java/dev/blazer/files/DocUriTest.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/test/java/dev/blazer/files/DocUriTest.kt	2026-11-30 01:28:45.671309084 +0100
++++ ./android/app/src/test/java/dev/blazer/files/DocUriTest.kt	2026-11-30 03:51:42.651360856 +0100
+@@ -198,4 +198,46 @@
+         assertFalse(DocUri.isPrimary(bytes("/data/data/com.termux/files/home")))
+         assertFalse("relative", DocUri.isPrimary(bytes("storage/emulated/0/x")))
+     }
++
++    // --------------------------------------------------------------- create
++
++    @Test
++    fun aCreateOnTheSharedVolumeKeepsTheStockProvider() {
++        val place = DocUri.createPlace(Core.KIND_LOCAL, bytes("/storage/emulated/0/Download"))
++        assertTrue(place!!.primaryVolume)
++        // The document id is still ours, for the query the picker does after a
++        // create; the URI itself is the stock one (see PickActivity).
++        assertEquals(idLocal("/storage/emulated/0/Download"), place.documentId)
++    }
++
++    @Test
++    fun aCreateOutsideItGoesThroughOurOwnProvider() {
++        for (path in listOf(
++            "/data/data/com.termux/files/home",
++            "/data/data/com.termux/files/home/notes",
++            "/data/local/tmp",
++            "/",
++            "/system",
++        )) {
++            val place = DocUri.createPlace(Core.KIND_ROOT, bytes(path))
++            assertFalse("$path must not use the stock provider", place!!.primaryVolume)
++            assertEquals(
++                "our own document id for $path",
++                DocUri.documentIdFor(Core.KIND_ROOT, bytes(path)),
++                place.documentId,
++            )
++        }
++    }
++
++    @Test
++    fun aCreateWhereWeHaveNoProviderIsRefused() {
++        // A network place: its path is a remote string, which may look exactly
++        // like a local one — the pane's kind is what must decide.
++        assertNull(DocUri.createPlace(Core.KIND_NET, bytes("/data/local/tmp/x")))
++        assertNull(DocUri.createPlace(Core.KIND_NET, bytes("/storage/emulated/0/x")))
++        // A SAF host tree, a relative path and the pseudo-tree are not ours.
++        assertNull(DocUri.createPlace(Core.KIND_HOST, bytes("/data/local/tmp/x")))
++        assertNull(DocUri.createPlace(Core.KIND_LOCAL, bytes("relative/x")))
++        assertNull(DocUri.createPlace(Core.KIND_LOCAL, bytes("/__host/7/x")))
++    }
+ }
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/test/java/dev/blazer/files/provider/DocumentOpsTest.kt ./android/app/src/test/java/dev/blazer/files/provider/DocumentOpsTest.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/test/java/dev/blazer/files/provider/DocumentOpsTest.kt	1970-01-01 01:00:00.000000000 +0100
++++ ./android/app/src/test/java/dev/blazer/files/provider/DocumentOpsTest.kt	2026-11-30 05:31:01.765610230 +0100
+@@ -0,0 +1,327 @@
++package dev.blazer.files.provider
++
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * The rules of the provider's create / delete / rename / move operations (task
++ * 3c), as plain Kotlin.
++ *
++ * The Rust half of the contract is pinned by
++ * `android/rust-jni/tests/fs_op.rs` (it calls the exported C ABI directly); this
++ * class pins the *provider-side* rules — the bridge numbers, the name rules, the
++ * path arithmetic a rename/move preserves, and the capability flags, so no flag
++ * promises an operation the provider would refuse.
++ */
++class DocumentOpsTest {
++
++    // ------------------------------------------------------------------ names
++
++    @Test
++    fun aNameIsOnePathSegmentOrNothing() {
++        for (bad in listOf("", ".", "..", "a/b", "/a", "a/", "a\u0000b", "\u0000")) {
++            assertNotNull("'$bad' must be refused", DocumentOps.nameProblem(bad))
++        }
++        for (good in listOf(
++            "a",
++            "report.pdf",
++            "..hidden",
++            "a..b",
++            ".hidden",
++            "a b",
++            "a\\b",
++            "..a",
++            "a.",
++            "ünïcode.txt",
++            "0123456789",
++        )) {
++            assertNull("'$good' is a legal name: ${DocumentOps.nameProblem(good)}", DocumentOps.nameProblem(good))
++        }
++    }
++
++    // ---------------------------------------------------------------- rel paths
++
++    @Test
++    fun theParentOfARelativePathIsItsFolderNotItsBytes() {
++        assertNull("the root has no parent", DocumentOps.parentRelOf(ByteArray(0)))
++        assertArrayEquals(ByteArray(0), DocumentOps.parentRelOf(bytes("a.txt")))
++        assertArrayEquals(bytes("dir"), DocumentOps.parentRelOf(bytes("dir/a.txt")))
++        assertArrayEquals(bytes("a/b"), DocumentOps.parentRelOf(bytes("a/b/c.txt")))
++        // A name that merely *contains* a dot is not a segment boundary.
++        assertArrayEquals(bytes("a.b"), DocumentOps.parentRelOf(bytes("a.b/c")))
++    }
++
++    @Test
++    fun theLastSegmentIsTheNameAndNeverTheFolder() {
++        assertArrayEquals(ByteArray(0), DocumentOps.lastSegmentOf(ByteArray(0)))
++        assertArrayEquals(bytes("c.txt"), DocumentOps.lastSegmentOf(bytes("a/b/c.txt")))
++        assertArrayEquals(bytes("c.txt"), DocumentOps.lastSegmentOf(bytes("c.txt")))
++        assertArrayEquals(bytes("b"), DocumentOps.lastSegmentOf(bytes("a/b")))
++    }
++
++    @Test
++    fun aChildRelIsTheFolderAndOneName() {
++        assertArrayEquals(bytes("x"), DocumentOps.childRelOf(ByteArray(0), bytes("x")))
++        assertArrayEquals(bytes("a/b"), DocumentOps.childRelOf(bytes("a"), bytes("b")))
++        assertArrayEquals(bytes("a/b/c"), DocumentOps.childRelOf(bytes("a/b"), bytes("c")))
++    }
++
++    // ----------------------------------------------------------------- rename
++
++    @Test
++    fun aRenameKeepsTheFolderAndOnlyChangesTheName() {
++        val source = doc("termux:ZGlyL29sZC50eHQ") // dir/old.txt
++        val renamed = DocumentOps.withName(source, "new name.txt")
++        assertNotNull(renamed)
++        assertEquals("termux", renamed!!.rootId)
++        assertArrayEquals(bytes("dir/new name.txt"), renamed.rel)
++        assertNull("no package on a path root", renamed.pkg)
++        // The id it returns is one the provider would hand out: the codec
++        // accepts it and re-encodes to the same string.
++        assertEquals("termux:ZGlyL25ldyBuYW1lLnR4dA", DocIds.encode(renamed))
++    }
++
++    @Test
++    fun aRenameOfTheRootOrToABadNameIsRefused() {
++        val root = doc("termux:")
++        assertNull("a root has no parent to keep", DocumentOps.withName(root, "x"))
++        val file = doc("termux:eA") // x
++        assertNull(DocumentOps.withName(file, "a/b"))
++        assertNull(DocumentOps.withName(file, ".."))
++        assertNull(DocumentOps.withName(file, ""))
++    }
++
++    @Test
++    fun aRenameInsideAPackageKeepsThePackage() {
++        val source = doc("apps:Y29tLnRlcm11eA:ZGlyL29sZA") // apps:com.termux, dir/old
++        val renamed = DocumentOps.withName(source, "new")
++        assertNotNull(renamed)
++        assertEquals("apps", renamed!!.rootId)
++        assertEquals("com.termux", renamed.pkg)
++        assertArrayEquals(bytes("dir/new"), renamed.rel)
++        assertEquals("apps:Y29tLnRlcm11eA:ZGlyL25ldw", DocIds.encode(renamed))
++    }
++
++    // -------------------------------------------------------------- op mapping
++
++    @Test
++    fun theBridgeNumbersAreTheContract() {
++        // `blazer_fs_core::abi::FS_OP_*` / `fsop.rs`, pinned by fs_op.rs on the
++        // other side of the bridge.  Renumbering either side alone would make a
++        // "new folder" delete something, so both ends state the numbers.
++        assertEquals(1, DocumentOps.FS_OP_MKDIR)
++        assertEquals(2, DocumentOps.FS_OP_CREATE_FILE)
++        assertEquals(3, DocumentOps.FS_OP_REMOVE)
++        assertEquals(4, DocumentOps.FS_OP_RENAME)
++        // FsErrorKind codes the provider branches on (see fs-types/src/error.rs).
++        assertEquals(2, DocumentOps.CORE_EXISTS)
++        assertEquals(5, DocumentOps.CORE_NOT_EMPTY)
++        assertEquals(8, DocumentOps.CORE_CROSS_DEVICE)
++    }
++
++    @Test
++    fun aDirectoryMimeTypeCreatesAFolderAndAnythingElseAFile() {
++        assertEquals(DocumentOps.FS_OP_MKDIR, DocumentOps.createOp(directory = true))
++        assertEquals(DocumentOps.FS_OP_CREATE_FILE, DocumentOps.createOp(directory = false))
++    }
++
++    // ------------------------------------------------------------------ flags
++
++    @Test
++    fun aFileAdvertisesEveryOperationTheProviderImplements() {
++        val file = DocumentOps.documentFlags(
++            kind = DocIds.Kind.LOCAL,
++            isDirectory = false,
++            isRoot = false,
++            canCreate = true,
++        )
++        // Write 1<<9, delete 1<<2, rename 1<<1.
++        assertEquals(0x00000200, DocumentOps.FLAG_SUPPORTS_WRITE)
++        assertEquals(0x00000004, DocumentOps.FLAG_SUPPORTS_DELETE)
++        assertEquals(0x00000002, DocumentOps.FLAG_SUPPORTS_RENAME)
++        assertEquals(
++            DocumentOps.FLAG_SUPPORTS_WRITE or DocumentOps.FLAG_SUPPORTS_DELETE or
++                DocumentOps.FLAG_SUPPORTS_RENAME,
++            file,
++        )
++        // A file is not a create target, whatever canCreate says.
++        assertTrue(
++            "a file never gets the directory flag",
++            file and DocumentOps.FLAG_DIR_SUPPORTS_CREATE == 0,
++        )
++    }
++
++    @Test
++    fun aDirectoryAdvertisesCreateOnlyWhereCreateIsImplemented() {
++        assertEquals("Document.FLAG_DIR_SUPPORTS_CREATE", 0x00000008, DocumentOps.FLAG_DIR_SUPPORTS_CREATE)
++        val withCreate = DocumentOps.documentFlags(
++            kind = DocIds.Kind.SYSTEM_ROOT,
++            isDirectory = true,
++            isRoot = false,
++            canCreate = true,
++        )
++        assertEquals(
++            DocumentOps.FLAG_DIR_SUPPORTS_CREATE or DocumentOps.FLAG_SUPPORTS_DELETE or
++                DocumentOps.FLAG_SUPPORTS_RENAME,
++            withCreate,
++        )
++        val withoutCreate = DocumentOps.documentFlags(
++            kind = DocIds.Kind.SYNTHETIC,
++            isDirectory = true,
++            isRoot = false,
++            canCreate = false,
++        )
++        assertEquals(
++            "a folder that cannot take children promises no create",
++            DocumentOps.FLAG_SUPPORTS_DELETE or DocumentOps.FLAG_SUPPORTS_RENAME,
++            withoutCreate,
++        )
++        assertTrue(withoutCreate and DocumentOps.FLAG_DIR_SUPPORTS_CREATE == 0)
++        assertTrue(
++            "a directory is not a writable file",
++            withCreate and DocumentOps.FLAG_SUPPORTS_WRITE == 0,
++        )
++    }
++
++    @Test
++    fun noRowAdvertisesMove() {
++        // Fix round 1 of 3c: `moveDocument` works only *inside* one root, and a
++        // cross-root move is a copy plus a delete that does not exist yet.  A
++        // flag cannot express "same root only", so the bit (1 << 6) is never set
++        // for any row — DocumentsUI must not offer a "Move to" that fails on use.
++        assertEquals(0x00000040, DocumentOps.FLAG_SUPPORTS_MOVE_NOT_ADVERTISED)
++        for (kind in DocIds.Kind.values()) {
++            for (isDirectory in listOf(false, true)) {
++                for (isRoot in listOf(false, true)) {
++                    for (canCreate in listOf(false, true)) {
++                        val flags = DocumentOps.documentFlags(kind, isDirectory, isRoot, canCreate)
++                        assertEquals(
++                            "$kind dir=$isDirectory root=$isRoot create=$canCreate",
++                            0,
++                            flags and DocumentOps.FLAG_SUPPORTS_MOVE_NOT_ADVERTISED,
++                        )
++                    }
++                }
++            }
++        }
++    }
++
++    @Test
++    fun aRootDocumentIsNeverDeletedRenamedOrMoved() {
++        // Every published root: the row is a folder you can create in, and
++        // nothing else.  Deleting `termux:` would delete Termux home.
++        for (kind in listOf(
++            DocIds.Kind.LOCAL,
++            DocIds.Kind.SYSTEM_ROOT,
++            DocIds.Kind.SYNTHETIC,
++        )) {
++            val flags = DocumentOps.documentFlags(
++                kind = kind,
++                isDirectory = true,
++                isRoot = true,
++                canCreate = true,
++            )
++            assertEquals("$kind root", DocumentOps.FLAG_DIR_SUPPORTS_CREATE, flags)
++        }
++    }
++
++    @Test
++    fun aNetworkDocumentAdvertisesNothingAtAll() {
++        // The core refuses every write, create, delete and rename on a place
++        // before it connects, so a flag would be a promise broken on use.
++        for (isDir in listOf(false, true)) {
++            for (isRoot in listOf(false, true)) {
++                assertEquals(
++                    "dir=$isDir root=$isRoot",
++                    0,
++                    DocumentOps.documentFlags(DocIds.Kind.NETWORK, isDir, isRoot, canCreate = true),
++                )
++            }
++        }
++    }
++
++    @Test
++    fun onlyAPathBackedDirectoryTakesChildren() {
++        assertTrue(DocumentOps.canCreateIn(DocIds.Kind.LOCAL, hasPath = true))
++        assertTrue(DocumentOps.canCreateIn(DocIds.Kind.SYSTEM_ROOT, hasPath = true))
++        assertTrue("a package folder is a real directory", DocumentOps.canCreateIn(DocIds.Kind.SYNTHETIC, hasPath = true))
++        // `apps:` itself lists packages; it is not a folder to create in.
++        assertFalse(DocumentOps.canCreateIn(DocIds.Kind.SYNTHETIC, hasPath = false))
++        assertFalse(DocumentOps.canCreateIn(DocIds.Kind.NETWORK, hasPath = true))
++    }
++
++    @Test
++    fun aRootRowKeepsLocalOnlyAndAdvertisesCreate() {
++        // Root.FLAG_LOCAL_ONLY 1<<2, Root.FLAG_SUPPORTS_CREATE 1<<3.
++        assertEquals(0x00000004, DocumentOps.ROOT_FLAG_LOCAL_ONLY)
++        assertEquals(0x00000008, DocumentOps.ROOT_FLAG_SUPPORTS_CREATE)
++        for (kind in listOf(DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT)) {
++            assertEquals(
++                "$kind root",
++                DocumentOps.ROOT_FLAG_LOCAL_ONLY or DocumentOps.ROOT_FLAG_SUPPORTS_CREATE,
++                DocumentOps.rootFlags(kind),
++            )
++        }
++        // Review 3c F3: `apps:` lists packages and create there always fails
++        // ("not a folder"), so it must not offer New file/New folder.  Same
++        // rule as canCreateIn one row up.
++        assertEquals(
++            "the apps root is local-only, without create",
++            DocumentOps.ROOT_FLAG_LOCAL_ONLY,
++            DocumentOps.rootFlags(DocIds.Kind.SYNTHETIC),
++        )
++        assertTrue(
++            "no create bit for apps:",
++            DocumentOps.rootFlags(DocIds.Kind.SYNTHETIC) and
++                DocumentOps.ROOT_FLAG_SUPPORTS_CREATE == 0,
++        )
++        // A network root is not published at all; it still promises nothing.
++        assertEquals(
++            DocumentOps.ROOT_FLAG_LOCAL_ONLY,
++            DocumentOps.rootFlags(DocIds.Kind.NETWORK),
++        )
++    }
++
++    @Test
++    fun aRenameToTheSameNameIsNotARename() {
++        // Review 3c F4: DocumentsUI sends the unchanged name when OK is pressed
++        // without editing.  The provider returns the document unchanged; this
++        // rule decides it, so a host test pins it.
++        val file = doc("termux:ZGlyL29sZC50eHQ") // dir/old.txt
++        assertTrue(DocumentOps.isSameName(file, "old.txt"))
++        // A case change is a real rename, not "the same name": whether the
++        // filesystem allows it is the providers' business, not this rule's.
++        assertFalse(DocumentOps.isSameName(file, "OLD.TXT"))
++        assertFalse(DocumentOps.isSameName(file, "old.txt "))
++        assertFalse(DocumentOps.isSameName(file, "old"))
++        // The relative path as a whole is not a name.
++        assertFalse(DocumentOps.isSameName(file, "dir/old.txt"))
++    }
++
++    @Test
++    fun aSameNameCheckComparesBytesNotTheDisplayText() {
++        // A segment whose bytes are not valid UTF-8 displays with U+FFFD, and no
++        // Kotlin String encodes back to those bytes.  Because the rule compares
++        // raw bytes, the lossy display text is never "the same name", so a
++        // rename of such a document stays a real rename instead of a silent
++        // no-op on a look-alike file.
++        val raw = byteArrayOf('a'.code.toByte(), 0xFF.toByte())
++        val doc = doc(DocIds.encodePath("tmp", raw))
++        val lossy = String(raw, Charsets.UTF_8) // "a\uFFFD"
++        assertFalse(DocumentOps.isSameName(doc, lossy))
++        // Nor does the ISO-8859-1 spelling re-encode to those bytes.
++        assertFalse(DocumentOps.isSameName(doc, String(raw, Charsets.ISO_8859_1)))
++    }
++
++    // ---------------------------------------------------------------- helpers
++
++    private fun bytes(text: String): ByteArray = text.toByteArray(Charsets.UTF_8)
++
++    private fun doc(id: String): DocIds.Doc =
++        DocIds.decode(id).getOrElse { error("bad test id '$id': ${it.message}") }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt ./android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt	2026-11-30 03:02:53.837096424 +0100
++++ ./android/app/src/test/java/dev/blazer/files/provider/DocumentRowValuesTest.kt	2026-11-30 03:48:42.582116506 +0100
+@@ -82,9 +82,9 @@
+             mime = "text/plain",
+             mtimeMs = null,
+             size = 10,
+-            flags = FLAG_SUPPORTS_WRITE,
++            flags = DocumentOps.FLAG_SUPPORTS_WRITE,
+         )
+-        assertEquals(FLAG_SUPPORTS_WRITE, values[3])
++        assertEquals(DocumentOps.FLAG_SUPPORTS_WRITE, values[3])
+         assertEquals("the size is still in its own slot", 10L, values[5])
+         assertEquals("the mtime slot is still null", null, values[4])
+     }
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/app/src/test/java/dev/blazer/files/provider/ProviderWriteRulesTest.kt ./android/app/src/test/java/dev/blazer/files/provider/ProviderWriteRulesTest.kt
+--- /tmp/opencode/snap-phase3c/android/app/src/test/java/dev/blazer/files/provider/ProviderWriteRulesTest.kt	2026-11-30 03:01:43.777628396 +0100
++++ ./android/app/src/test/java/dev/blazer/files/provider/ProviderWriteRulesTest.kt	2026-11-30 03:50:55.880393540 +0100
+@@ -67,23 +67,53 @@
+         // Document.FLAG_SUPPORTS_WRITE = 1 << 9.  Restated rather than read from
+         // the framework: the unit-test android.jar zeroes every constant field,
+         // so comparing against it would assert 0 == 0.
+-        assertEquals("Document.FLAG_SUPPORTS_WRITE", 512, FLAG_SUPPORTS_WRITE)
++        assertEquals("Document.FLAG_SUPPORTS_WRITE", 512, DocumentOps.FLAG_SUPPORTS_WRITE)
+ 
+         for (kind in listOf(
+             DocIds.Kind.LOCAL,
+             DocIds.Kind.SYSTEM_ROOT,
+             DocIds.Kind.SYNTHETIC,
+         )) {
+-            assertEquals("$kind file", FLAG_SUPPORTS_WRITE, documentFlags(kind, isDirectory = false))
+-            // Directories: no write flag, and no DIR_SUPPORTS_CREATE yet (3c
+-            // adds create and the flag together).
+-            assertEquals("$kind dir", 0, documentFlags(kind, isDirectory = true))
++            val file = DocumentOps.documentFlags(
++                kind = kind,
++                isDirectory = false,
++                isRoot = false,
++                canCreate = false,
++            )
++            assertTrue("$kind file", file and DocumentOps.FLAG_SUPPORTS_WRITE != 0)
++            // A directory takes children only where create is implemented; the
++            // full flag word (including delete/rename/move) is pinned in
++            // DocumentOpsTest.
++            val dir = DocumentOps.documentFlags(
++                kind = kind,
++                isDirectory = true,
++                isRoot = false,
++                canCreate = false,
++            )
++            assertEquals("$kind dir", 0, dir and DocumentOps.FLAG_DIR_SUPPORTS_CREATE)
++            assertEquals("$kind dir", 0, dir and DocumentOps.FLAG_SUPPORTS_WRITE)
+         }
+ 
+-        // FS_NET is refused for write modes (review 3a F1), so it must not
+-        // promise one.
+-        assertEquals(0, documentFlags(DocIds.Kind.NETWORK, isDirectory = false))
+-        assertEquals(0, documentFlags(DocIds.Kind.NETWORK, isDirectory = true))
++        // FS_NET is refused for write modes (review 3a F1), and for create,
++        // delete and rename too, so it must not promise one.
++        assertEquals(
++            0,
++            DocumentOps.documentFlags(
++                kind = DocIds.Kind.NETWORK,
++                isDirectory = false,
++                isRoot = false,
++                canCreate = false,
++            ),
++        )
++        assertEquals(
++            0,
++            DocumentOps.documentFlags(
++                kind = DocIds.Kind.NETWORK,
++                isDirectory = true,
++                isRoot = false,
++                canCreate = true,
++            ),
++        )
+     }
+ 
+     @Test
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/rust-jni/src/abi.rs ./android/rust-jni/src/abi.rs
+--- /tmp/opencode/snap-phase3c/android/rust-jni/src/abi.rs	2026-11-30 03:00:09.492543169 +0100
++++ ./android/rust-jni/src/abi.rs	2026-11-30 04:10:18.411335756 +0100
+@@ -1085,10 +1085,36 @@
+ }
+ 
+ #[no_mangle]
++/// Truncate one writable handle's document to 0 bytes.  0, or `-code`.
++///
++/// Separate from `blazer_doc_open` on purpose (fix round 1 of task 3c): the
++/// provider creates the proxy fd first and truncates **last**, so a failure
++/// anywhere before this call — including the fd creation — leaves the file
++/// exactly as it was.  A read-only handle is `NotSupported`.
++pub extern "C" fn blazer_doc_truncate(handle: i64) -> i32 {
++    guarded!(-FsErrorKind::Internal.code(), {
++        clear_last_error();
++        let Some(doc) = handles::docs().get(handle as u64) else {
++            set_last_error(FsErrorKind::NotFound.code(), "document handle is closed");
++            return -FsErrorKind::NotFound.code();
++        };
++        match doc.truncate() {
++            Ok(()) => 0,
++            Err(e) => {
++                set_fs_error(&e);
++                -e.kind.code()
++            }
++        }
++    })
++}
++
++#[no_mangle]
+ /// Size the proxy fd reports, or -1 when it is unknown.  A failure is `-code`;
+ /// `NotFound` (code 1) is therefore also -1, and the error channel
+ /// (`blazer_last_error_code`) is what tells the two apart.  For a writable
+-/// handle this is the size *at open*; growth is the provider's high-water mark.
++/// handle this is the size *at open* (the provider reports 0 at handoff for a
++/// mode it is about to truncate), lowered to 0 by a successful
++/// `blazer_doc_truncate`; growth is the provider's high-water mark.
+ pub extern "C" fn blazer_doc_size(handle: i64) -> i64 {
+     guarded!(-(FsErrorKind::Internal.code() as i64), {
+         clear_last_error();
+@@ -1128,6 +1154,71 @@
+             }
+         }
+     })
++}
++
++// ---------------------------------------------------------------------------
++// One-shot filesystem operations (provider create / delete / rename)
++
++/// `blazer_fs_op` op numbers.  Part of the Kotlin contract (`DocumentOps`).
++///
++/// - `1` mkdir,
++/// - `2` create one empty file, exclusively (`Exists` if the name is taken),
++/// - `3` remove one file/symlink or one **empty** directory,
++/// - `4` rename/move `loc` to `other` inside one backend, never replacing.
++pub use crate::fsop::{FS_OP_CREATE_FILE, FS_OP_MKDIR, FS_OP_REMOVE, FS_OP_RENAME};
++
++#[no_mangle]
++/// One filesystem operation.  `mode` is creation mode bits (`0` = default) for
++/// mkdir/create and is ignored by remove/rename; `other` is required by rename
++/// and must be empty otherwise.  Returns `0`, or `-code`.
++///
++/// Refusals are typed and happen before anything is touched: a network place
++/// never opens a connection, and an unknown op is `NotSupported`.
++pub extern "C" fn blazer_fs_op(
++    ctx: *mut Ctx,
++    op: i32,
++    loc: *const u8,
++    loc_len: usize,
++    other: *const u8,
++    other_len: usize,
++    mode: i32,
++) -> i32 {
++    guarded!(-FsErrorKind::Internal.code(), {
++        clear_last_error();
++        let ctx = match context_of(ctx) {
++            Some(c) => c,
++            None => {
++                set_last_error(FsErrorKind::NotFound.code(), "context is closed");
++                return -FsErrorKind::NotFound.code();
++            }
++        };
++        let location = match decode_location(bytes_in(loc, loc_len)) {
++            Ok(l) => l,
++            Err(e) => {
++                set_fs_error(&e);
++                return -e.kind.code();
++            }
++        };
++        let other_bytes = bytes_in(other, other_len);
++        let other = if other_bytes.is_empty() {
++            None
++        } else {
++            match decode_location(other_bytes) {
++                Ok(l) => Some(l),
++                Err(e) => {
++                    set_fs_error(&e);
++                    return -e.kind.code();
++                }
++            }
++        };
++        match crate::fsop::fs_op(&ctx, op, &location, other.as_ref(), mode) {
++            Ok(()) => 0,
++            Err(e) => {
++                set_fs_error(&e);
++                -e.kind.code()
++            }
++        }
++    })
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/rust-jni/src/doc.rs ./android/rust-jni/src/doc.rs
+--- /tmp/opencode/snap-phase3c/android/rust-jni/src/doc.rs	2026-11-30 03:16:44.055284070 +0100
++++ ./android/rust-jni/src/doc.rs	2026-11-30 04:11:06.154003156 +0100
+@@ -32,6 +32,7 @@
+ //! (`DocMode::write_opts`), so even a dropped or failed handle closes the file
+ //! and never removes the document the caller opened.
+ 
++use std::sync::atomic::{AtomicI64, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+ use fs_backend::{Backend, CancelToken, Create, OpCtx, ReadHandle, WriteHandle, WriteOpts};
+@@ -45,7 +46,14 @@
+ pub struct DocMode {
+     pub read: bool,
+     pub write: bool,
+-    /// Truncate the file at open (`w`, `wt`, `rwt`).
++    /// The mode asks for a **truncated** file (`w`, `wt`, `rwt`).
++    ///
++    /// [`DocHandle::open`] does **not** act on this: since fix round 1 of task
++    /// 3c, truncation is [`DocHandle::truncate`], a separate call the provider
++    /// makes only *after* the proxy fd exists.  A truncating open used to empty
++    /// the file before it could still fail (closing a user's file on a path that
++    /// reported an error); the provider now opens, creates the fd, and truncates
++    /// last, so every failure before that point leaves the content intact.
+     pub truncate: bool,
+     /// Append: every write goes to the end, wherever the caller points.
+     pub append: bool,
+@@ -85,10 +93,14 @@
+     /// exists (creating one is `createDocument`), so an unfinished handle must
+     /// never remove it.  `fs-root` otherwise treats a dropped handle as an
+     /// aborted copy and deletes the target — which here is the user's file.
++    ///
++    /// `truncate` is always **false**, even for `w`/`wt`/`rwt`: the open must be
++    /// unable to destroy content (see [`DocHandle::open`]).  The mode's
++    /// truncation intent is served by [`DocHandle::truncate`].
+     fn write_opts(self) -> WriteOpts {
+         WriteOpts {
+             create: Create::Never,
+-            truncate: self.truncate,
++            truncate: false,
+             append: self.append,
+             mode: None,
+             in_place: true,
+@@ -118,21 +130,30 @@
+     /// Append changes what a write means (position ignored, always at the end)
+     /// and how a short write is retried, so it is part of the handle.
+     append: bool,
+-    /// The size the proxy fd reports.  `None` when the backend cannot say.
+-    /// Resolved once at open (after any truncation) and deliberately *not*
+-    /// refreshed by a reopen or a write: the fd was handed out with this size,
+-    /// and growth is tracked by the provider's high-water mark, not by a stat.
+-    size: Option<u64>,
++    /// The size the proxy fd reports.  `-1` when the backend cannot say.
++    /// Resolved once at open and deliberately *not* refreshed by a reopen or a
++    /// write: the fd was handed out with this size, and growth is tracked by the
++    /// provider's high-water mark, not by a stat.  The one thing that lowers it
++    /// is [`DocHandle::truncate`], because a truncation really does make the file
++    /// that small.
++    size: AtomicI64,
+     cancel: CancelToken,
+ }
+ 
+ impl DocHandle {
+     /// Open one location and resolve its size.
+     ///
+-    /// Order matters: a truncating open runs first, then the read handle is
+-    /// opened, so a `rwt` handle never exposes the pre-truncation bytes.  The
+-    /// size is the read handle's own answer when it has one; otherwise the
+-    /// backend is asked once.
++    /// **Nothing here destroys content.**  A `w`/`wt`/`rwt` open does not
++    /// truncate: that is [`DocHandle::truncate`], which the provider calls only
++    /// after the proxy fd exists (fix round 1 of 3c).  Opening the read half
++    /// first and the write half last is still the order, because a write handle
++    /// that is not needed should never be opened — but no ordering can lose a
++    /// byte any more, which is the property that matters.
++    ///
++    /// The reported size is the size at open.  A mode that will truncate shows
++    /// the old size until `truncate` has run, and the provider reports `0` at
++    /// handoff because it is about to truncate; nothing can observe the old size
++    /// in between (the fd is not handed out until then).
+     pub fn open(ctx: &Arc<Ctx>, location: &Location, mode: DocMode) -> Result<DocHandle, FsError> {
+         // Review 3a F1 is a condition on this layer: fs-net's `write_at` has
+         // never been executed against a server, so a writable fd must not route
+@@ -155,35 +176,15 @@
+         let path = path.clone();
+         let cancel = CancelToken::new();
+ 
+-        let write = if mode.write {
+-            let cx = OpCtx::new(&cancel);
+-            // Create::Never (see `DocMode::write_opts`) and `in_place`: a
+-            // provider open names an existing document, never a create, and
+-            // dropping this handle must never remove it.
+-            Some(backend.open_write(&path, mode.write_opts(), &cx)?)
+-        } else {
+-            None
+-        };
+-
++        // The read half first: if it is refused nothing has been opened.
+         let read = if mode.read {
+             let cx = OpCtx::new(&cancel);
+-            match backend.open_read(&path, &cx) {
+-                Ok(read) => Some(read),
+-                Err(e) => {
+-                    // No read handle: the open fails.  Finish the write handle
+-                    // before dropping it — an unfinished root handle is treated
+-                    // as an aborted copy and its file is removed.  Nothing was
+-                    // written, so finishing is a verification of zero bytes.
+-                    if let Some(w) = write {
+-                        let _ = w.finish();
+-                    }
+-                    return Err(e);
+-                }
+-            }
++            Some(backend.open_read(&path, &cx)?)
+         } else {
+             None
+         };
+ 
++        // The size the proxy fd reports: the size at open.
+         let size = match read.as_ref().and_then(|r| r.size()) {
+             Some(size) => Some(size),
+             None => {
+@@ -191,6 +192,18 @@
+                 backend.stat(&path, true, &cx).ok().map(|st| st.size)
+             }
+         };
++
++        // The write half last, and **never truncating** — see `write_opts`.
++        let write = if mode.write {
++            let cx = OpCtx::new(&cancel);
++            // Create::Never and `in_place`: a provider open names an existing
++            // document, never a create, and dropping this handle must never
++            // remove it.
++            Some(backend.open_write(&path, mode.write_opts(), &cx)?)
++        } else {
++            None
++        };
++
+         Ok(DocHandle {
+             ctx: Arc::clone(ctx),
+             location: location.clone(),
+@@ -199,14 +212,74 @@
+             read: Mutex::new(read),
+             write: Mutex::new(write),
+             append: mode.append,
+-            size,
++            size: AtomicI64::new(encoded_size(size)),
+             cancel,
+         })
+     }
+ 
+     /// The size the proxy fd reports, when known.
+     pub fn size(&self) -> Option<u64> {
+-        self.size
++        let raw = self.size.load(Ordering::Relaxed);
++        if raw < 0 {
++            None
++        } else {
++            Some(raw as u64)
++        }
++    }
++
++    /// Truncate the document to zero bytes.  The provider's last step before it
++    /// hands a truncating fd out (`w`, `wt`, `rwt`).
++    ///
++    /// Why it is a separate call at all: `open` used to truncate, so a failure
++    /// *after* the open — the read half, the daemon refusing the second handle,
++    /// the framework refusing the proxy fd — emptied a file the caller was told
++    /// had failed to open.  With this split the fd exists before anything is
++    /// destroyed, and a proxy fd that cannot be created costs nothing.
++    ///
++    /// How it truncates: a **fresh truncating in-place open**, immediately
++    /// dropped.  The truncation is the kernel's (or the daemon's) own
++    /// `open(O_TRUNC)`, so it either happens completely or the open fails before
++    /// touching the file — there is no "truncate, then fail" step.
++    ///
++    /// - local (`fs-local`): `openat(O_WRONLY|O_TRUNC)` as this process; the
++    ///   existing write/read descriptors see the new size through the inode.
++    /// - root (`fs-root`): `OP_OPEN_WRITE` with `truncate`, which the daemon
++    ///   serves as `openat(O_WRONLY|O_TRUNC)` as uid 0; the handle is dropped
++    ///   with `in_place`, so the drop only closes it (no `OP_REMOVE`, no
++    ///   leftover-temp registration) and the owner-inherit is skipped because
++    ///   `create = Never` means nothing was created.
++    /// - network and archive: unreachable.  A network place refuses every write
++    ///   mode in [`DocHandle::open`], and an archive has no writable handle.
++    ///
++    /// A read-only handle refuses (`NotSupported`): there is no writable fd to
++    /// serve.
++    pub fn truncate(&self) -> Result<(), FsError> {
++        self.cancel.check()?;
++        let writable = self
++            .write
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner())
++            .is_some();
++        if !writable {
++            return Err(FsError::with_message(
++                FsErrorKind::NotSupported,
++                "this document is open read-only",
++            ));
++        }
++        let cx = OpCtx::new(&self.cancel);
++        let opts = WriteOpts {
++            create: Create::Never,
++            truncate: true,
++            append: false,
++            mode: None,
++            // Dropping a root handle must close it, never remove the document.
++            in_place: true,
++        };
++        // The open *is* the truncation; dropping it is the close.
++        let truncated = self.backend.open_write(&self.path, opts, &cx)?;
++        drop(truncated);
++        self.size.store(0, Ordering::Relaxed);
++        Ok(())
+     }
+ 
+     /// Positional read.  `read_at` is the only path: falling back to a shared
+@@ -377,6 +450,16 @@
+     }
+ }
+ 
++/// [`DocHandle::size`]'s storage form: `-1` is "unknown", everything else is the
++/// size.  A file of more than `i64::MAX` bytes does not exist on a phone, so the
++/// saturation the ABI already did cannot be observed.
++fn encoded_size(size: Option<u64>) -> i64 {
++    match size {
++        Some(v) => i64::try_from(v).unwrap_or(-1),
++        None => -1,
++    }
++}
++
+ /// The error class that means "the daemon session this handle belonged to is
+ /// gone" — `RootBackend`'s restarted-session and died-session errors.
+ ///
+@@ -404,8 +487,12 @@
+     /// Task 3b fix 1: every provider write mode opens **in place**.  Without
+     /// this flag `fs-root` treats a dropped handle as an aborted copy and
+     /// removes the target, which for the provider is the user's own file.
++    ///
++    /// Task 3c fix round 1: and none of them truncates.  A truncating open is
++    /// what emptied a file whose open then failed; the truncation is
++    /// [`DocHandle::truncate`], after the fd exists.
+     #[test]
+-    fn provider_write_modes_are_in_place_and_never_create() {
++    fn provider_write_modes_are_in_place_and_never_create_or_truncate() {
+         for mode in [
+             DocMode::WRITE,
+             DocMode::READ_WRITE,
+@@ -415,9 +502,15 @@
+             let opts = mode.write_opts();
+             assert!(opts.in_place, "{mode:?} must be in place");
+             assert_eq!(Create::Never, opts.create, "{mode:?} must not create");
+-            assert_eq!(mode.truncate, opts.truncate, "{mode:?}");
++            assert!(!opts.truncate, "{mode:?} must not truncate at open");
+             assert_eq!(mode.append, opts.append, "{mode:?}");
+         }
++        // The modes themselves still *ask* for a truncated file: that is what
++        // the provider turns into a `truncate` call.
++        assert!(DocMode::WRITE.truncate);
++        assert!(DocMode::READ_WRITE_TRUNCATE.truncate);
++        assert!(!DocMode::READ_WRITE.truncate);
++        assert!(!DocMode::APPEND.truncate);
+     }
+ 
+     #[test]
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/rust-jni/src/fsop.rs ./android/rust-jni/src/fsop.rs
+--- /tmp/opencode/snap-phase3c/android/rust-jni/src/fsop.rs	1970-01-01 01:00:00.000000000 +0100
++++ ./android/rust-jni/src/fsop.rs	2026-11-30 03:45:54.566214046 +0100
+@@ -0,0 +1,173 @@
++//! One-shot filesystem operations for the provider (task 3c): the create,
++//! delete and rename half of a `DocumentsProvider`.
++//!
++//! These are deliberately *not* job-engine operations.  An Android document
++//! provider must answer `createDocument`/`deleteDocument`/`renameDocument`
++//! synchronously and truthfully, so each call is one backend call on this
++//! thread:
++//!
++//! | op | what it does |
++//! |----|--------------|
++//! | [`FS_OP_MKDIR`] | create one directory |
++//! | [`FS_OP_CREATE_FILE`] | create one **empty, exclusive** regular file and finish it |
++//! | [`FS_OP_REMOVE`] | remove one file/symlink, or one **empty** directory |
++//! | [`FS_OP_RENAME`] | rename one node inside **one** backend, never replacing |
++//!
++//! Refusals, all typed:
++//!
++//! - a network place (`Sftp`/`Smb`), before the registry resolves it, so a
++//!   refusal never opens a connection (the same rule as `doc.rs`, review 3a
++//!   F1);
++//! - anything that is not the local filesystem or the root daemon (an archive
++//!   is read-only, a host tree is somebody else's provider);
++//! - a rename between two roots or two backend instances: that is a copy plus
++//!   a delete, a job engine task, not a provider call (`CrossDevice`);
++//! - a rename onto an existing name (`Exists`, never replace): a move that
++//!   silently replaced a file would be data loss.
++//!
++//! Removal is single-node by contract.  A non-empty directory is `NotEmpty`
++//! (the backend's `rmdir` answer); it is never walked and never partially
++//! deleted.
++
++use std::sync::Arc;
++
++use fs_backend::{Backend, CancelToken, Create, OpCtx, RenameFlags, WriteOpts};
++use fs_types::{BPath, FsError, FsErrorKind, Location, RootSpec};
++
++use crate::ctx::Ctx;
++
++/// The op numbers of `blazer_fs_op`.  Part of the Kotlin contract
++/// (`NativeBridge.nativeFsOp`, `DocumentOps`).
++pub const FS_OP_MKDIR: i32 = 1;
++/// Create one empty file, failing with `Exists` if the name is taken.
++pub const FS_OP_CREATE_FILE: i32 = 2;
++/// Remove one file/symlink or one empty directory.
++pub const FS_OP_REMOVE: i32 = 3;
++/// Rename inside one backend; `other` is the destination location.
++pub const FS_OP_RENAME: i32 = 4;
++
++/// Run one operation.  `mode` carries creation mode bits before the umask
++/// (`0` = the backend's default) and is ignored by remove and rename.
++pub fn fs_op(
++    ctx: &Arc<Ctx>,
++    op: i32,
++    location: &Location,
++    other: Option<&Location>,
++    mode: i32,
++) -> Result<(), FsError> {
++    check_backend(&location.root)?;
++    if let Some(dest) = other {
++        check_backend(&dest.root)?;
++    }
++
++    let cancel = CancelToken::new();
++    let (backend, path) = ctx.registry.resolve(location)?;
++    let mode_bits = if mode <= 0 { None } else { Some(mode as u32) };
++
++    match op {
++        FS_OP_MKDIR => {
++            let cx = OpCtx::new(&cancel);
++            backend.mkdir(path, mode_bits, &cx)
++        }
++        FS_OP_CREATE_FILE => create_file(backend.as_ref(), path, mode_bits, &cancel),
++        FS_OP_REMOVE => {
++            let cx = OpCtx::new(&cancel);
++            // `lstat`: a symlink is a file to remove, never the directory it
++            // points at.
++            let st = backend.stat(path, false, &cx)?;
++            backend.remove(path, st.kind.is_dir(), &cx)
++        }
++        FS_OP_RENAME => {
++            let dest = other.ok_or_else(|| FsError::invalid_name("rename without a destination"))?;
++            let to_path = rename_target(ctx, &backend, location, dest)?;
++            let cx = OpCtx::new(&cancel);
++            backend.rename(path, to_path, RenameFlags { no_replace: true }, &cx)
++        }
++        other => Err(FsError::with_message(
++            FsErrorKind::NotSupported,
++            format!("unknown filesystem operation {other}"),
++        )),
++    }
++}
++
++/// The destination path of a rename, or the typed refusal.
++///
++/// Same root **and** the same backend instance: the registry keeps one instance
++/// per [`RootSpec`], so a different instance would be a copy through another
++/// session, and a different root (two `RootSpec`s) is a cross-root move.
++fn rename_target<'a>(
++    ctx: &Arc<Ctx>,
++    from_backend: &Arc<dyn Backend>,
++    from: &Location,
++    to: &'a Location,
++) -> Result<&'a BPath, FsError> {
++    if to.root != from.root {
++        return Err(FsError::with_message(
++            FsErrorKind::CrossDevice,
++            "moving a document between two roots needs a copy and is not enabled yet",
++        )
++        .other(to.path.clone()));
++    }
++    let (to_backend, to_path) = ctx.registry.resolve(to)?;
++    if !Arc::ptr_eq(from_backend, &to_backend) {
++        return Err(FsError::with_message(
++            FsErrorKind::CrossDevice,
++            "the destination is served by another backend instance; that is a copy, not a rename",
++        )
++        .other(to.path.clone()));
++    }
++    Ok(to_path)
++}
++
++/// Create one empty file and finish it, so the caller can hand out a document
++/// id that already exists and is durable.
++///
++/// `Create::Exclusive` is the data-loss guard: an existing name is `Exists`,
++/// never a truncate.  `in_place: false` is right here — this name did not exist
++/// before the open, so an unfinished handle may remove it (and `fs-root` does),
++/// and a failed create leaves nothing behind.
++fn create_file(
++    backend: &dyn Backend,
++    path: &BPath,
++    mode: Option<u32>,
++    cancel: &CancelToken,
++) -> Result<(), FsError> {
++    let opts = WriteOpts {
++        create: Create::Exclusive,
++        truncate: false,
++        append: false,
++        mode,
++        in_place: false,
++    };
++    let writer = {
++        let cx = OpCtx::new(cancel);
++        backend.open_write(path, opts, &cx)?
++    };
++    match writer.finish() {
++        Ok(()) => Ok(()),
++        Err(e) => {
++            // Nothing existed under this name before the exclusive create, so
++            // removing it on a failed finish cannot lose a byte the caller
++            // knows about; leaving an empty document a caller was told does not
++            // exist would.
++            let cx = OpCtx::new(cancel);
++            let _ = backend.remove(path, false, &cx);
++            Err(e)
++        }
++    }
++}
++
++/// Which roots these operations are enabled for.  Fails closed.
++fn check_backend(root: &RootSpec) -> Result<(), FsError> {
++    match root {
++        RootSpec::Local | RootSpec::Root => Ok(()),
++        RootSpec::Sftp { .. } | RootSpec::Smb { .. } => Err(FsError::with_message(
++            FsErrorKind::NotSupported,
++            "create, delete and rename on a network place are not enabled yet: the write path has never run against a server",
++        )),
++        _ => Err(FsError::with_message(
++            FsErrorKind::NotSupported,
++            "create, delete and rename are only enabled for local storage and the root daemon yet",
++        )),
++    }
++}
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/rust-jni/src/jni_bridge.rs ./android/rust-jni/src/jni_bridge.rs
+--- /tmp/opencode/snap-phase3c/android/rust-jni/src/jni_bridge.rs	2026-11-30 03:00:09.493070988 +0100
++++ ./android/rust-jni/src/jni_bridge.rs	2026-11-30 04:10:20.418405853 +0100
+@@ -719,6 +719,15 @@
+ }
+ 
+ #[no_mangle]
++pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeDocTruncate(
++    _env: JNIEnv<'_>,
++    _this: JObject<'_>,
++    handle: jlong,
++) -> jint {
++    jguard(-22, || blazer_doc_truncate(handle))
++}
++
++#[no_mangle]
+ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeDocClose(
+     _env: JNIEnv<'_>,
+     _this: JObject<'_>,
+@@ -727,6 +736,36 @@
+     jguard(-22, || blazer_doc_close(handle))
+ }
+ 
++/// One provider filesystem operation (`DocumentOps.FS_OP_*`).  `other` is the
++/// rename destination and is `null` for every other op.  0, or `-code`.
++#[no_mangle]
++pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeFsOp(
++    env: JNIEnv<'_>,
++    _this: JObject<'_>,
++    ctx: jlong,
++    op: jint,
++    location: jbyteArray,
++    other: jbyteArray,
++    mode: jint,
++) -> jint {
++    jguard(-22, || {
++        let Some(loc) = read_byte_array(&env, location) else {
++            return glue_error(-22, "could not read the document location");
++        };
++        // A missing `other` is an empty array, which the ABI reads as "none".
++        let rest = read_byte_array(&env, other).unwrap_or_default();
++        blazer_fs_op(
++            ctx as *mut Ctx,
++            op,
++            loc.as_ptr(),
++            loc.len(),
++            rest.as_ptr(),
++            rest.len(),
++            mode,
++        )
++    })
++}
++
+ // ---------------------------------------------------------------------------
+ // Network places (additive; nothing above calls into these)
+ 
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/rust-jni/src/lib.rs ./android/rust-jni/src/lib.rs
+--- /tmp/opencode/snap-phase3c/android/rust-jni/src/lib.rs	2026-11-29 22:22:56.470787159 +0100
++++ ./android/rust-jni/src/lib.rs	2026-11-30 03:45:17.994938362 +0100
+@@ -16,6 +16,7 @@
+ pub mod abi;
+ pub mod ctx;
+ pub mod doc;
++pub mod fsop;
+ pub mod handles;
+ pub mod jni_bridge;
+ pub mod listing;
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/rust-jni/tests/doc.rs ./android/rust-jni/tests/doc.rs
+--- /tmp/opencode/snap-phase3c/android/rust-jni/tests/doc.rs	2026-11-30 02:58:40.052290420 +0100
++++ ./android/rust-jni/tests/doc.rs	2026-11-30 04:09:34.972922890 +0100
+@@ -82,6 +82,12 @@
+     blazer_doc_write(handle, offset, data.as_ptr(), data.len())
+ }
+ 
++/// The separate truncation step (fix round: truncation must be the last thing
++/// before an fd is handed out, never part of the open).
++fn truncate(handle: i64) -> i32 {
++    blazer_doc_truncate(handle)
++}
++
+ fn negative(code: FsErrorKind) -> i64 {
+     -(code.code() as i64)
+ }
+@@ -231,8 +237,66 @@
+ // ---------------------------------------------------------------------------
+ // Local backend, writable
+ 
++/// Fix round 1 of 3c: the open must never truncate.
++///
++/// This is the provider's sequence with the handoff abandoned: open `w` (the core
++/// does **not** truncate), then close the handle the way `ProviderIo`'s `finally`
++/// closes it when the proxy fd cannot be created.  The bytes must still be there —
++/// that is the whole point of splitting truncation off the open (F1's last
++/// window).  Roots get their own case below, because that is where the proxy fd
++/// is.
++#[test]
++fn a_write_open_and_close_without_truncating_leaves_the_content() {
++    let dir = test_root("doc_open_no_truncate");
++    let local_file = dir.join("local.bin");
++    fs::write(&local_file, b"0123456789").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    assert!(!ctx.is_null());
++    let loc = local(&local_file);
++    let handle = open(ctx, &loc, DOC_MODE_WRITE);
++    assert!(handle > 0, "write open failed: {}", error_text());
++    // The size is the size at open: the fd has not been truncated.
++    assert_eq!(blazer_doc_size(handle), 10, "the open did not truncate");
++    assert_eq!(fs::read(&local_file).unwrap(), b"0123456789", "an open must not truncate");
++    assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
++    assert_eq!(
++        fs::read(&local_file).unwrap(),
++        b"0123456789",
++        "an abandoned handoff must leave the file intact"
++    );
++    blazer_ctx_free(ctx);
++
++    // The same through the daemon.
++    std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
++    let root_file = dir.join("root.bin");
++    fs::write(&root_file, b"0123456789").unwrap();
++    let ctx = blazer_ctx_new(1);
++    let daemon = path_bytes(Path::new(env!("CARGO_BIN_EXE_blazer-rootd")));
++    assert_eq!(blazer_set_rootd_path(ctx, daemon.as_ptr(), daemon.len()), 0);
++    let loc = root(&root_file);
++    for mode in [DOC_MODE_WRITE, DOC_MODE_READ_WRITE_TRUNCATE] {
++        let handle = open(ctx, &loc, mode);
++        assert!(handle > 0, "mode {mode}: {}", error_text());
++        assert_eq!(blazer_doc_size(handle), 10, "mode {mode}: the open did not truncate");
++        assert_eq!(
++            fs::read(&root_file).unwrap(),
++            b"0123456789",
++            "mode {mode}: an open must not truncate"
++        );
++        assert_eq!(blazer_doc_close(handle), 0, "mode {mode}: {}", error_text());
++        assert_eq!(
++            fs::read(&root_file).unwrap(),
++            b"0123456789",
++            "mode {mode}: an abandoned handoff must leave the file intact"
++        );
++    }
++    blazer_ctx_free(ctx);
++}
++
++/// The truncating step itself, then the writes a `w` caller makes after it.
+ #[test]
+-fn a_write_handle_truncates_at_open_and_writes_positionally() {
++fn truncating_a_write_handle_empties_it_and_then_writes_land() {
+     let dir = test_root("doc_write");
+     let file = dir.join("payload.bin");
+     fs::write(&file, b"0123456789").unwrap();
+@@ -243,9 +307,11 @@
+     let handle = open(ctx, &loc, DOC_MODE_WRITE);
+     assert!(handle > 0, "write open failed: {}", error_text());
+ 
+-    // "w"/"wt" truncate at open: the size the fd reports is the new size.
+-    assert_eq!(blazer_doc_size(handle), 0);
++    assert_eq!(truncate(handle), 0, "{}", error_text());
+     assert_eq!(blazer_last_error_code(), 0);
++    // The fd reports the new size from here on.
++    assert_eq!(blazer_doc_size(handle), 0);
++    assert_eq!(fs::read(&file).unwrap(), b"", "the truncation emptied the file");
+ 
+     assert_eq!(write_at(handle, 0, b"hello"), 5, "{}", error_text());
+     // Past EOF: the gap reads as zeros.
+@@ -257,8 +323,8 @@
+     assert_eq!(blazer_doc_fsync(handle), 0, "{}", error_text());
+     // Sync flushes without closing: the handle still accepts writes.
+     assert_eq!(write_at(handle, 5, b"!"), 1, "{}", error_text());
+-    // The size stays the size at open; growth is the proxy fd's high-water
+-    // mark (ProviderIo), never a refreshed stat on a handed-out fd.
++    // The size stays the size at open/truncate; growth is the proxy fd's
++    // high-water mark (ProviderIo), never a refreshed stat on a handed-out fd.
+     assert_eq!(blazer_doc_size(handle), 0);
+ 
+     assert_eq!(blazer_doc_close(handle), 0, "close after writes: {}", error_text());
+@@ -282,6 +348,51 @@
+     blazer_ctx_free(ctx);
+ }
+ 
++/// A truncation that cannot happen is a typed error and destroys nothing.
++#[test]
++fn a_failed_truncation_is_typed_and_empties_nothing() {
++    let dir = test_root("doc_trunc_missing");
++    let file = dir.join("gone.bin");
++    fs::write(&file, b"0123456789").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    let loc = local(&file);
++    let handle = open(ctx, &loc, DOC_MODE_WRITE);
++    assert!(handle > 0, "{}", error_text());
++
++    // The document disappears between the open and the truncation step.
++    fs::remove_file(&file).unwrap();
++    assert_eq!(truncate(handle), -FsErrorKind::NotFound.code(), "{}", error_text());
++    assert!(!file.exists(), "a failed truncation must not create anything");
++    // The handle still closes cleanly afterwards: the failure is the
++    // truncation's, not the handle's.
++    assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
++
++    blazer_ctx_free(ctx);
++}
++
++/// A read-only handle has no truncation: the provider only calls this for a
++/// mode it opened for writing.
++#[test]
++fn a_read_only_handle_refuses_truncate() {
++    let dir = test_root("doc_trunc_readonly");
++    let file = dir.join("ro.bin");
++    fs::write(&file, b"0123456789").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    let loc = local(&file);
++    let handle = open(ctx, &loc, DOC_MODE_READ);
++    assert!(handle > 0, "{}", error_text());
++    assert_eq!(truncate(handle), -FsErrorKind::NotSupported.code(), "{}", error_text());
++    assert_eq!(fs::read(&file).unwrap(), b"0123456789");
++    assert_eq!(blazer_doc_close(handle), 0);
++
++    // Ids that were never handed out, and a second truncation after close.
++    assert_eq!(truncate(9_000_000), -FsErrorKind::NotFound.code());
++
++    blazer_ctx_free(ctx);
++}
++
+ #[test]
+ fn read_write_mode_overwrites_inside_the_file_without_truncating() {
+     let dir = test_root("doc_rw");
+@@ -343,11 +454,15 @@
+     assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
+     assert_eq!(fs::read(&file).unwrap(), b"hello!AB");
+ 
+-    // A plain ("w") open of a *read+write* truncating mode is not append: it
+-    // truncates.  Pinned here so the two never get swapped.
++    // A plain ("w") open of a *read+write* truncating mode is not append: once
++    // the truncation step runs, the content is gone.  Pinned here so the two
++    // never get swapped.
+     let handle = open(ctx, &loc, DOC_MODE_READ_WRITE_TRUNCATE);
+     assert!(handle > 0, "{}", error_text());
+-    assert_eq!(blazer_doc_size(handle), 0, "rwt truncates at open");
++    assert_eq!(blazer_doc_size(handle), 8, "rwt does not truncate at open");
++    assert_eq!(fs::read(&file).unwrap(), b"hello!AB", "an open alone changed nothing");
++    assert_eq!(truncate(handle), 0, "{}", error_text());
++    assert_eq!(blazer_doc_size(handle), 0, "the truncation emptied it");
+     assert_eq!(blazer_doc_close(handle), 0);
+     assert_eq!(fs::read(&file).unwrap(), b"");
+ 
+@@ -387,6 +502,238 @@
+ }
+ 
+ // ---------------------------------------------------------------------------
++// Review 3b F2: the close/finish contract's missing cases
++
++/// A close without a single write must keep both the bytes and the file.
++///
++/// `finish` is the "content is complete" contract, and for the provider's
++/// in-place handles it must never be the thing that truncates or removes the
++/// user's document.  Covered for local `rw` and for the daemon's `rw`/`wa`,
++/// which take different paths (`LocalWrite` vs `RootWrite`).
++#[test]
++fn a_close_without_writes_neither_truncates_nor_removes() {
++    let dir = test_root("doc_close_nowrite");
++    let local_file = dir.join("local.txt");
++    fs::write(&local_file, b"0123456789").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    assert!(!ctx.is_null());
++    let loc = local(&local_file);
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE);
++    assert!(handle > 0, "{}", error_text());
++    assert_eq!(blazer_doc_size(handle), 10);
++    assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
++    assert!(local_file.exists(), "a close without writes must not remove the file");
++    assert_eq!(fs::read(&local_file).unwrap(), b"0123456789");
++    blazer_ctx_free(ctx);
++
++    std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
++    let root_file = dir.join("root.bin");
++    fs::write(&root_file, b"0123456789").unwrap();
++    let ctx = blazer_ctx_new(1);
++    let daemon = path_bytes(Path::new(env!("CARGO_BIN_EXE_blazer-rootd")));
++    assert_eq!(blazer_set_rootd_path(ctx, daemon.as_ptr(), daemon.len()), 0);
++    let loc = root(&root_file);
++    for mode in [DOC_MODE_READ_WRITE, DOC_MODE_APPEND] {
++        let handle = open(ctx, &loc, mode);
++        assert!(handle > 0, "mode {mode}: {}", error_text());
++        assert_eq!(blazer_doc_size(handle), 10, "mode {mode}");
++        assert_eq!(blazer_doc_close(handle), 0, "mode {mode}: {}", error_text());
++        assert!(root_file.exists(), "mode {mode}: a close without writes removed the file");
++        assert_eq!(fs::read(&root_file).unwrap(), b"0123456789", "mode {mode}: truncated");
++    }
++    blazer_ctx_free(ctx);
++}
++
++/// Read-after-write on one `rw` handle, through the daemon: the read half must
++/// see what the write half just wrote (two handles over one session).
++#[test]
++fn a_root_read_write_handle_reads_its_own_write() {
++    std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
++    let dir = test_root("doc_root_rw_readback");
++    let file = dir.join("rw.bin");
++    fs::write(&file, b"0123456789").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    let daemon = path_bytes(Path::new(env!("CARGO_BIN_EXE_blazer-rootd")));
++    assert_eq!(blazer_set_rootd_path(ctx, daemon.as_ptr(), daemon.len()), 0);
++    let loc = root(&file);
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE);
++    assert!(handle > 0, "{}", error_text());
++    assert_eq!(write_at(handle, 2, b"LL"), 2, "{}", error_text());
++    assert_eq!(read_at(handle, 0, 10).1, b"01LL456789".to_vec());
++    assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
++    assert_eq!(fs::read(&file).unwrap(), b"01LL456789");
++    blazer_ctx_free(ctx);
++}
++
++/// `wa` through the daemon appends wherever the caller points, like
++/// `O_APPEND`: the offset is not a place.
++#[test]
++fn root_append_mode_writes_at_the_end() {
++    std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
++    let dir = test_root("doc_root_append");
++    let file = dir.join("app.bin");
++    fs::write(&file, b"hello").unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    let daemon = path_bytes(Path::new(env!("CARGO_BIN_EXE_blazer-rootd")));
++    assert_eq!(blazer_set_rootd_path(ctx, daemon.as_ptr(), daemon.len()), 0);
++    let loc = root(&file);
++    let handle = open(ctx, &loc, DOC_MODE_APPEND);
++    assert!(handle > 0, "{}", error_text());
++    assert_eq!(write_at(handle, 0, b"!"), 1, "{}", error_text());
++    assert_eq!(write_at(handle, 0, b"AB"), 2, "{}", error_text());
++    assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
++    assert_eq!(fs::read(&file).unwrap(), b"hello!AB");
++    blazer_ctx_free(ctx);
++}
++
++/// The truncating step on an `rwt` handle: reports 0 bytes from then on, reads
++/// nothing, and leaves an empty file that a close does not remove.  Local and
++/// root (the root half is where the provider runs this after the proxy fd).
++#[test]
++fn truncating_an_existing_file_yields_zero_bytes() {
++    let dir = test_root("doc_rwt_existing");
++    let file = dir.join("t.bin");
++    fs::write(&file, b"0123456789").unwrap();
++    let ctx = blazer_ctx_new(1);
++    let loc = local(&file);
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE_TRUNCATE);
++    assert!(handle > 0, "{}", error_text());
++    assert_eq!(blazer_doc_size(handle), 10, "the open did not truncate");
++    assert_eq!(read_at(handle, 0, 8).1, b"01234567".to_vec(), "the bytes are still there");
++    assert_eq!(truncate(handle), 0, "{}", error_text());
++    assert_eq!(blazer_doc_size(handle), 0, "the truncation emptied it");
++    assert_eq!(read_at(handle, 0, 8).0, 0, "nothing is left to read");
++    assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
++    assert!(file.exists(), "a truncating close must not remove the file");
++    assert_eq!(fs::read(&file).unwrap(), b"");
++    blazer_ctx_free(ctx);
++
++    // The same through the daemon.
++    std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
++    fs::write(&file, b"0123456789").unwrap();
++    let ctx = blazer_ctx_new(1);
++    let daemon = path_bytes(Path::new(env!("CARGO_BIN_EXE_blazer-rootd")));
++    assert_eq!(blazer_set_rootd_path(ctx, daemon.as_ptr(), daemon.len()), 0);
++    let loc = root(&file);
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE_TRUNCATE);
++    assert!(handle > 0, "{}", error_text());
++    assert_eq!(blazer_doc_size(handle), 10, "the open did not truncate");
++    assert_eq!(truncate(handle), 0, "{}", error_text());
++    assert_eq!(blazer_doc_size(handle), 0);
++    assert_eq!(read_at(handle, 0, 8).0, 0);
++    assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
++    assert_eq!(fs::read(&file).unwrap(), b"");
++    blazer_ctx_free(ctx);
++}
++
++// ---------------------------------------------------------------------------
++// Review 3b F1: a truncating open that fails must not have truncated
++
++/// True when this process can read a mode-0200 file (a privileged test run),
++/// which makes the permission-based failure trigger below meaningless.
++fn process_ignores_mode_bits() -> bool {
++    use std::os::unix::fs::PermissionsExt;
++    let dir = test_root("doc_mode_probe");
++    let f = dir.join("probe");
++    fs::write(&f, b"x").unwrap();
++    fs::set_permissions(&f, fs::Permissions::from_mode(0o200)).unwrap();
++    let readable = fs::read(&f).is_ok();
++    let _ = fs::set_permissions(&f, fs::Permissions::from_mode(0o600));
++    readable
++}
++
++/// F1, the open half: `rwt` on a write-only file.  The read half cannot open, so
++/// the open fails — and the 10 bytes that were there must still be there.
++///
++/// Before 3c's first fix the write half truncated first and the caller got an
++/// `access-denied` for a file that the failed open had just emptied.  Since fix
++/// round 1 the open never truncates at all (that is a separate step, see
++/// `a_write_open_and_close_without_truncating_leaves_the_content`), so this test
++/// now pins the open's own half of the property.
++#[test]
++fn a_truncating_open_that_fails_on_its_read_half_leaves_the_file_intact() {
++    use std::os::unix::fs::PermissionsExt;
++    if process_ignores_mode_bits() {
++        eprintln!("skipping: this test process ignores the mode bits (privileged run)");
++        return;
++    }
++    let dir = test_root("doc_trunc_fail_read");
++    let file = dir.join("writeonly.txt");
++    fs::write(&file, b"0123456789").unwrap();
++    fs::set_permissions(&file, fs::Permissions::from_mode(0o200)).unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    let loc = local(&file);
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE_TRUNCATE);
++    let text = error_text();
++    assert_eq!(handle, negative(FsErrorKind::AccessDenied), "the open must fail: {text}");
++
++    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
++    assert_eq!(
++        fs::read(&file).unwrap(),
++        b"0123456789",
++        "a failed truncating open must leave the file untouched"
++    );
++    blazer_ctx_free(ctx);
++}
++
++/// The same through the daemon: the read half is refused (0200), so nothing is
++/// truncated.  Root is the provider's main write path, so it gets its own case.
++#[test]
++fn a_root_truncating_open_that_fails_on_its_read_half_leaves_the_file_intact() {
++    use std::os::unix::fs::PermissionsExt;
++    if process_ignores_mode_bits() {
++        eprintln!("skipping: this test process ignores the mode bits (privileged run)");
++        return;
++    }
++    std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
++    let dir = test_root("doc_root_trunc_fail_read");
++    let file = dir.join("writeonly.bin");
++    fs::write(&file, b"0123456789").unwrap();
++    fs::set_permissions(&file, fs::Permissions::from_mode(0o200)).unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    let daemon = path_bytes(Path::new(env!("CARGO_BIN_EXE_blazer-rootd")));
++    assert_eq!(blazer_set_rootd_path(ctx, daemon.as_ptr(), daemon.len()), 0);
++    let loc = root(&file);
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE_TRUNCATE);
++    let text = error_text();
++    assert!(handle < 0, "the open must fail: {text}");
++
++    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
++    assert_eq!(fs::read(&file).unwrap(), b"0123456789", "nothing may be truncated");
++    blazer_ctx_free(ctx);
++}
++
++/// The other failing order: the read half opens and the truncating write half
++/// is refused (read-only file).  Whatever fails, nothing was truncated.
++#[test]
++fn a_truncating_write_half_that_fails_after_the_read_leaves_the_file_intact() {
++    use std::os::unix::fs::PermissionsExt;
++    if process_ignores_mode_bits() {
++        eprintln!("skipping: this test process ignores the mode bits (privileged run)");
++        return;
++    }
++    let dir = test_root("doc_trunc_fail_write");
++    let file = dir.join("readonly.txt");
++    fs::write(&file, b"0123456789").unwrap();
++    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
++
++    let ctx = blazer_ctx_new(1);
++    let loc = local(&file);
++    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE_TRUNCATE);
++    let text = error_text();
++    assert_eq!(handle, negative(FsErrorKind::AccessDenied), "the open must fail: {text}");
++
++    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
++    assert_eq!(fs::read(&file).unwrap(), b"0123456789");
++    blazer_ctx_free(ctx);
++}
++
++// ---------------------------------------------------------------------------
+ // Root backend (the provider's main path)
+ 
+ #[test]
+@@ -453,9 +800,12 @@
+     assert_eq!(&got[10..12], &[0u8; 2]);
+     assert_eq!(&got[12..], b"TAIL");
+ 
+-    // And a write-only open truncates through the daemon too.
++    // And a write-only open truncates through the daemon too — but only once
++    // the caller asks for it.
+     let handle = open(ctx, &loc, DOC_MODE_WRITE);
+     assert!(handle > 0, "{}", error_text());
++    assert_eq!(blazer_doc_size(handle), 16, "the open did not truncate");
++    assert_eq!(truncate(handle), 0, "{}", error_text());
+     assert_eq!(blazer_doc_size(handle), 0);
+     assert_eq!(write_at(handle, 0, b"short"), 5, "{}", error_text());
+     assert_eq!(blazer_doc_close(handle), 0, "{}", error_text());
+diff -ruN -x build -x target -x .gradle -x .kotlin -x vendor -x jniLibs -x docs -x .superpowers -x study -x STATE.md /tmp/opencode/snap-phase3c/android/rust-jni/tests/fs_op.rs ./android/rust-jni/tests/fs_op.rs
+--- /tmp/opencode/snap-phase3c/android/rust-jni/tests/fs_op.rs	1970-01-01 01:00:00.000000000 +0100
++++ ./android/rust-jni/tests/fs_op.rs	2026-11-30 05:30:32.708594358 +0100
+@@ -0,0 +1,424 @@
++//! Host tests for `blazer_fs_op` (task 3c): the one-shot filesystem operations
++//! the provider's `createDocument`/`deleteDocument`/`renameDocument`/
++//! `moveDocument` need — mkdir, exclusive create, single-node remove and a
++//! rename inside one backend.
++//!
++//! Same style as `tests/doc.rs`: the exported C ABI is called directly, so the
++//! whole bridge is exercised without a JVM.
++
++use std::fs;
++use std::os::unix::fs::PermissionsExt;
++use std::path::{Path, PathBuf};
++
++use blazer_fs_core::abi::*;
++use blazer_fs_core::ctx::{encode_local_location, Ctx};
++use fs_types::FsErrorKind;
++
++// ---------------------------------------------------------------------------
++// Helpers
++
++fn test_root(name: &str) -> PathBuf {
++    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
++        .join("target/testdata")
++        .join(name);
++    let _ = fs::remove_dir_all(&dir);
++    fs::create_dir_all(&dir).unwrap();
++    dir
++}
++
++fn path_bytes(p: &Path) -> Vec<u8> {
++    use std::os::unix::ffi::OsStrExt;
++    p.as_os_str().as_bytes().to_vec()
++}
++
++fn local(p: &Path) -> Vec<u8> {
++    encode_local_location(&path_bytes(p))
++}
++
++/// Tag 2: the same path, served by `blazer-rootd` as uid 0.
++fn root(p: &Path) -> Vec<u8> {
++    let mut out = vec![2u8];
++    out.extend_from_slice(&path_bytes(p));
++    out
++}
++
++/// Tag 3: a network place (`spec_len u16` + spec + path), decoded without
++/// connecting to anything.
++fn net(spec: &str, path: &[u8]) -> Vec<u8> {
++    let mut out = vec![3u8];
++    out.extend_from_slice(&(spec.len() as u16).to_le_bytes());
++    out.extend_from_slice(spec.as_bytes());
++    out.extend_from_slice(path);
++    out
++}
++
++fn error_text() -> String {
++    let len = blazer_last_error_text_len();
++    let mut buf = vec![0u8; len];
++    let n = blazer_last_error(buf.as_mut_ptr(), buf.len());
++    buf.truncate(n);
++    String::from_utf8_lossy(&buf).into_owned()
++}
++
++fn op(ctx: *mut Ctx, kind: i32, loc: &[u8], other: Option<&[u8]>, mode: i32) -> i32 {
++    let (ptr, len) = match other {
++        Some(o) => (o.as_ptr(), o.len()),
++        None => (std::ptr::null(), 0),
++    };
++    blazer_fs_op(ctx, kind, loc.as_ptr(), loc.len(), ptr, len, mode)
++}
++
++fn negative(code: FsErrorKind) -> i32 {
++    -code.code()
++}
++
++fn ctx_with_rootd() -> *mut Ctx {
++    std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
++    let ctx = blazer_ctx_new(1);
++    assert!(!ctx.is_null());
++    let daemon = path_bytes(Path::new(env!("CARGO_BIN_EXE_blazer-rootd")));
++    assert_eq!(blazer_set_rootd_path(ctx, daemon.as_ptr(), daemon.len()), 0);
++    ctx
++}
++
++// ---------------------------------------------------------------------------
++// create file
++
++#[test]
++fn creating_a_file_is_exclusive_and_leaves_it_empty() {
++    let dir = test_root("fsop_create");
++    let ctx = blazer_ctx_new(1);
++    let target = dir.join("new.txt");
++    let loc = local(&target);
++
++    assert_eq!(op(ctx, FS_OP_CREATE_FILE, &loc, None, 0), 0, "{}", error_text());
++    assert!(target.exists(), "the create must produce the document");
++    assert_eq!(fs::metadata(&target).unwrap().len(), 0, "a new document starts empty");
++    assert!(fs::metadata(&target).unwrap().is_file());
++
++    // Exclusive: a second create of the same name is refused and the existing
++    // bytes are untouched (a plain create would truncate or replace them).
++    fs::write(&target, b"keep me").unwrap();
++    assert_eq!(op(ctx, FS_OP_CREATE_FILE, &loc, None, 0), negative(FsErrorKind::Exists));
++    assert_eq!(fs::read(&target).unwrap(), b"keep me");
++
++    // A missing parent is the backend's NotFound, never a silent success.
++    let missing = local(&dir.join("no-such-dir").join("x.txt"));
++    assert_eq!(op(ctx, FS_OP_CREATE_FILE, &missing, None, 0), negative(FsErrorKind::NotFound));
++
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn creating_a_file_takes_the_requested_mode_bits() {
++    let dir = test_root("fsop_create_mode");
++    let ctx = blazer_ctx_new(1);
++    let target = dir.join("mode.txt");
++    let loc = local(&target);
++
++    // 0600 before the umask; the umask can only clear bits, so the group and
++    // other bits must be 0 whatever it is.
++    assert_eq!(op(ctx, FS_OP_CREATE_FILE, &loc, None, 0o600), 0, "{}", error_text());
++    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
++    assert_eq!(mode & 0o077, 0, "0600 must not leave group/other bits: {mode:o}");
++
++    blazer_ctx_free(ctx);
++}
++
++// ---------------------------------------------------------------------------
++// mkdir
++
++#[test]
++fn mkdir_creates_one_directory_and_refuses_an_existing_name() {
++    let dir = test_root("fsop_mkdir");
++    let ctx = blazer_ctx_new(1);
++    let target = dir.join("folder");
++    let loc = local(&target);
++
++    assert_eq!(op(ctx, FS_OP_MKDIR, &loc, None, 0), 0, "{}", error_text());
++    assert!(target.is_dir());
++
++    assert_eq!(op(ctx, FS_OP_MKDIR, &loc, None, 0), negative(FsErrorKind::Exists));
++    assert!(target.is_dir());
++
++    // A file in the way is `Exists` too, and the file survives.
++    let file = dir.join("plain.txt");
++    fs::write(&file, b"x").unwrap();
++    assert_eq!(op(ctx, FS_OP_MKDIR, &local(&file), None, 0), negative(FsErrorKind::Exists));
++    assert_eq!(fs::read(&file).unwrap(), b"x");
++
++    blazer_ctx_free(ctx);
++}
++
++// ---------------------------------------------------------------------------
++// remove
++
++#[test]
++fn remove_deletes_a_file_and_an_empty_directory() {
++    let dir = test_root("fsop_remove");
++    let ctx = blazer_ctx_new(1);
++
++    let file = dir.join("gone.txt");
++    fs::write(&file, b"x").unwrap();
++    assert_eq!(op(ctx, FS_OP_REMOVE, &local(&file), None, 0), 0, "{}", error_text());
++    assert!(!file.exists());
++
++    let empty = dir.join("empty");
++    fs::create_dir(&empty).unwrap();
++    assert_eq!(op(ctx, FS_OP_REMOVE, &local(&empty), None, 0), 0, "{}", error_text());
++    assert!(!empty.exists());
++
++    // Removing something that is not there is the typed NotFound, not success.
++    assert_eq!(op(ctx, FS_OP_REMOVE, &local(&file), None, 0), negative(FsErrorKind::NotFound));
++
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn remove_refuses_a_non_empty_directory_and_changes_nothing() {
++    let dir = test_root("fsop_remove_nonempty");
++    let ctx = blazer_ctx_new(1);
++
++    let folder = dir.join("full");
++    fs::create_dir(&folder).unwrap();
++    let child = folder.join("child.txt");
++    fs::write(&child, b"data").unwrap();
++
++    let code = op(ctx, FS_OP_REMOVE, &local(&folder), None, 0);
++    assert_eq!(code, negative(FsErrorKind::NotEmpty), "{}", error_text());
++    assert!(folder.is_dir(), "a refused delete must leave the directory");
++    assert_eq!(fs::read(&child).unwrap(), b"data", "and its content");
++
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn remove_unlinks_a_symlink_and_never_its_target() {
++    use std::os::unix::fs::symlink;
++    let dir = test_root("fsop_remove_link");
++    let ctx = blazer_ctx_new(1);
++
++    let target = dir.join("target.txt");
++    fs::write(&target, b"data").unwrap();
++    let link = dir.join("link.txt");
++    symlink(&target, &link).unwrap();
++
++    assert_eq!(op(ctx, FS_OP_REMOVE, &local(&link), None, 0), 0, "{}", error_text());
++    assert!(!link.exists());
++    assert_eq!(fs::read(&target).unwrap(), b"data", "the target is untouched");
++
++    blazer_ctx_free(ctx);
++}
++
++// ---------------------------------------------------------------------------
++// rename
++
++#[test]
++fn rename_moves_a_file_inside_one_backend() {
++    let dir = test_root("fsop_rename");
++    let ctx = blazer_ctx_new(1);
++
++    let from = dir.join("from.txt");
++    let to = dir.join("to.txt");
++    fs::write(&from, b"content").unwrap();
++
++    assert_eq!(
++        op(ctx, FS_OP_RENAME, &local(&from), Some(&local(&to)), 0),
++        0,
++        "{}",
++        error_text()
++    );
++    assert!(!from.exists());
++    assert_eq!(fs::read(&to).unwrap(), b"content");
++
++    // Into another directory, still the same backend.
++    let sub = dir.join("sub");
++    fs::create_dir(&sub).unwrap();
++    let moved = sub.join("to.txt");
++    assert_eq!(
++        op(ctx, FS_OP_RENAME, &local(&to), Some(&local(&moved)), 0),
++        0,
++        "{}",
++        error_text()
++    );
++    assert_eq!(fs::read(&moved).unwrap(), b"content");
++
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn rename_onto_an_existing_name_is_refused_and_replaces_nothing() {
++    let dir = test_root("fsop_rename_exists");
++    let ctx = blazer_ctx_new(1);
++
++    let from = dir.join("from.txt");
++    let to = dir.join("to.txt");
++    fs::write(&from, b"source").unwrap();
++    fs::write(&to, b"destination").unwrap();
++
++    assert_eq!(
++        op(ctx, FS_OP_RENAME, &local(&from), Some(&local(&to)), 0),
++        negative(FsErrorKind::Exists)
++    );
++    assert_eq!(fs::read(&from).unwrap(), b"source", "the source was not lost");
++    assert_eq!(fs::read(&to).unwrap(), b"destination", "the target was not replaced");
++
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn rename_without_a_destination_is_refused() {
++    let dir = test_root("fsop_rename_nodest");
++    let ctx = blazer_ctx_new(1);
++    let from = dir.join("from.txt");
++    fs::write(&from, b"x").unwrap();
++
++    assert_eq!(
++        op(ctx, FS_OP_RENAME, &local(&from), None, 0),
++        negative(FsErrorKind::InvalidName)
++    );
++    assert!(from.exists());
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn rename_across_two_backends_is_cross_device_not_a_silent_copy() {
++    let dir = test_root("fsop_rename_cross");
++    let ctx = ctx_with_rootd();
++
++    let from = dir.join("from.txt");
++    fs::write(&from, b"content").unwrap();
++
++    // The same path bytes, two backends: the local route and the daemon.  A
++    // rename cannot be served by either alone, so it must be CrossDevice (the
++    // caller falls back to copy+delete *itself*, later — never here).
++    assert_eq!(
++        op(ctx, FS_OP_RENAME, &local(&from), Some(&root(&from)), 0),
++        negative(FsErrorKind::CrossDevice)
++    );
++    assert_eq!(fs::read(&from).unwrap(), b"content");
++    blazer_ctx_free(ctx);
++}
++
++// ---------------------------------------------------------------------------
++// The daemon (the provider's main path for root kinds)
++
++#[test]
++fn create_rename_and_remove_work_through_the_daemon() {
++    let dir = test_root("fsop_root");
++    let ctx = ctx_with_rootd();
++
++    // mkdir as uid 0 (the test process here; the daemon's uid in production).
++    let folder = dir.join("made-by-daemon");
++    assert_eq!(op(ctx, FS_OP_MKDIR, &root(&folder), None, 0), 0, "{}", error_text());
++    assert!(folder.is_dir());
++
++    // create: empty, exclusive, and durable (finish ran).
++    let file = folder.join("file.txt");
++    assert_eq!(op(ctx, FS_OP_CREATE_FILE, &root(&file), None, 0), 0, "{}", error_text());
++    assert_eq!(fs::metadata(&file).unwrap().len(), 0);
++    assert_eq!(
++        op(ctx, FS_OP_CREATE_FILE, &root(&file), None, 0),
++        negative(FsErrorKind::Exists),
++        "a second create is refused"
++    );
++
++    // rename through the daemon.
++    let renamed = folder.join("renamed.txt");
++    assert_eq!(
++        op(ctx, FS_OP_RENAME, &root(&file), Some(&root(&renamed)), 0),
++        0,
++        "{}",
++        error_text()
++    );
++    assert!(renamed.exists() && !file.exists());
++
++    // remove a file, then the (now empty) directory.
++    assert_eq!(op(ctx, FS_OP_REMOVE, &root(&renamed), None, 0), 0, "{}", error_text());
++    assert!(!renamed.exists());
++    assert_eq!(op(ctx, FS_OP_REMOVE, &root(&folder), None, 0), 0, "{}", error_text());
++    assert!(!folder.exists());
++
++    // A non-empty directory is still `NotEmpty` through the daemon.
++    let full = dir.join("full");
++    fs::create_dir(&full).unwrap();
++    fs::write(full.join("child"), b"x").unwrap();
++    assert_eq!(
++        op(ctx, FS_OP_REMOVE, &root(&full), None, 0),
++        negative(FsErrorKind::NotEmpty)
++    );
++
++    // Review 3c T1: a rename onto an existing name is refused **through the
++    // daemon** too — the provider's main write path — and neither file is
++    // touched.  This is where a silent replace would be data loss, so the
++    // daemon's `RENAME_NOREPLACE` needs its own pin.
++    let source = dir.join("source.txt");
++    let existing = dir.join("existing.txt");
++    fs::write(&source, b"source").unwrap();
++    fs::write(&existing, b"destination").unwrap();
++    assert_eq!(
++        op(ctx, FS_OP_RENAME, &root(&source), Some(&root(&existing)), 0),
++        negative(FsErrorKind::Exists),
++        "{}",
++        error_text()
++    );
++    assert_eq!(fs::read(&source).unwrap(), b"source", "the source was not lost");
++    assert_eq!(
++        fs::read(&existing).unwrap(),
++        b"destination",
++        "the destination was not replaced"
++    );
++
++    blazer_ctx_free(ctx);
++}
++
++// ---------------------------------------------------------------------------
++// Refusals
++
++#[test]
++fn every_op_is_refused_on_a_network_place_before_connecting() {
++    // The place host does not exist (`.invalid`), so a connection attempt would
++    // show up as a timeout/connection error, not a typed NotSupported.
++    let ctx = blazer_ctx_new(1);
++    let loc = net("sftp://comrade@example.invalid:22", b"/home/comrade/x.txt");
++    let other = net("sftp://comrade@example.invalid:22", b"/home/comrade/y.txt");
++    for kind in [FS_OP_MKDIR, FS_OP_CREATE_FILE, FS_OP_REMOVE] {
++        assert_eq!(
++            op(ctx, kind, &loc, None, 0),
++            negative(FsErrorKind::NotSupported),
++            "op {kind}: {}",
++            error_text()
++        );
++    }
++    assert_eq!(
++        op(ctx, FS_OP_RENAME, &loc, Some(&other), 0),
++        negative(FsErrorKind::NotSupported),
++        "{}",
++        error_text()
++    );
++    let text = error_text().to_lowercase();
++    assert!(text.contains("network"), "the refusal should say why: {text}");
++    blazer_ctx_free(ctx);
++}
++
++#[test]
++fn an_unknown_op_is_refused_and_does_nothing() {
++    let dir = test_root("fsop_unknown");
++    let ctx = blazer_ctx_new(1);
++    let file = dir.join("keep.txt");
++    fs::write(&file, b"data").unwrap();
++    let loc = local(&file);
++
++    assert_eq!(op(ctx, 0, &loc, None, 0), negative(FsErrorKind::NotSupported));
++    assert_eq!(op(ctx, 9, &loc, None, 0), negative(FsErrorKind::NotSupported));
++    assert_eq!(fs::read(&file).unwrap(), b"data");
++
++    // A closed context and a bad location tag are typed, never a panic.
++    blazer_ctx_free(ctx);
++    assert!(op(ctx, FS_OP_REMOVE, &loc, None, 0) < 0);
++
++    let ctx = blazer_ctx_new(1);
++    let bad = [9u8, b'/'];
++    assert_eq!(op(ctx, FS_OP_MKDIR, &bad, None, 0), negative(FsErrorKind::NotSupported));
++    blazer_ctx_free(ctx);
++}

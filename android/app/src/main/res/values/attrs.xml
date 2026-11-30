@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- twig's nine attributes are kept (see NOTICE) and reused by every theme. -->
+    <attr name="twigBg" format="color" />
+    <attr name="twigSurface" format="color" />
+    <attr name="twigBar" format="color" />
+    <attr name="twigToolbar" format="color" />
+    <attr name="twigPrimaryDark" format="color" />
+    <attr name="twigDivider" format="color" />
+    <attr name="twigPathBarActive" format="color" />
+    <attr name="twigPathBar" format="color" />
+    <attr name="twigPdfBackdrop" format="color" />
+
+    <!-- Glass additions.  Resolved per theme, so a row or a label asks for a
+         role ("text", "hairline", "danger"), never for a fixed colour. -->
+    <attr name="blazerText" format="color" />
+    <attr name="blazerTextSecondary" format="color" />
+    <attr name="blazerRowScrim" format="color" />
+    <attr name="blazerSelection" format="color" />
+    <attr name="blazerHairlineActive" format="color" />
+    <attr name="blazerDanger" format="color" />
+    <attr name="blazerIcon" format="color" />
+    <attr name="blazerGlass" format="boolean" />
+</resources>

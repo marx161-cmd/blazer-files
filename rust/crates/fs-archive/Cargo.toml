@@ -1,0 +1,29 @@
+[package]
+name = "fs-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Archive backend: zip/tar/tar.gz/tar.zst/tar.xz/7z reading and zip/tar/tar.zst writing"
+
+[dependencies]
+fs-types.workspace = true
+fs-backend.workspace = true
+zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
+zstd.workspace = true
+sevenz-rust.workspace = true
+xz2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+fs-local.workspace = true
+fs-jobs.workspace = true
+zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
+zstd.workspace = true
+sevenz-rust.workspace = true
+lzma-rs.workspace = true
+libc = "0.2"

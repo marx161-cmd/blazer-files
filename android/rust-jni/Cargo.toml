@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "blazer-fs-jni"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+rust-version = "1.82"
+
+[lib]
+name = "blazer_fs_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fs-types = { path = "../../rust/crates/fs-types" }
+fs-backend = { path = "../../rust/crates/fs-backend" }
+fs-local = { path = "../../rust/crates/fs-local" }
+fs-jobs = { path = "../../rust/crates/fs-jobs" }
+fs-query = { path = "../../rust/crates/fs-query" }
+fs-root = { path = "../../rust/crates/fs-root" }
+fs-net = { path = "../../rust/crates/fs-net" }
+jni = "0.21"
+# The shipped root daemon enters init's mount namespace at startup (Android
+# only, uid 0 only); see src/bin/blazer_rootd.rs.
+libc = "0.2"
+
+[[bin]]
+name = "blazer-rootd"
+path = "src/bin/blazer_rootd.rs"
+
+[profile.release]
+debug = 1
+lto = false

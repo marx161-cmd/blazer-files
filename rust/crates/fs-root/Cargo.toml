@@ -1,0 +1,25 @@
+[package]
+name = "fs-root"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "fs_root"
+path = "src/lib.rs"
+
+[[bin]]
+name = "blazer-rootd"
+path = "src/bin/blazer_rootd.rs"
+
+[[bin]]
+name = "fake-rootd"
+path = "src/bin/fake_rootd.rs"
+
+[dependencies]
+fs-types.workspace = true
+fs-backend.workspace = true
+fs-local.workspace = true
+rustix.workspace = true
+blake3.workspace = true

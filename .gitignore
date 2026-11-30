@@ -1,0 +1,18 @@
+# Gradle / Android build output
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+
+# Cargo build output (rust/, android/rust-jni/, study proof dirs)
+target/
+
+# Logs and desktop junk
+*.log
+.DS_Store

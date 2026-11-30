@@ -425,8 +425,8 @@ Expected: install succeeds; `adb -s 100.69.13.12:5555 shell dumpsys package com.
 
 - [ ] **Step 3: New file**
 
-In `sd:`, New → New file → `blazer-test/newfile.txt`; then `adb shell ls -l /sdcard/blazer-test/newfile.txt` (0 bytes). New → New folder → `blazer-test/newdir`, same check. Repeat New file with the **same** name: the job must fail visibly and `newfile.txt` must still be 0 bytes (not truncated).
-In `Termux home`, New → New file → `plan-probe.txt`; verify with `ssh system@100.69.13.12 -p 8022 ls -l '~/plan-probe.txt'`. Remove both test entries with Delete afterwards.
+In `sd:`, navigate to `/sdcard/blazer-test` and use New → New file → name `newfile.txt`; then `adb shell ls -l /sdcard/blazer-test/newfile.txt` (0 bytes). New → New folder → `newdir`, same check. Repeat New file with the **same** name: the job must fail visibly and `newfile.txt` must still be 0 bytes (not truncated).
+In `Termux home`, New → New file → `plan-probe.txt`; verify with `ssh system@100.69.13.12 -p 8022 'ls -l "$HOME/plan-probe.txt"'`. Remove both test entries with Delete afterwards.
 
 - [ ] **Step 4: Copy, cut, paste across roots**
 

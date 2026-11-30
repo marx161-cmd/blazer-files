@@ -30,11 +30,6 @@ class Prefs private constructor(context: Context) {
         get() = sp.getInt("holo_mode", 1).coerceIn(0, 2)
         set(value) = sp.edit().putInt("holo_mode", value.coerceIn(0, 2)).apply()
 
-    /** Places the owner added from the "add place" dialog (`label|user@host:port|path`). */
-    var netPlaceEntries: Set<String>
-        get() = sp.getStringSet("net_places", emptySet()) ?: emptySet()
-        set(value) = sp.edit().putStringSet("net_places", value).apply()
-
     var notificationAsked: Boolean
         get() = sp.getBoolean("notification_asked", false)
         set(value) = sp.edit().putBoolean("notification_asked", value).apply()

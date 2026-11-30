@@ -292,7 +292,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             // A restored network path may be above its start folder (`/home`),
             // so pick the comrade place as the net context in that case.
             if (kind == Core.KIND_NET) {
-                netPlace = NetSession.places.firstOrNull { currentDir.startsWith(PathBytes.of(it.startPath)) }
+                netPlace = NetSession.places.firstOrNull { currentDir.startsWith(PathBytes.of(it.relativePath)) }
                     ?: NetSession.places.firstOrNull()
             }
             pendingKindRestore = -1
@@ -456,7 +456,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             out.add(
                 RootItem(
                     place.label,
-                    place.startPath,
+                    place.relativePath,
                     -1,
                     place.subtitle,
                     Core.KIND_NET,

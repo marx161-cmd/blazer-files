@@ -1,18 +1,21 @@
 package dev.blazer.files.ui
 
+import android.content.Context
 import dev.blazer.files.Core
 import dev.blazer.files.NativeBridge
 import dev.blazer.files.logic.NetIdentity
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.NetStates
+import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.PlaceStore
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * The live state of the network places: which host answered, whether the
- * desktop is reachable, and the host key that needs a decision.
+ * The live state of the network places: whether the desktop is reachable and
+ * the host key that needs a decision.
  *
  * All network calls happen on [Core.net] (its own pool), so a desktop that is
  * off costs at most one probe timeout (0.8 s) or one fs-net connect timeout
@@ -34,7 +37,6 @@ object NetSession {
     var places: List<Place> = NetPlaces.defaults()
 
     private val statuses = ConcurrentHashMap<Int, NetStates.Status>()
-    private val activeHost = ConcurrentHashMap<Int, Int>()
     private val registered = ConcurrentHashMap<Int, String>()
     private val listeners = CopyOnWriteArrayList<Listener>()
 
@@ -58,16 +60,18 @@ object NetSession {
 
     fun place(id: Int?): Place? = id?.let { pid -> places.firstOrNull { it.id == pid } }
 
-    /** The host index that last answered (0 = the Tailscale name). */
-    fun hostIndex(place: Place): Int = activeHost[place.id] ?: 0
-
-    /** The spec every location for this place uses right now. */
-    fun specFor(place: Place): String = place.spec(hostIndex(place))
+    /** The spec every location for this place uses. */
+    fun specFor(place: Place): String = place.spec()
 
     fun isConnected(place: Place): Boolean = status(place.id).state == NetStates.State.CONNECTED
 
     fun updatePlaces(newPlaces: List<Place>) {
         places = newPlaces
+    }
+
+    /** Re-read the store: comrade plus the places the owner saved. */
+    fun load(context: Context) {
+        places = PlaceStore.places(context)
     }
 
     // ------------------------------------------------------------------
@@ -86,9 +90,8 @@ object NetSession {
     fun configure() {
         val config = readSshConfig()
         for (place in places) {
-            val host = place.hosts.first()
-            val id = NetIdentity.resolve(host, config)
-            val spec = place.spec(0)
+            val id = NetIdentity.resolve(place.host, config)
+            val spec = place.spec()
             if (registered[place.id] == spec) continue
             val rc = NativeBridge.nativeNetPlaceSet(
                 Core.ctx,
@@ -120,96 +123,52 @@ object NetSession {
     }
 
     /**
-     * Probe primary then fallback, then a cheap listing of the start folder.
-     * A failed listing reads the pending host key from the bridge so the row
-     * can say "confirm the key" instead of "unreachable".
+     * Probe the place, then list its start folder.  A failed listing reads the
+     * pending host key from the bridge so the row can say "confirm the key"
+     * instead of "unreachable".
      */
     private fun attempt(place: Place, listAfterProbe: Boolean) {
         configure()
-        var hostIndex = -1
-        for ((i, _) in place.hosts.withIndex()) {
-            val spec = place.spec(i)
-            val reachable = probeSpec(place, spec, i)
-            if (reachable) {
-                hostIndex = i
-                break
-            }
-        }
-        if (hostIndex < 0) {
-            activeHost.remove(place.id)
-            fail(place, NetStates.CODE_TIMEOUT, "no route to ${place.hosts.joinToString(" or ")}", null, false)
+        if (!probe(place)) {
+            fail(place, NetStates.CODE_TIMEOUT, "no route to ${place.host}", null)
             return
         }
-        activeHost[place.id] = hostIndex
         if (!listAfterProbe) {
-            statuses[place.id] = NetStates.listed(hostIndex > 0)
+            statuses[place.id] = NetStates.listed()
             notify(place.id)
             return
         }
-        val spec = place.spec(hostIndex)
-        // Probe answers "something listens"; the SFTP listing is the real test.
+        // Probe answers "something listens"; the listing is the real test.
+        // (An SMB place's pane path is its share-relative folder; joining it to
+        // the backend root arrives with the transport work.)
         val id = NativeBridge.nativeList(
             Core.ctx,
-            Core.netLocation(spec, dev.blazer.files.logic.PathBytes.of(place.startPath)),
+            Core.netLocation(place.spec(), PathBytes.of(place.relativePath)),
             0,
             false,
             false,
         )
         if (id > 0) {
             NativeBridge.nativeListFree(Core.ctx, id)
-            statuses[place.id] = NetStates.listed(hostIndex > 0)
+            statuses[place.id] = NetStates.listed()
             notify(place.id)
         } else {
-            val code = Core.lastErrorCode()
-            val message = Core.lastError()
-            val offer = offerFor(place)
-            fail(place, code, message, offer, hostIndex > 0)
+            fail(place, Core.lastErrorCode(), Core.lastError(), offerFor(place))
         }
     }
 
-    /**
-     * The probe needs a place id, and `nativeNetProbe` checks the *configured*
-     * spec; a fallback host therefore gets a temporary probe against its own
-     * address through a second registration slot.  The slot is derived from the
-     * place id so it is stable (1000 + id for the fallback).
-     */
-    private fun probeSpec(place: Place, spec: String, hostIndex: Int): Boolean {
-        val probeId = if (hostIndex == 0) place.id else 1000 + place.id
-        if (hostIndex != 0) {
-            val rc = NativeBridge.nativeNetPlaceSet(
-                Core.ctx,
-                probeId,
-                spec.toByteArray(Charsets.UTF_8),
-                NetIdentity.resolve(place.hosts[hostIndex], readSshConfig()).identityFile
-                    .toByteArray(Charsets.UTF_8),
-                NetIdentity.knownHosts().toByteArray(Charsets.UTF_8),
-            )
-            if (rc != 0) return false
-        }
-        return NativeBridge.nativeNetProbe(Core.ctx, probeId, PROBE_MS) == 1
-    }
+    /** `nativeNetProbe` checks the place's configured spec. */
+    private fun probe(place: Place): Boolean =
+        NativeBridge.nativeNetProbe(Core.ctx, place.id, PROBE_MS) == 1
 
     private fun offerFor(place: Place): NetStates.Offer? =
         runCatching {
-            val bytes = NativeBridge.nativeNetHostKeyOffer(Core.ctx, bridgeId(place))
+            val bytes = NativeBridge.nativeNetHostKeyOffer(Core.ctx, place.id)
             NetStates.Offer.decode(bytes)
         }.getOrNull()
 
-    /**
-     * The bridge id that owns the connection currently in use: the place's own
-     * id for the primary host, `1000 + id` for the numeric fallback (registered
-     * by [probeSpec], so a host-key decision reaches the right session).
-     */
-    private fun bridgeId(place: Place): Int = if (hostIndex(place) > 0) 1000 + place.id else place.id
-
-    private fun fail(
-        place: Place,
-        code: Int,
-        message: String,
-        offer: NetStates.Offer?,
-        fallback: Boolean,
-    ) {
-        val st = NetStates.failed(code, message, offer, fallback)
+    private fun fail(place: Place, code: Int, message: String, offer: NetStates.Offer?) {
+        val st = NetStates.failed(code, message, offer)
         statuses[place.id] = st
         notify(place.id)
         if (st.needsDecision && st.offer.fingerprint.isNotEmpty()) {
@@ -218,18 +177,17 @@ object NetSession {
     }
 
     /** A pane's list/search/job on this place finished (success). */
-    fun reportConnected(place: Place, fallback: Boolean = false) {
+    fun reportConnected(place: Place) {
         val current = status(place.id)
-        if (current.state == NetStates.State.CONNECTED && current.usingFallback == fallback) return
-        statuses[place.id] = NetStates.listed(fallback)
+        if (current.state == NetStates.State.CONNECTED) return
+        statuses[place.id] = NetStates.listed()
         notify(place.id)
     }
 
     /** A pane's list/search/job on this place failed with the given code. */
     fun reportFailure(place: Place, code: Int, message: String) {
         val offer = offerFor(place)
-        val fallback = hostIndex(place) > 0
-        val st = NetStates.failed(code, message, offer, fallback)
+        val st = NetStates.failed(code, message, offer)
         statuses[place.id] = st
         notify(place.id)
         if (st.needsDecision && st.offer.fingerprint.isNotEmpty()) {
@@ -244,7 +202,7 @@ object NetSession {
         Core.net {
             val rc = NativeBridge.nativeNetHostKeyAccept(
                 Core.ctx,
-                bridgeId(place),
+                place.id,
                 fingerprint.toByteArray(Charsets.UTF_8),
             )
             onDecision(place, rc, done)
@@ -255,7 +213,7 @@ object NetSession {
         Core.net {
             val rc = NativeBridge.nativeNetHostKeyReplace(
                 Core.ctx,
-                bridgeId(place),
+                place.id,
                 fingerprint.toByteArray(Charsets.UTF_8),
             )
             onDecision(place, rc, done)

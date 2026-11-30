@@ -34,6 +34,7 @@ import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.NetStates
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.PlaceStore
 import dev.blazer.files.logic.SelectionEntry
 import dev.blazer.files.ui.holo.HoloMode
 import dev.blazer.files.wire.JobSnapshot
@@ -84,7 +85,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
         // Network places restore from the store before the panes build their
         // roots list; the warm-up runs on its own pool (never the main thread).
-        NetSession.updatePlaces(loadPlaces())
+        NetSession.load(this)
 
         toolbar = findViewById(R.id.toolbar)
         setSupportActionBar(toolbar)
@@ -886,15 +887,6 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     // ------------------------------------------------------------------
     // network places
 
-    /** comrade always exists; places the owner added live in the prefs store. */
-    private fun loadPlaces(): List<Place> {
-        val extra = ArrayList<Place>()
-        prefs.netPlaceEntries.forEachIndexed { index, line ->
-            dev.blazer.files.logic.NetPlaces.decode(line, 100 + index)?.let { extra.add(it) }
-        }
-        return dev.blazer.files.logic.NetPlaces.defaults() + extra
-    }
-
     private fun showAddPlaceDialog() {
         // The picker has no network place (see the menu guard in onCreate).
         if (isPicker()) return
@@ -935,9 +927,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     address.error = e.message ?: getString(R.string.error_generic)
                 }
                 val place = parsed.getOrNull() ?: return@setOnClickListener
-                val entries = prefs.netPlaceEntries + dev.blazer.files.logic.NetPlaces.encode(place)
-                prefs.netPlaceEntries = entries
-                NetSession.updatePlaces(loadPlaces())
+                PlaceStore.save(this@PaneActivity, place)
+                NetSession.load(this@PaneActivity)
                 NetSession.warmPlace(place)
                 paneA.reloadSources()
                 paneB.reloadSources()
@@ -963,7 +954,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         if (hostKeyShownFor == key) return
         hostKeyShownFor = key
         val changed = offer.changed || offer.revoked
-        val host = place.host(NetSession.hostIndex(place))
+        val host = place.host
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.net_host_key_title)
             .setMessage(NetStates.hostKeyText(offer, place.label, host))

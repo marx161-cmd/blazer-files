@@ -1,18 +1,17 @@
 package dev.blazer.files
 
 import dev.blazer.files.logic.NetIdentity
-import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.NetStates
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * The pure parts of the network places: the roots-list state machine, the host
- * key record, the ssh identity resolution and the place text format.
+ * key record and the ssh identity resolution.  The place model and its store
+ * line are in [NetPlacesTest].
  */
 class NetPlaceRulesTest {
 
@@ -144,46 +143,5 @@ class NetPlaceRulesTest {
         assertEquals("comrade.taile6163a.ts.net", resolved.hostName)
         assertTrue(NetIdentity.matches("comrade*", "comrade.taile6163a.ts.net"))
         assertFalse(NetIdentity.matches("comrade*", "comintern"))
-    }
-
-    @Test
-    fun comradeIsPreconfiguredTheWayTheBriefSays() {
-        val comrade = NetPlaces.COMRADE
-        assertEquals("comrade", comrade.user)
-        assertEquals(22, comrade.port)
-        assertEquals("/home/comrade", comrade.startPath)
-        assertEquals(
-            listOf("comrade.taile6163a.ts.net", "100.108.8.60"),
-            comrade.hosts,
-        )
-        assertEquals("sftp://comrade@comrade.taile6163a.ts.net:22", comrade.spec(0))
-        assertEquals("sftp://comrade@100.108.8.60:22", comrade.spec(1))
-        assertEquals(listOf(comrade), NetPlaces.defaults())
-    }
-
-    @Test
-    fun aPlaceAddedLaterRoundTripsThroughTheStore() {
-        val parsed = NetPlaces.parseNewPlace("nas", "comrade@nas.local:2222", "/data", 100)
-        val place = parsed.getOrNull()
-        assertNotNull(place)
-        assertEquals("nas", place!!.label)
-        assertEquals("nas.local", place.hosts.first())
-        assertEquals(2222, place.port)
-        assertEquals(100, place.id)
-
-        val line = NetPlaces.encode(place)
-        assertEquals("nas|comrade@nas.local:2222|/data", line)
-        val back = NetPlaces.decode(line, 100)
-        assertEquals(place, back)
-
-        // Bad input keeps the dialog open with a reason, never a half place.
-        assertTrue(NetPlaces.parseNewPlace("x", "no-at-sign", "/", 101).isFailure)
-        assertTrue(NetPlaces.parseNewPlace("x", "@host", "/", 101).isFailure)
-        assertTrue(NetPlaces.parseNewPlace("x", "u@h:notaport", "/", 101).isFailure)
-        assertTrue(NetPlaces.parseNewPlace("x", "u@h:22", "relative", 101).isFailure)
-        assertNull(NetPlaces.decode("garbage", 100))
-
-        assertEquals(100, NetPlaces.nextId(listOf(NetPlaces.COMRADE)))
-        assertEquals(101, NetPlaces.nextId(listOf(NetPlaces.COMRADE, place)))
     }
 }

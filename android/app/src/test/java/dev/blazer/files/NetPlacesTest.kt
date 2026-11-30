@@ -48,21 +48,25 @@ class NetPlacesTest {
     @Test
     fun aPlaceRoundTripsThroughItsStoreLine() {
         val sftpLine = NetPlaces.encode(sftp())
-        assertEquals("sftp|nas|comrade@nas.local:2222|/data", sftpLine)
-        assertEquals(sftp(), NetPlaces.decode(sftpLine, 100))
+        assertEquals("sftp|nas|comrade@nas.local:2222|/data|100", sftpLine)
+        assertEquals(sftp(), NetPlaces.decode(sftpLine, 555))
 
         val smbLine = NetPlaces.encode(smb())
-        assertEquals("smb|archive|WORKGROUP\\alice@comrade.taile6163a.ts.net:445|DDRXT4/media", smbLine)
-        assertEquals(smb(), NetPlaces.decode(smbLine, 101))
+        assertEquals(
+            "smb|archive|WORKGROUP\\alice@comrade.taile6163a.ts.net:445|DDRXT4/media|101",
+            smbLine,
+        )
+        assertEquals(smb(), NetPlaces.decode(smbLine, 555))
 
-        // The id is the place's position in the store, not part of the line.
-        assertEquals(9, NetPlaces.decode(sftpLine, 9)!!.id)
+        // The id is stored, not the caller's guess.
+        assertEquals(100, NetPlaces.decode(sftpLine, 999)!!.id)
     }
 
     @Test
-    fun theStoreLineHasFourFieldsAndNoRoomForASecret() {
+    fun theStoreLineHasFiveFieldsAndNoRoomForASecret() {
         val line = NetPlaces.encode(smb())
-        assertEquals(4, line.split('|').size)
+        assertEquals(5, line.split('|').size)
+        assertEquals("101", line.split('|')[4])
         assertFalse(line.contains("password", ignoreCase = true))
         assertFalse(line.contains("secret", ignoreCase = true))
         assertFalse(line.contains("passphrase", ignoreCase = true))
@@ -186,29 +190,83 @@ class NetPlacesTest {
     }
 
     @Test
-    fun storedLinesDecodeInOrderUnderStableIds() {
-        val places = NetPlaces.decodeAll(
-            listOf(NetPlaces.encode(sftp(id = 0)), NetPlaces.encode(smb(id = 0))),
-        )
-        assertEquals(listOf(100, 101), places.map { it.id })
-        assertEquals(listOf(Proto.SFTP, Proto.SMB), places.map { it.proto })
+    fun theStoredIdSurvivesTheRoundTrip() {
+        val line = NetPlaces.encode(sftp(id = 100))
+        assertEquals(sftp(id = 100), NetPlaces.decode(line, 999))
 
-        // An unreadable line is skipped, and the ids stay the positions of the
-        // places that remain (a later save rewrites the whole store).
-        val kept = NetPlaces.decodeAll(listOf("garbage", NetPlaces.encode(sftp(id = 0))))
-        assertEquals(100, kept.single().id)
+        // Two places keep distinct ids even when the caller's guess is the same.
+        val two = NetPlaces.decodeAll(
+            listOf(NetPlaces.encode(sftp(id = 100)), NetPlaces.encode(smb(id = 101))),
+        )
+        assertEquals(listOf(100, 101), two.map { it.id })
+        assertEquals(listOf(Proto.SFTP, Proto.SMB), two.map { it.proto })
+
+        // A stored id that is missing, not a number, or below 100 is refused.
+        assertNull(NetPlaces.decode("sftp|nas|comrade@nas.local:2222|/data|", 100))
+        assertNull(NetPlaces.decode("sftp|nas|comrade@nas.local:2222|/data|abc", 100))
+        assertNull(NetPlaces.decode("sftp|nas|comrade@nas.local:2222|/data|99", 100))
 
         assertTrue(NetPlaces.decodeAll(emptyList()).isEmpty())
         assertEquals(100, NetPlaces.nextId(listOf(NetPlaces.COMRADE)))
-        assertEquals(101, NetPlaces.nextId(listOf(NetPlaces.COMRADE, kept.single())))
+        assertEquals(101, NetPlaces.nextId(listOf(NetPlaces.COMRADE, two.first())))
+        // Ids are not reused: a gap still yields the highest id plus one.
+        assertEquals(103, NetPlaces.nextId(listOf(NetPlaces.COMRADE, two.last().copy(id = 102))))
+    }
+
+    @Test
+    fun legacyLinesGetAnIdFromTheirPositionOnce() {
+        // v1: label|user@host:port|start, and the unshipped four-field line.
+        val legacy = NetPlaces.decodeAll(
+            listOf("nas|comrade@nas.local:2222|/data", "desk|comrade@desk:22|/home/comrade"),
+        )
+        assertEquals(listOf(100, 101), legacy.map { it.id })
+        assertEquals(Proto.SFTP, legacy[0].proto)
+        assertEquals("sftp://comrade@desk:22", legacy[1].spec())
+
+        val four = NetPlaces.decodeAll(listOf("sftp|nas|comrade@nas.local:2222|/data"))
+        assertEquals(100, four.single().id)
+
+        // The next save writes the id in, so the position no longer matters.
+        assertEquals("sftp|nas|comrade@nas.local:2222|/data|100", NetPlaces.encode(four.single()))
+        val shifted = NetPlaces.decodeAll(
+            listOf(NetPlaces.encode(legacy[1]), NetPlaces.encode(legacy[0])),
+        )
+        assertEquals(listOf(101, 100), shifted.map { it.id })
+    }
+
+    @Test
+    fun aPlaceThatCannotBeStoredIsRefused() {
+        // A pipe or a line break would break the line, so the writer refuses it.
+        assertNotNull(illegalArgument { NetPlaces.encode(sftp().copy(label = "a|b")) })
+        assertNotNull(illegalArgument { NetPlaces.encode(sftp().copy(label = "a\nb")) })
+        assertNotNull(illegalArgument { NetPlaces.encode(sftp().copy(relativePath = "/a|b")) })
+        assertNotNull(illegalArgument { NetPlaces.encode(sftp().copy(relativePath = "/a\nb")) })
+        assertNotNull(illegalArgument { NetPlaces.encode(sftp().copy(user = "a|b")) })
+        assertNotNull(illegalArgument { NetPlaces.encode(sftp().copy(hosts = listOf("a\nb"))) })
+        // A plain place is fine.
+        assertNull(illegalArgument { NetPlaces.encode(sftp()) })
+    }
+
+    @Test
+    fun aDomainBelongsToSmbOnly() {
+        // SFTP has no domain: `a\b@nas` would silently reload as user `b`.
+        assertNull(NetPlaces.decode("sftp|nas|WORKGROUP\\alice@nas.local:22|/data|100", 100))
+        assertNull(NetPlaces.decode("nas|WORKGROUP\\alice@nas.local:22|/data", 100))
+        // SMB keeps it, and it round-trips.
+        val smb = NetPlaces.decode("smb|nas|WORKGROUP\\alice@nas.local:445|DDRXT4|100", 100)
+        assertNotNull(smb)
+        assertEquals("WORKGROUP", smb!!.domain)
+        assertEquals("alice", smb.user)
+        assertEquals("smb://WORKGROUP\\alice@nas.local:445", smb.spec())
     }
 
     @Test
     fun theHostListKeepsItsOrderAndItsFallback() {
-        val two = NetPlaces.COMRADE.copy(label = "desk")
+        // A stored place owns an id >= 100; the built-in comrade id is 1.
+        val two = NetPlaces.COMRADE.copy(id = 100, label = "desk")
         val line = NetPlaces.encode(two)
         assertEquals(
-            "sftp|desk|comrade@comrade.taile6163a.ts.net,100.108.8.60:22|/home/comrade",
+            "sftp|desk|comrade@comrade.taile6163a.ts.net,100.108.8.60:22|/home/comrade|100",
             line,
         )
         val back = NetPlaces.decode(line, 100)
@@ -226,5 +284,12 @@ class NetPlacesTest {
         // A user-added place has one host.
         assertEquals(1, sftp().hosts.size)
         assertEquals(1, NetPlaces.parseNewPlace("n", "u@h:22", "/", 100).getOrThrow().hosts.size)
+    }
+
+    private fun illegalArgument(block: () -> Unit): IllegalArgumentException? = try {
+        block()
+        null
+    } catch (e: IllegalArgumentException) {
+        e
     }
 }

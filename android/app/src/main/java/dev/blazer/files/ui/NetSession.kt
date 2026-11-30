@@ -69,13 +69,19 @@ object NetSession {
 
     fun isConnected(place: Place): Boolean = status(place.id).state == NetStates.State.CONNECTED
 
-    fun updatePlaces(newPlaces: List<Place>) {
-        places = newPlaces
-    }
-
-    /** Re-read the store: comrade plus the places the owner saved. */
+    /**
+     * Re-read the store: comrade plus the places the owner saved.
+     *
+     * State that belongs to an id no longer in the store is dropped, so a
+     * removed place's "connected (IP)" can never show up on another place.
+     */
     fun load(context: Context) {
-        places = PlaceStore.places(context)
+        val loaded = PlaceStore.places(context)
+        places = loaded
+        val ids = loaded.mapTo(HashSet()) { it.id }
+        statuses.keys.retainAll(ids)
+        activeHost.keys.retainAll(ids)
+        registered.keys.retainAll(ids)
     }
 
     // ------------------------------------------------------------------

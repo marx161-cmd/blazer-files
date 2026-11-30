@@ -8,9 +8,10 @@ import android.content.SharedPreferences
  * `SharedPreferences`, as MaterialFiles does with its Parcel blob, but split:
  * the labels/authorities in one file, one secret key per place id in another).
  *
- * A secret is never written into a place, a log line, a docId or an error
- * message; [secretKey] names it by id only.  Everything here takes a [Context]
- * lazily so the row, the pane and the picker share one store.
+ * A place's id is stored with it (the last field of its line), so removing a
+ * place can never hand its id — and with it its secret — to another.  A secret
+ * is never written into a place, a log line, a docId or an error message;
+ * [secretKey] names it by id only.
  */
 object PlaceStore {
 
@@ -33,23 +34,31 @@ object PlaceStore {
         NetPlaces.defaults() + NetPlaces.decodeAll(entries(context))
 
     /**
-     * Insert or replace by id.  A place's id is its position in the store, so
-     * adding always appends and editing rewrites that line in place.
+     * Insert or replace by id.  A place keeps the id it was given, so an edit
+     * rewrites its own line and an old line's id is never reused.
+     *
+     * @throws IllegalArgumentException for a reserved id or a field that cannot
+     *   be stored (the dialog is not the only writer any more).
      */
     fun save(context: Context, place: Place) {
-        if (place.id < FIRST_ADDED_ID) return
+        require(place.id >= FIRST_ADDED_ID) { "a stored place needs an id >= $FIRST_ADDED_ID" }
+        // Validate before touching the store: encode rejects `|` and line breaks.
+        NetPlaces.encode(place)
         val places = NetPlaces.decodeAll(entries(context)).toMutableList()
-        val index = place.id - FIRST_ADDED_ID
-        if (index in places.indices) places[index] = place else places.add(place)
+        val index = places.indexOfFirst { it.id == place.id }
+        if (index >= 0) places[index] = place else places.add(place)
         write(context, places)
     }
 
-    /** Remove one of the owner's places; the built-in ones cannot be removed. */
+    /**
+     * Remove one of the owner's places and forget its secret.  The secret goes
+     * first: a removed place's password must not outlive it or be reachable if
+     * the id is ever handed out again.
+     */
     fun remove(context: Context, id: Int) {
+        setSecret(context, id, null)
         val places = NetPlaces.decodeAll(entries(context)).toMutableList()
-        val index = id - FIRST_ADDED_ID
-        if (index !in places.indices) return
-        places.removeAt(index)
+        if (!places.removeAll { it.id == id }) return
         write(context, places)
     }
 

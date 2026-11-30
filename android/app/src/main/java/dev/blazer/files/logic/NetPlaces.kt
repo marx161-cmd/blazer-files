@@ -158,39 +158,59 @@ object NetPlaces {
     }
 
     /**
-     * `proto|label|user[@domain]@host1,host2:port|relativePath` — the store
-     * format.  The hosts keep their try order; the comma is the separator.
+     * `proto|label|user[@domain]@host1,host2:port|relativePath|id` — the store
+     * format.  The hosts keep their try order; the comma is the separator, and
+     * the id is stored with the place so removing one can never hand its
+     * identity (or its secret) to the next.
+     *
+     * @throws IllegalArgumentException when a field could not survive the line
+     *   (a `|` or a line break), because that place would silently vanish.
      */
-    fun encode(place: Place): String = listOf(
-        scheme(place.proto),
-        place.label,
-        authority(place.domain, place.user, place.hosts.joinToString(","), place.port),
-        place.relativePath,
-    ).joinToString("|")
+    fun encode(place: Place): String {
+        val fields = listOf(
+            scheme(place.proto),
+            place.label,
+            authority(place.domain, place.user, place.hosts.joinToString(","), place.port),
+            place.relativePath,
+            place.id.toString(),
+        )
+        for (field in fields) {
+            require(!field.contains('|') && !field.contains('\n') && !field.contains('\r')) {
+                "a place field cannot contain | or a line break"
+            }
+        }
+        return fields.joinToString("|")
+    }
 
     /**
-     * Read one store line.  Four fields carry the protocol; the old three
-     * fields (`label|user@host:port|start`) are a v1 SFTP place and migrate as
-     * such.  A line that names no usable authority is dropped, never guessed.
+     * Read one store line: five fields carry the id; four (the unshipped first
+     * cut) and three (`label|user@host:port|start`, v1) are legacy lines that
+     * take [legacyId] — the caller passes their position, and the next save
+     * writes the id in.  A line that names no usable authority or a reserved id
+     * is dropped, never guessed.
      */
-    fun decode(line: String, id: Int): Place? {
+    fun decode(line: String, legacyId: Int = 0): Place? {
         val parts = line.split('|')
         return when (parts.size) {
-            4 -> decode(parts[0], parts[1], parts[2], parts[3], id)
-            3 -> decode(scheme(Proto.SFTP), parts[0], parts[1], parts[2], id)
+            5 -> {
+                val id = parts[4].trim().toIntOrNull() ?: return null
+                decode(parts[0], parts[1], parts[2], parts[3], id)
+            }
+            4 -> decode(parts[0], parts[1], parts[2], parts[3], legacyId)
+            3 -> decode(scheme(Proto.SFTP), parts[0], parts[1], parts[2], legacyId)
             else -> null
         }
     }
 
     /**
-     * The owner's places, in store order, under their stable ids: the first
-     * added place is [FIRST_ADDED_ID].  A line that no longer decodes is
-     * skipped and dropped by the next save, so the ids stay dense.
+     * The owner's places in store order, each under its stored id.  A legacy
+     * line takes `100 + its position`, once: from the next save on the id is in
+     * the line.
      */
     fun decodeAll(lines: Iterable<String>): List<Place> {
         val out = ArrayList<Place>()
-        for (line in lines) {
-            val place = decode(line, FIRST_ADDED_ID + out.size) ?: continue
+        for ((index, line) in lines.withIndex()) {
+            val place = decode(line, FIRST_ADDED_ID + index) ?: continue
             out.add(place)
         }
         return out
@@ -203,13 +223,15 @@ object NetPlaces {
         path: String,
         id: Int,
     ): Place? {
+        // 1 is comrade, 2..99 are reserved: a stored place never owns one.
+        if (id < FIRST_ADDED_ID) return null
         val proto = when (protoText.trim().lowercase()) {
             "sftp" -> Proto.SFTP
             "smb" -> Proto.SMB
             else -> return null
         }
         val defaultPort = if (proto == Proto.SMB) SMB_PORT else SFTP_PORT
-        val auth = parseAuthority(authorityText, defaultPort) ?: return null
+        val auth = parseAuthority(authorityText, defaultPort, proto) ?: return null
         val relativePath = path.trim()
         val pathOk = when (proto) {
             Proto.SFTP -> relativePath.startsWith("/")
@@ -238,15 +260,17 @@ object NetPlaces {
 
     /**
      * `[domain\]user@host1[,host2][:port]`; the scheme of a pasted address is
-     * ignored.  Empty entries and slashes are refused, never guessed.
+     * ignored.  Empty entries, slashes and a domain on SFTP (which has none,
+     * and would otherwise reload as a different user) are refused.
      */
-    private fun parseAuthority(text: String, defaultPort: Int): Authority? {
+    private fun parseAuthority(text: String, defaultPort: Int, proto: Proto): Authority? {
         val raw = text.trim().removePrefix("sftp://").removePrefix("smb://")
         val at = raw.lastIndexOf('@')
         if (at <= 0) return null
         val userPart = raw.substring(0, at)
         val hostPort = raw.substring(at + 1)
         val slash = userPart.indexOf('\\')
+        if (slash >= 0 && proto != Proto.SMB) return null
         val domain = if (slash >= 0) userPart.substring(0, slash).trim().ifEmpty { null } else null
         val user = if (slash >= 0) userPart.substring(slash + 1).trim() else userPart.trim()
         if (user.isEmpty()) return null

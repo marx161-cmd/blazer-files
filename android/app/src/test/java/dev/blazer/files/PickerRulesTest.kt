@@ -1,7 +1,13 @@
 package dev.blazer.files
 
 import dev.blazer.files.logic.PathRules
+import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.NetPlaces
+import dev.blazer.files.logic.Proto
 import dev.blazer.files.logic.ProviderTrust
+import dev.blazer.files.provider.DocIds
+import dev.blazer.files.provider.DocUri
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -165,5 +171,177 @@ class PickerRulesTest {
         assertFalse("a custom permission", ProviderTrust.trusted(true, true, "com.x.PERM", "com.x.PERM"))
         assertFalse("read only", ProviderTrust.trusted(true, true, md, null))
         assertFalse("write only", ProviderTrust.trusted(true, true, null, md))
+    }
+
+    // ------------------------------------------------------------------
+    // network places in the picker (plan 2026-11-30-network-places, task 4)
+
+    private fun bytes(s: String): ByteArray = s.toByteArray(Charsets.UTF_8)
+
+    /** An SMB place: its provider root is `/<share>`, never the server root. */
+    private fun smb(share: String, id: Int = 100): Place = Place(
+        id = id,
+        label = "nas",
+        proto = Proto.SMB,
+        user = "u",
+        hosts = listOf("nas.lan"),
+        port = 445,
+        domain = null,
+        relativePath = share,
+        subtitle = "SMB",
+    )
+
+    /** Publish exactly the rows the provider's `queryRoots` would. */
+    private fun publish(vararg places: Place) {
+        DocIds.setNetworkRoots(DocUri.netRootRows(places.toList()))
+    }
+
+    @After
+    fun clearNetworkRoots() {
+        DocIds.resetNetworkRoots()
+    }
+
+    /**
+     * A network location inside a place is a `net<id>:` document id, relative to
+     * the place's *provider* root (`/` for SFTP), never to its start folder.
+     */
+    @Test
+    fun aNetworkLocationInsideAPlaceMapsToItsPlaceId() {
+        val place = NetPlaces.COMRADE
+        publish(place)
+        assertEquals(
+            DocIds.encodeNet(place.id, bytes("home/comrade/notes/diary.txt")),
+            DocUri.netDocumentIdAt(place, bytes("/home/comrade/notes/diary.txt")),
+        )
+        // The place root itself is the empty relative path.
+        assertEquals("net1:", DocUri.netDocumentIdAt(place, bytes("/")))
+        // Empty segments and a trailing slash are collapsed, like the codec.
+        assertEquals(
+            DocUri.netDocumentIdAt(place, bytes("/home/comrade/x")),
+            DocUri.netDocumentIdAt(place, bytes("//home//comrade/x/")),
+        )
+        // Raw bytes survive: no String round-trip on the way in.
+        val raw = byteArrayOf('/'.code.toByte(), 'a'.code.toByte(), 0xFF.toByte())
+        val id = DocUri.netDocumentIdAt(place, raw) ?: throw AssertionError("no id for a raw path")
+        assertTrue(DocIds.decode(id).getOrThrow().rel.contentEquals(byteArrayOf('a'.code.toByte(), 0xFF.toByte())))
+    }
+
+    /**
+     * Above a place's provider root there is no document: an SMB place is rooted
+     * at its share, so `/` and a sibling share are refused (spec: "picks above a
+     * place's root are refused").
+     */
+    @Test
+    fun aNetworkLocationAboveThePlaceRootIsRefused() {
+        val place = smb("ddrxt4/media")
+        publish(place)
+        assertEquals("net100:", DocUri.netDocumentIdAt(place, bytes("/ddrxt4")))
+        assertEquals(
+            DocIds.encodeNet(place.id, bytes("media/x")),
+            DocUri.netDocumentIdAt(place, bytes("/ddrxt4/media/x")),
+        )
+        // Above the share: the server root, a sibling share, a dot-dot escape.
+        assertNull(DocUri.netDocumentIdAt(place, bytes("/")))
+        assertNull("a sibling share is not below it", DocUri.netDocumentIdAt(place, bytes("/ddrxt42/x")))
+        assertNull(DocUri.netDocumentIdAt(place, bytes("/ddrxt4/../etc/passwd")))
+        assertNull(DocUri.netDocumentIdAt(place, bytes("/ddrxt4//..")))
+        // A relative path and a NUL are not locations.
+        assertNull(DocUri.netDocumentIdAt(place, bytes("ddrxt4/x")))
+        assertNull(DocUri.netDocumentIdAt(place, bytes("/ddrxt4/a\u0000b")))
+    }
+
+    @Test
+    fun aPlaceTreeIdIsTheSameIdAndIsRefusedAboveTheRoot() {
+        // `treeBlockedFor` in PickActivity is null only when this answers:
+        // the tree half is the document half, so one rule covers both results.
+        val place = smb("ddrxt4")
+        publish(place)
+        assertEquals(
+            DocUri.netDocumentIdAt(place, bytes("/ddrxt4/media")),
+            DocUri.netTreeDocumentIdAt(place, bytes("/ddrxt4/media")),
+        )
+        assertNull(DocUri.netTreeDocumentIdAt(place, bytes("/")))
+    }
+
+    /** The phase-2b F2 bug in network form: a remote path must never be local. */
+    @Test
+    fun aNetworkLocationNeverBecomesALocalUri() {
+        val place = NetPlaces.COMRADE
+        publish(place)
+        val path = bytes("/home/comrade/x")
+        val id = DocUri.netDocumentIdAt(place, path) ?: throw AssertionError("no id for a place document")
+        assertTrue("the id names the place: $id", id.startsWith("net${place.id}:"))
+        assertNull("a place document has no local path", DocUri.pathOf(id))
+        // The same text as a *local* path is a different root: `root:` covers
+        // `/`, and handing that out would read the phone's `/home/comrade/x`.
+        assertEquals("root:", DocUri.documentIdFor(Core.KIND_LOCAL, bytes("/"))!!)
+        assertTrue(
+            "the local mapping of the same text is a root: id",
+            DocUri.documentIdFor(Core.KIND_LOCAL, path)!!.startsWith("root:"),
+        )
+        // Create, likewise, has no local provider for a place.
+        assertNull(DocUri.createPlace(Core.KIND_NET, path))
+        // And a place the provider does not publish has no id at all.
+        DocIds.resetNetworkRoots()
+        assertNull(DocUri.netDocumentIdAt(place, path))
+    }
+
+    /**
+     * The picker now shows places: the rows it publishes are the provider's own
+     * (`net<id>`, label, remote root), and only a place with a provider root is
+     * offered at all.
+     */
+    @Test
+    fun everyPlaceWithAProviderRootIsPublishedAndSupported() {
+        val sfp = NetPlaces.COMRADE
+        val nas = smb("ddrxt4/media")
+        // An SMB place with no share has no provider root: the server root
+        // cannot be listed, so it must not be offered (and no id is built).
+        val broken = smb("", id = 101)
+
+        val rows = DocUri.netRootRows(listOf(sfp, nas, broken))
+        assertEquals(listOf("net1", "net100"), rows.map { it.id })
+        assertEquals("comrade", rows[0].title)
+        assertEquals(DocIds.Kind.NETWORK, rows[0].kind)
+        assertEquals("/", rows[0].path)
+        assertEquals("the SMB root is the share", "/ddrxt4", rows[1].path)
+
+        assertEquals(setOf(1, 100), DocUri.supportedPlaceIds(listOf(sfp, nas, broken)))
+        assertNull("no row for a place without a provider root", DocUri.netRootRow(broken))
+
+        // A duplicate id must not become two rows for one place.
+        assertEquals(1, DocUri.netRootRows(listOf(sfp, sfp.copy(label = "again"))).size)
+    }
+
+    /**
+     * A place is read-only until the write path exists (task 6): the picker must
+     * refuse a create instead of returning a URI that fails on save.
+     */
+    @Test
+    fun createInAPlaceIsOfferedOnlyWhenItsRootAdvertisesIt() {
+        val place = NetPlaces.COMRADE
+        publish(place)
+        assertFalse("a place advertises no create yet", DocUri.netCreateAllowed(place))
+        assertFalse("an unpublished place never offers create", DocUri.netCreateAllowed(smb("ddrxt4", id = 200)))
+    }
+
+    /**
+     * `EXTRA_INITIAL_URI` with a `net<id>:` docId: the picker needs the folder
+     * as a remote path inside the place, and the place itself.
+     */
+    @Test
+    fun aPlaceDocumentIdOpensAtItsRemoteFolder() {
+        val place = NetPlaces.COMRADE
+        publish(place)
+        val doc = DocIds.decode(DocIds.encodeNet(place.id, bytes("home/comrade"))).getOrThrow()
+        assertEquals(
+            "/home/comrade",
+            String(DocUri.netPathOf(place, doc.rel) ?: throw AssertionError("no path"), Charsets.UTF_8),
+        )
+        assertEquals("/", String(DocUri.netPathOf(place, ByteArray(0))!!, Charsets.UTF_8))
+        // A relative part that would step out of the place is refused, so an
+        // initial URI can never navigate above the root.
+        assertNull(DocUri.netPathOf(place, bytes("/abs")))
+        assertNull("a place without a provider root has no path", DocUri.netPathOf(smb(""), ByteArray(0)))
     }
 }

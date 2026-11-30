@@ -144,11 +144,25 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private var pendingStartKind: Int = -1
 
     /**
-     * Set by a picker: network places have no DocumentsProvider root, so a pick
-     * could not return a document for one.  The roots list is filtered when it
-     * is built, because the picker asks for this before the view exists.
+     * The place an explicit initial folder belongs to, when the caller named it
+     * (`EXTRA_INITIAL_URI` with a `net<id>:` docId).  Applied with
+     * [pendingStartKind]; without it the pane could not read a path above the
+     * place's start folder, because no root row contains it.
      */
-    private var netRowsHidden = false
+    private var pendingStartPlace: Place? = null
+
+    /**
+     * The network places a picker offers, by place id; `null` on a normal pane.
+     *
+     * A place is offered when it has a provider root (`DocUri.supportedPlaceIds`):
+     * comrade and every user place qualify, and only a place no document could be
+     * built for is hidden.  The **set** is kept, not a bool, and filtered on
+     * every rebuild of the roots list — `reloadSources`/`refresh` used to assign
+     * `localSources()` directly, so "Add network place" from the picker brought
+     * hidden rows back and a pick in one returned a local `root:` id for a remote
+     * path (review F2).
+     */
+    private var netPlaceIds: Set<Int>? = null
 
     /**
      * A folder a navigation should scroll to once its row exists.  Its row
@@ -284,17 +298,22 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         sources = offered(localSources())
         // A pane restored inside a root folder must stay a root pane (R15).
         if (pendingKindRestore >= 0) {
-            // A picker has no network place (netRowsHidden): restoring a NET
-            // kind would make `kindOf` answer NET for every path, i.e. list a
-            // remote place inside a picker (review F2's rule, the restore path).
-            val kind = if (netRowsHidden && pendingKindRestore == Core.KIND_NET) 0 else pendingKindRestore
+            // A picker restores a NET folder only into a place it still offers:
+            // its rows are filtered, and a NET kind for every path would list a
+            // place that is not on screen (review F2's rule, the restore path).
+            val restoredPlace = if (pendingKindRestore == Core.KIND_NET) {
+                NetSession.places.firstOrNull { currentDir.startsWith(PathBytes.of(it.relativePath)) }
+                    ?: NetSession.places.firstOrNull()
+            } else {
+                null
+            }
+            val offered = netPlaceIds
+            val blocked = offered != null && (restoredPlace == null || restoredPlace.id !in offered)
+            val kind = if (blocked) 0 else pendingKindRestore
             openedRootKind[currentRootFor(currentDir)] = kind
             // A restored network path may be above its start folder (`/home`),
-            // so pick the comrade place as the net context in that case.
-            if (kind == Core.KIND_NET) {
-                netPlace = NetSession.places.firstOrNull { currentDir.startsWith(PathBytes.of(it.relativePath)) }
-                    ?: NetSession.places.firstOrNull()
-            }
+            // so pick the matching place as the net context in that case.
+            if (kind == Core.KIND_NET) netPlace = restoredPlace
             pendingKindRestore = -1
         }
         // The kind the caller named for the start folder (`termux:`, `tmp:`,
@@ -305,6 +324,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         val startKind = pendingStartKind
         pendingStartKind = -1
         if (startKind >= 0) openedRootKind[currentRootFor(currentDir)] = startKind
+        // The place an explicit initial folder names, so a `net<id>:` start is
+        // read through its place even when the path is above the place's own
+        // start folder (the caller picked the root, not `/home/comrade`).
+        pendingStartPlace?.let { place ->
+            if (startKind == Core.KIND_NET) netPlace = place
+        }
+        pendingStartPlace = null
         val appContext = requireContext().applicationContext
         Core.io {
             val hostRoots = runCatching { HostRegistry.roots(appContext) }.getOrDefault(emptyList())
@@ -804,7 +830,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * is remembered as the starting folder, and `onViewCreated`'s first listing
      * uses it; once the view is up this is a normal [goTo].
      */
-    fun startAt(path: PathBytes, kind: Int = -1) {
+    fun startAt(path: PathBytes, kind: Int = -1, place: Place? = null) {
         // Canonicalise the bytes, not the display string (non-UTF-8 names).
         val clean = PathRules.canonicalizeBytes(path.bytes)?.let { PathBytes.of(it) } ?: return
         if (ready()) {
@@ -820,11 +846,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                     openedRootKind[key] = kind
                 }
             }
+            if (place != null) netPlace = place
             goTo(clean)
             return
         }
         pendingStart = clean
         if (kind >= 0) pendingStartKind = kind
+        if (place != null) pendingStartPlace = place
         if (this::currentDir.isInitialized) currentDir = clean
     }
 
@@ -1255,6 +1283,19 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     fun currentKind(): Int = dirs[currentDir]?.kind ?: kindOf(currentDir)
 
+    /**
+     * The network place the current folder lives in, or `null` outside one.
+     *
+     * This is the pane's own backend answer (its net context, else the root row
+     * the path falls under), so the picker never guesses a place from path text:
+     * a remote path may look exactly like a local one.
+     */
+    fun currentPlace(): Place? =
+        if (this::currentDir.isInitialized) placeFor(currentDir) else netPlace
+
+    /** The place that owns [path] in this pane's context, or `null`. */
+    fun placeAt(path: PathBytes): Place? = placeFor(path)
+
     /** The listing error of the current folder, if its last listing failed. */
     fun currentError(): String? = dirs[currentDir]?.error
 
@@ -1520,35 +1561,41 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     fun isSearching(): Boolean = searching || searchRows.isNotEmpty()
 
     /**
-     * A picker offers no network place: it has no DocumentsProvider root, so a
-     * pick could not return a document for one.
+     * A picker offers every network place that has a provider root
+     * ([supportedIds]) and no other (plan 2026-11-30-network-places, task 4).
      *
      * Root rows are **not** hidden any more (phase 2b): a picker may reach
      * Termux home, `/`, `/data/local/tmp` and the app list, because `resolveUri`
-     * hands those out as our own provider's URIs.  The picker's private-path
-     * guard is unchanged.  This is called before the view exists (see
-     * `PickActivity.setupPicker`), so the decision is kept as [netRowsHidden]
-     * and applied when the roots list is built.
+     * hands those out as our own provider's URIs.  This is called before the view
+     * exists (see `PickActivity.setupPicker`), so the decision is kept as
+     * [netPlaceIds] and applied when the roots list is built.
      */
-    fun hideNetRows() {
-        netRowsHidden = true
-        netPlace = null
-        sources = offered(sources)
-        if (::currentDir.isInitialized && currentKind() == Core.KIND_NET) {
-            goTo(DEFAULT_DIR)
+    fun hideNetRowsExcept(supportedIds: Set<Int>) {
+        netPlaceIds = supportedIds.toSet()
+        val open = netPlace
+        val offered = netPlaceIds
+        if (open != null && offered != null && open.id !in offered) {
+            // The pane stands in a place the picker does not offer: leave it,
+            // every pick there would be refused anyway.
+            netPlace = null
+            if (::currentDir.isInitialized && currentKind() == Core.KIND_NET) goTo(DEFAULT_DIR)
         }
+        sources = offered(sources)
         if (isAdded && !destroyed && ::adapter.isInitialized) rebuildRows()
     }
 
     /**
-     * The roots this pane offers.  A picker hides network places on **every**
-     * rebuild of the list — the flag is set before the view exists, and
-     * `reloadSources`/`refresh` used to assign `localSources()` directly, so
-     * "Add network place" from the picker's overflow brought the rows back and
-     * a pick in one returned a local `root:` id for a remote path (review F2).
+     * The roots this pane offers.  A picker keeps only the network places whose
+     * provider root exists ([netPlaceIds]) or the place it is standing in; every
+     * other root row stays.
      */
-    private fun offered(list: List<RootItem>): List<RootItem> =
-        if (netRowsHidden) list.filter { it.kind != Core.KIND_NET } else list
+    private fun offered(list: List<RootItem>): List<RootItem> {
+        val allowed = netPlaceIds ?: return list
+        return list.filter { root ->
+            root.kind != Core.KIND_NET ||
+                (root.placeId != null && (root.placeId in allowed || root.placeId == netPlace?.id))
+        }
+    }
 
     /** Picker mode: hide files that cannot be picked (stock filters too, N5). */
     fun applyPickFilter(filter: ((Row) -> Boolean)?) {

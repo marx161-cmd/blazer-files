@@ -3,6 +3,7 @@ package dev.blazer.files.provider
 import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.logic.PathRules
 import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.Proto
 
 /**
  * The picker side of our own DocumentsProvider (plan
@@ -21,6 +22,12 @@ import dev.blazer.files.logic.Place
  * The primary shared volume is deliberately **not** mapped here: the picker
  * keeps returning `externalstorage` URIs for it ([isPrimary]), because grants
  * taken with those URIs are already persisted by other apps.
+ *
+ * Network places (plan `2026-11-30-network-places`, task 4): a place is a
+ * `net<id>` root of the same provider.  A picker path *on the server* is turned
+ * into a document id relative to the place's root ([netDocumentIdAt]), refused
+ * above it, and back into a path for `EXTRA_INITIAL_URI` ([netPathOf]).  Nothing
+ * here guesses a place from path text: the pane names it.
  */
 object DocUri {
 
@@ -97,6 +104,102 @@ object DocUri {
         // A place the provider has not published (the store was not read yet)
         // or a relative path the codec refuses: both must not be handed out.
         null
+    }
+
+    /**
+     * The provider root of [place] as path bytes, or `null` when the place has
+     * none a pick can be built against.
+     *
+     * SFTP reaches the whole server (`/`).  SMB cannot list a server root, so its
+     * root is the named share; a place whose share did not parse has no root and
+     * is neither offered in the picker nor mapped to an id.
+     */
+    fun netRootPathOf(place: Place): ByteArray? {
+        val root = place.providerRootPath()
+        if (!root.startsWith("/")) return null
+        if (place.proto == Proto.SMB && root.trim('/').isEmpty()) return null
+        return PathRules.canonicalizeBytes(root.toByteArray(Charsets.UTF_8))
+    }
+
+    /**
+     * The document id of the network location [path] inside [place], or `null`
+     * when [path] is above the place's provider root.
+     *
+     * [path] is the pane's path **on the server**, so a pick above the root (the
+     * server root of an SMB place, a sibling share) is refused rather than
+     * clamped.  Deliberately not [documentIdFor]: that maps a local path to a
+     * root by longest prefix, and a remote path may look exactly like a local
+     * one — the phase-2b F2 bug in network form.
+     */
+    fun netDocumentIdAt(place: Place, path: ByteArray): String? {
+        val root = netRootPathOf(place) ?: return null
+        val canonical = PathRules.canonicalizeBytes(path) ?: return null
+        val rel = relativeTo(root, canonical) ?: return null
+        return netDocumentIdFor(place, rel)
+    }
+
+    /**
+     * The tree id of a picker folder inside [place].  One id form serves a
+     * document and a tree (as for the local roots, [treeDocumentIdFor]);
+     * `PickActivity.treeBlockedFor` asks this, so a tree above the place root is
+     * refused by the same rule that refuses a document there.
+     */
+    fun netTreeDocumentIdAt(place: Place, path: ByteArray): String? = netDocumentIdAt(place, path)
+
+    /**
+     * The absolute remote path of [rel] inside [place] — the inverse of
+     * [netDocumentIdAt], used for `EXTRA_INITIAL_URI` (`net<id>:<rel>`).
+     *
+     * [rel] comes from an untrusted docId.  [DocIds.decode] has already refused
+     * `.`/`..`, a leading `/` and a NUL; the leading-slash check here is the
+     * second belt, so this can never name a path above the place root.
+     */
+    fun netPathOf(place: Place, rel: ByteArray): ByteArray? {
+        val root = netRootPathOf(place) ?: return null
+        if (rel.isEmpty()) return root
+        if (rel[0] == SLASH) return null
+        return join(root, rel)
+    }
+
+    /**
+     * The root row a place has in the picker, built the same way `queryRoots`
+     * builds it (root id, label, remote root), or `null` when the place has no
+     * provider root to offer.
+     */
+    fun netRootRow(place: Place): DocIds.Root? {
+        netRootPathOf(place) ?: return null
+        return DocIds.Root(
+            id = DocIds.netRootId(place.id),
+            title = place.label,
+            kind = DocIds.Kind.NETWORK,
+            path = place.providerRootPath(),
+        )
+    }
+
+    /** [netRootRow] for every place, one row per root id. */
+    fun netRootRows(places: List<Place>): List<DocIds.Root> {
+        val out = LinkedHashMap<String, DocIds.Root>(places.size * 2)
+        for (place in places) {
+            val row = netRootRow(place) ?: continue
+            if (out.containsKey(row.id)) continue
+            out[row.id] = row
+        }
+        return out.values.toList()
+    }
+
+    /** The ids of the places a picker may show (every place with a provider root). */
+    fun supportedPlaceIds(places: List<Place>): Set<Int> =
+        places.filter { netRootRow(it) != null }.mapTo(LinkedHashSet()) { it.id }
+
+    /**
+     * True when a create inside [place] will not fail on save: only when the
+     * place's published root advertises `Root.FLAG_SUPPORTS_CREATE`, which it
+     * does not until the write path has run against a server (task 6).
+     */
+    fun netCreateAllowed(place: Place): Boolean {
+        if (netRootRow(place) == null) return false
+        if (DocIds.root(DocIds.netRootId(place.id)) == null) return false
+        return DocumentOps.netRootSupportsCreate()
     }
 
     /**

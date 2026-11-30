@@ -92,9 +92,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         toolbar.title = getString(if (isPicker()) R.string.picker_title_open else R.string.app_name)
         toolbar.inflateMenu(R.menu.pane)
         if (isPicker()) {
-            // A picker has no network place: a place has no DocumentsProvider
-            // root, so a pick in one could only return a local path that is not
-            // the file shown (review F2).  The menu is the only entry point.
+            // A picker shows the places but does not edit them: adding a place
+            // is the browser's job (task 5), so its menu item stays out here.
             toolbar.menu.removeItem(R.id.menu_add_place)
         }
         toolbar.setOnMenuItemClickListener { item ->
@@ -159,7 +158,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         super.onStart()
         Transfers.addListener(this)
         NetSession.addListener(this)
-        if (!isPicker()) NetSession.warmUp()
+        // Warm-up runs in the picker too (plan 2026-11-30-network-places): a
+        // picker shows the places, and an unreachable host must say so (or ask
+        // for its key) instead of silently listing nothing.  The host-key dialog
+        // below is the picker's as well — a picker never accepts a key silently.
+        NetSession.warmUp()
         // A paste job can finish and be evicted while this screen is stopped;
         // then no replay can match it, so drop a marker whose job is gone.
         FileClipboard.releaseStalePaste { Transfers.find(it)?.isActive == true }

@@ -276,5 +276,16 @@ internal object DocumentOps {
         DocIds.Kind.NETWORK -> 0
     }
 
+    /**
+     * True when a network root's published flags say "create inside me works".
+     *
+     * The picker offers a Create in a place only when this answers true, so the
+     * flag stays the single statement of what the write path can serve: it is
+     * `false` for `rootFlags(NETWORK) = 0` today and turns true by itself when
+     * task 6 advertises create for a transport that passed its round-trip.
+     */
+    fun netRootSupportsCreate(): Boolean =
+        rootFlags(DocIds.Kind.NETWORK) and ROOT_FLAG_SUPPORTS_CREATE != 0
+
     private const val SLASH: Byte = '/'.code.toByte()
 }

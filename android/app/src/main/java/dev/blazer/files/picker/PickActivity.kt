@@ -15,7 +15,10 @@ import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.host.HostSource
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.PathRules
+import dev.blazer.files.logic.Place
+import dev.blazer.files.provider.DocIds
 import dev.blazer.files.provider.DocUri
+import dev.blazer.files.ui.NetSession
 import dev.blazer.files.ui.PaneActivity
 import dev.blazer.files.ui.PaneFragment
 import dev.blazer.files.ui.Row
@@ -46,6 +49,31 @@ open class PickActivity : PaneActivity() {
      * app itself cannot read), else -1 (no opinion).
      */
     private var initialKind: Int = -1
+
+    /**
+     * The network place the initial folder belongs to (`net<id>:`), so the pane
+     * reads it through the place even when the folder is above the place's own
+     * start folder.
+     */
+    private var initialPlace: Place? = null
+
+    /**
+     * Publish the place roots before anything decodes a `net<id>` docId.
+     *
+     * This picker is the provider's own process but not its caller: no
+     * `queryRoots` has necessarily run, and `EXTRA_INITIAL_URI` is decoded while
+     * the panes are built.  The rows are exactly the ones `queryRoots` publishes
+     * (same store, same codec), so an id handed out here decodes back there.
+     */
+    override fun onCreate(savedInstanceState: Bundle?) {
+        NetSession.load(this)
+        publishPlaceRoots()
+        super.onCreate(savedInstanceState)
+    }
+
+    private fun publishPlaceRoots() {
+        DocIds.setNetworkRoots(DocUri.netRootRows(NetSession.places))
+    }
 
     override fun isPicker(): Boolean = true
 
@@ -106,6 +134,22 @@ open class PickActivity : PaneActivity() {
             return path
         }
         if (authority == DocUri.authority(packageName)) {
+            // A network place's own document id: the folder is a *remote* path
+            // inside the place (`providerRootPath() + rel`), never a local one.
+            // [DocUri.pathOf] deliberately answers null for a place, so this
+            // branch runs before it.
+            val place = placeOfDocumentId(docId)
+            if (place != null) {
+                val doc = DocIds.decode(docId).getOrNull() ?: return default
+                val bytes = DocUri.netPathOf(place, doc.rel) ?: return default
+                // As for a path root: a name that is not valid UTF-8 cannot be
+                // navigated to (`startAt` takes a PathBytes built from text).
+                val text = String(bytes, Charsets.UTF_8)
+                if (!text.toByteArray(Charsets.UTF_8).contentEquals(bytes)) return default
+                initialKind = Core.KIND_NET
+                initialPlace = place
+                return text
+            }
             // Our own provider: the codec behind pathOf fails closed on an
             // unknown root, bad base64 and `.`/`..` (review S2).
             val (kind, path) = pathOfOurDocumentId(docId) ?: return default
@@ -119,6 +163,16 @@ open class PickActivity : PaneActivity() {
             if (ref.subtitle == authority) return ref.path
         }
         return default
+    }
+
+    /**
+     * The network place a document id names, or null for any other id: the
+     * `net<id>` root must decode and the store must still hold that place.
+     */
+    private fun placeOfDocumentId(docId: String): Place? {
+        val doc = DocIds.decode(docId).getOrNull() ?: return null
+        if (DocIds.root(doc.rootId)?.kind != DocIds.Kind.NETWORK) return null
+        return DocIds.placeIdOf(doc.rootId)?.let { NetSession.place(it) }
     }
 
     /**
@@ -190,10 +244,16 @@ open class PickActivity : PaneActivity() {
         panes().forEach { it.pickHandler = pickHandler }
         // Root rows stay: phase 2b exists so a picker can reach Termux home,
         // `/` and `/data/local/tmp` (full parity, user decision), and each of
-        // those is returned through our own provider.  Network places are still
-        // hidden — they have no provider root.  The private-path guard in
-        // resolveUri still refuses this app's own data dir.
-        panes().forEach { it.hideNetRows() }
+        // those is returned through our own provider.
+        //
+        // Network places are offered too, as far as their provider root goes: a
+        // place is a `net<id>` root of our own provider now (plan
+        // 2026-11-30-network-places).  The roots were published before the
+        // initial folder was decoded (onCreate); publish again in case the store
+        // changed since, then offer exactly the places that have a root.  A place
+        // with none (an SMB place whose share did not parse) is hidden.
+        publishPlaceRoots()
+        panes().forEach { it.hideNetRowsExcept(DocUri.supportedPlaceIds(NetSession.places)) }
         // Stock hides documents that do not match the requested types (N5);
         // directories stay so the user can navigate.
         val filter: ((Row) -> Boolean)? = if (mode == MODE_TREE) {
@@ -207,9 +267,11 @@ open class PickActivity : PaneActivity() {
         if (start != PaneFragment.DEFAULT_DIR) {
             // The pane views may not exist yet (this runs during onCreate):
             // startAt takes the folder now, or as the first listing's folder,
-            // and the kind with it (`termux:`/`tmp:`/`root:` need uid 0).
+            // and the kind with it (`termux:`/`tmp:`/`root:` need uid 0, a
+            // `net<id>:` folder needs its place).
             val target = PathBytes.of(start)
-            panes().forEach { it.startAt(target, initialKind) }
+            val place = initialPlace
+            panes().forEach { it.startAt(target, initialKind, place) }
         }
         if (mode == MODE_OPEN || mode == MODE_GET) {
             val query = intent?.getCharSequenceExtra(Intent.EXTRA_CONTENT_QUERY)?.toString()
@@ -248,10 +310,18 @@ open class PickActivity : PaneActivity() {
     private fun treeBlockedFor(path: PathBytes): String? {
         val display = path.display
         if (display.startsWith(HostRegistry.PREFIX)) return getString(R.string.picker_blocked)
-        // A network place has no DocumentsProvider root: granting it would only
-        // name a local path on this phone.  The pane's own backend decides, so
-        // every folder inside a place is refused, not just its root (review F2).
-        if (activeFragment().currentKind() == Core.KIND_NET) return getString(R.string.picker_blocked)
+        // A network place is a `net<id>` root of our own provider: the folder is
+        // grantable while it is inside the place's provider root, and refused
+        // above it (SFTP: the root is `/`; SMB: above the share).  The pane's own
+        // backend decides which place the path is in, never the path text.
+        if (activeFragment().currentKind() == Core.KIND_NET) {
+            val place = activeFragment().placeAt(path)
+            if (place == null) return getString(R.string.picker_blocked)
+            if (DocUri.netTreeDocumentIdAt(place, path.bytes) == null) {
+                return getString(R.string.picker_blocked)
+            }
+            return if (activeFragment().currentError() != null) getString(R.string.picker_blocked) else null
+        }
         // The app's own data dir, under every spelling (review F1): a tree grant
         // there hands out our prefs and the extracted root daemon.
         if (LocalDoc.isPrivateAppPath(this, display)) return getString(R.string.picker_blocked)
@@ -337,10 +407,16 @@ open class PickActivity : PaneActivity() {
 
     private fun resolveUri(path: PathBytes, kind: Int): Uri? {
         val display = path.display
-        // A network place's paths are remote strings: mapping one would produce
-        // a local `root:` id naming a different (usually missing) file, so the
-        // row's own backend decides, not the path text (review F2).
-        if (kind == Core.KIND_NET) return null
+        // A network place's paths are remote strings: mapping one with the local
+        // rules would produce a local `root:` id naming a different (usually
+        // missing) file, so the row's own backend decides, not the path text
+        // (review F2).  The id is relative to the place's provider root and is
+        // refused above it, so a pick above the root returns nothing.
+        if (kind == Core.KIND_NET) {
+            val place = activeFragment().placeAt(path) ?: return null
+            val docId = DocUri.netDocumentIdAt(place, path.bytes) ?: return null
+            return DocumentsContract.buildDocumentUri(DocUri.authority(packageName), docId)
+        }
         // The app's own data dir under every spelling (review F1).
         if (LocalDoc.isPrivateAppPath(this, display)) return null
         if (display.startsWith(HostRegistry.PREFIX)) {
@@ -360,13 +436,25 @@ open class PickActivity : PaneActivity() {
     // tree result
 
     private fun pickTree() {
-        val path = activeFragment().currentPath()
+        val pane = activeFragment()
+        val path = pane.currentPath()
         val reason = treeBlockedFor(path)
         if (reason != null) {
             toast(reason)
             return
         }
-        val uri = if (DocUri.isPrimary(path.bytes)) {
+        val uri = if (pane.currentKind() == Core.KIND_NET) {
+            // A place folder: our own provider's tree id, built from the place
+            // (never from the path text, which may look local).
+            val place = pane.placeAt(path)
+            if (place == null) {
+                toast(getString(R.string.picker_blocked))
+                return
+            }
+            DocUri.netTreeDocumentIdAt(place, path.bytes)?.let {
+                DocumentsContract.buildTreeDocumentUri(DocUri.authority(packageName), it)
+            }
+        } else if (DocUri.isPrimary(path.bytes)) {
             LocalDoc.treeUri(path.display)
         } else {
             DocUri.treeDocumentIdFor(Core.KIND_LOCAL, path.bytes)?.let {
@@ -394,6 +482,18 @@ open class PickActivity : PaneActivity() {
     // create result
 
     private fun createDocument() {
+        val pane = activeFragment()
+        if (pane.currentKind() == Core.KIND_NET) {
+            // A place is read-only until the write path has run against a server
+            // (task 6): its provider root advertises no create, so a URI handed
+            // out here would fail on save.  Refused before the name is asked for
+            // — the same message the failed create would have produced.
+            val place = pane.currentPlace()
+            if (place == null || !DocUri.netCreateAllowed(place)) {
+                toast(getString(R.string.error_generic))
+                return
+            }
+        }
         val input = EditText(this)
         val mime = mimeFilters.firstOrNull() ?: "application/octet-stream"
         input.setText(requestedTitle ?: defaultName(mime))
@@ -431,26 +531,41 @@ open class PickActivity : PaneActivity() {
     private fun createNamed(name: String, mime: String) {
         val pane = activeFragment()
         val dir = pane.currentPath()
-        // The pane's own backend decides where a create goes, never the path
-        // text: a network place's remote path can look exactly like a local one.
-        val place = DocUri.createPlace(pane.currentKind(), dir.bytes) ?: run {
-            toast(getString(R.string.error_generic))
-            return
-        }
         // createDocument wants the *document* URI of the parent directory, not
         // the tree URI.
-        val parent = if (place.primaryVolume) {
-            // The shared volume keeps the stock ExternalStorageProvider's URIs,
-            // exactly as the open and tree results do, so grants other apps
-            // already persisted stay valid.
-            LocalDoc.documentUri(dir.display) ?: run {
+        val parent = if (pane.currentKind() == Core.KIND_NET) {
+            // A place: the parent document id is `net<id>:<rel>` of the folder,
+            // and only where the place's provider root advertises create (it does
+            // not until task 6).  Without that flag the provider refuses the call,
+            // so it is refused here before the call is made.
+            val place = pane.currentPlace()
+            val docId = place?.let { DocUri.netDocumentIdAt(it, dir.bytes) }
+            if (place == null || docId == null || !DocUri.netCreateAllowed(place)) {
                 toast(getString(R.string.error_generic))
                 return
             }
+            DocumentsContract.buildDocumentUri(DocUri.authority(packageName), docId)
         } else {
-            // Outside it only our own provider can create: Termux home, `/`,
-            // `/data/local/tmp` (phase 3c).
-            DocumentsContract.buildDocumentUri(DocUri.authority(packageName), place.documentId)
+            // The pane's own backend decides where a create goes, never the path
+            // text: a network place's remote path can look exactly like a local
+            // one.
+            val place = DocUri.createPlace(pane.currentKind(), dir.bytes) ?: run {
+                toast(getString(R.string.error_generic))
+                return
+            }
+            if (place.primaryVolume) {
+                // The shared volume keeps the stock ExternalStorageProvider's
+                // URIs, exactly as the open and tree results do, so grants other
+                // apps already persisted stay valid.
+                LocalDoc.documentUri(dir.display) ?: run {
+                    toast(getString(R.string.error_generic))
+                    return
+                }
+            } else {
+                // Outside it only our own provider can create: Termux home, `/`,
+                // `/data/local/tmp` (phase 3c).
+                DocumentsContract.buildDocumentUri(DocUri.authority(packageName), place.documentId)
+            }
         }
         val created = runCatching {
             DocumentsContract.createDocument(contentResolver, parent, mime, name)

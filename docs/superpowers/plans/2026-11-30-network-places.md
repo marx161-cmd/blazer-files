@@ -154,6 +154,10 @@
 - Consumes: `PlaceStore`, `NetPlaces.parseNewPlace` (extended with protocol/domain/secret), `PaneFragment.startAt`.
 - Produces: add/edit dialog fields matching MaterialFiles (protocol, label, host, port, user, domain, password, share/path); `paneB.startAt(PathBytes.of(NetPlaces.COMRADE.startPath), Core.KIND_NET)` on non-picker launches.
 
+**Auth scope for this plan:** user SFTP places authenticate by **password** only. Key-file auth is deferred because the app (uid 10251) cannot read Termux's key paths and the place model carries no identity path; comrade uses `none`. Do not offer a key field in the dialog.
+
+**Carried from Task 1's review:** the dialog must reject `\` in an SFTP address *before* saving (otherwise the place is stored then silently dropped), and it must catch `PlaceStore.save`'s `IllegalArgumentException` instead of crashing.
+
 - [ ] **Step 1: Implement** the dialog (protocol spinner; SMB asks for domain/password/share+path; SFTP asks for user/password-or-key/path), save through `PlaceStore`, reload places, warm the new place.
 - [ ] **Step 2: Implement** the pane B start; no fallback path when comrade is unreachable.
 - [ ] **Step 3: Build and device-check**: pane B opens at `/home/comrade`; the add dialog creates an SMB place that appears in the roots list.

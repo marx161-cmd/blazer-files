@@ -263,11 +263,17 @@ internal object DocumentOps {
      * daemon both serve it), but the synthetic `apps:` root lists packages and
      * `createDocument` there always fails ("not a folder"), so it must not offer
      * "New file"/"New folder".  Same rule as [canCreateIn], one row up.
+     *
+     * `Root.FLAG_LOCAL_ONLY` means the content lives on this device (not in a
+     * cloud that syncs it).  A network place must never claim it — its documents
+     * are on another machine — so a place advertises **no** flags at all until
+     * the write path exists (task 6).
      */
     fun rootFlags(kind: DocIds.Kind): Int = when (kind) {
         DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT ->
             ROOT_FLAG_LOCAL_ONLY or ROOT_FLAG_SUPPORTS_CREATE
-        DocIds.Kind.SYNTHETIC, DocIds.Kind.NETWORK -> ROOT_FLAG_LOCAL_ONLY
+        DocIds.Kind.SYNTHETIC -> ROOT_FLAG_LOCAL_ONLY
+        DocIds.Kind.NETWORK -> 0
     }
 
     private const val SLASH: Byte = '/'.code.toByte()

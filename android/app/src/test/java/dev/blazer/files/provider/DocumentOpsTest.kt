@@ -288,10 +288,22 @@ class DocumentOpsTest {
             DocumentOps.rootFlags(DocIds.Kind.SYNTHETIC) and
                 DocumentOps.ROOT_FLAG_SUPPORTS_CREATE == 0,
         )
-        // A network root is not published at all; it still promises nothing.
+        // A place is published, and it is not local: its documents are on
+        // another machine, and it promises no write either.
         assertEquals(
-            DocumentOps.ROOT_FLAG_LOCAL_ONLY,
+            "a network root claims nothing",
+            0,
             DocumentOps.rootFlags(DocIds.Kind.NETWORK),
+        )
+        assertTrue(
+            "no LOCAL_ONLY for a place",
+            DocumentOps.rootFlags(DocIds.Kind.NETWORK) and
+                DocumentOps.ROOT_FLAG_LOCAL_ONLY == 0,
+        )
+        assertTrue(
+            "no create bit for a place",
+            DocumentOps.rootFlags(DocIds.Kind.NETWORK) and
+                DocumentOps.ROOT_FLAG_SUPPORTS_CREATE == 0,
         )
     }
 
@@ -436,9 +448,16 @@ class DocumentOpsTest {
         for (root in published) {
             val flags = DocumentOps.rootFlags(root.kind)
             if (root.kind == DocIds.Kind.NETWORK) {
-                assertEquals("a place promises no create", DocumentOps.ROOT_FLAG_LOCAL_ONLY, flags)
+                // Not local (the documents are on another machine) and no
+                // create: a place advertises nothing at all.
+                assertEquals("a place advertises no flags", 0, flags)
                 assertEquals(
-                    "a place advertises read flags only",
+                    "a place is not local",
+                    0,
+                    flags and DocumentOps.ROOT_FLAG_LOCAL_ONLY,
+                )
+                assertEquals(
+                    "a place promises no create",
                     0,
                     flags and DocumentOps.ROOT_FLAG_SUPPORTS_CREATE,
                 )

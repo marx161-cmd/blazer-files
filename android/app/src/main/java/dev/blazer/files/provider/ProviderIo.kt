@@ -15,6 +15,7 @@ import dev.blazer.files.logic.Place
 import dev.blazer.files.ui.RootSupport
 import dev.blazer.files.wire.ListingModel
 import dev.blazer.files.wire.PropertiesRecord
+import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -43,7 +44,9 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * Network places: [ensureNetPlace] registers a place on the same session before
  * any location of it is listed, stat-ed or opened, with the app's own
- * `known_hosts` and no SSH identity of its own.
+ * `known_hosts` and the SSH identity resolved exactly as the pane resolves it.
+ * A location's tag picks the session it needs ([contextFor]): a network
+ * location does not require `blazer-rootd`.
  */
 object ProviderIo {
 
@@ -53,13 +56,8 @@ object ProviderIo {
     /** Sort key 0 (name), dirs first: the same order the pane's listing uses. */
     private const val SORT_NAME = 0
 
-    /**
-     * The identity path a place is registered with.  It names no file on
-     * purpose: the app owns no private key, and `none` auth never reads it, so
-     * the file never needs to exist (a server that refuses `none` fails with
-     * its own auth error, not with a missing key).
-     */
-    private const val NO_IDENTITY = "no-ssh-identity"
+    /** Tag 3 of a bridge location: a network place (`PathBytes.netLocationOf`). */
+    private const val NET_TAG: Byte = 3
 
     @Volatile
     private var appContext: Context? = null
@@ -111,10 +109,16 @@ object ProviderIo {
      * an edited password applies without restarting the provider process.
      *
      * The secret is handed to the bridge and nowhere else: it is never part of
-     * the spec, a location, a docId, a log line or an exception message.  The
-     * identity path is one that does not exist (see [NO_IDENTITY]); known_hosts
-     * is the app's own file, so the keys the pane accepted are the keys the
-     * provider checks against.
+     * the spec, a location, a docId, a log line or an exception message.
+     *
+     * The SSH identity is resolved **exactly as the pane resolves it**
+     * ([NetIdentity.resolve] over Termux's own `~/.ssh/config`, else
+     * `~/.ssh/id_ed25519`), so a passwordless place that falls back to Termux's
+     * key works through the provider too; when the config is unreadable the
+     * resolve falls back to the default key path, which is also what the pane
+     * does.  An SMB place ignores the path, but `credentials()` requires one.
+     * known_hosts is the app's own file, so the keys the pane accepted are the
+     * keys the provider checks against.
      */
     fun ensureNetPlace(place: Place, spec: String, secret: String?): IoResult<Unit> {
         val app = appContext
@@ -126,14 +130,15 @@ object ProviderIo {
         }
         val wanted = NetRegistration(spec, secret != null)
         if (secret == null && netRegistrations[place.id] == wanted) return IoResult(Unit, null)
-        val files = app.filesDir.absolutePath
+        val identity = NetIdentity.resolve(place.host(0), sshConfig()).identityFile
+        val knownHosts = NetIdentity.knownHosts(app.filesDir.absolutePath)
         val rc = try {
             NativeBridge.nativeNetPlaceSet(
                 ctx,
                 place.id,
                 spec.toByteArray(Charsets.UTF_8),
-                "$files/$NO_IDENTITY".toByteArray(Charsets.UTF_8),
-                NetIdentity.knownHosts(files).toByteArray(Charsets.UTF_8),
+                identity.toByteArray(Charsets.UTF_8),
+                knownHosts.toByteArray(Charsets.UTF_8),
                 secret?.toByteArray(Charsets.UTF_8),
             )
         } catch (t: Throwable) {
@@ -143,6 +148,15 @@ object ProviderIo {
         netRegistrations[place.id] = wanted
         return IoResult(Unit, null)
     }
+
+    /**
+     * Termux's `~/.ssh/config`, the file the pane resolves identities from, or
+     * `null` when this uid cannot read it (the resolve then falls back to the
+     * default key path, as the pane does).
+     */
+    private fun sshConfig(): String? = runCatching {
+        File("${NetIdentity.TERMUX_HOME}/.ssh/config").takeIf { it.isFile }?.readText()
+    }.getOrNull()
 
     // ------------------------------------------------------------------ listings
 
@@ -155,7 +169,7 @@ object ProviderIo {
      */
     fun list(location: ByteArray, sortKey: Int, reverse: Boolean, hidden: Boolean): IoResult<ListingModel> {
         val ctx = try {
-            context()
+            contextFor(location)
         } catch (t: Throwable) {
             return IoResult(null, t.message ?: "provider IO is not available")
         }
@@ -187,7 +201,7 @@ object ProviderIo {
      */
     fun stat(location: ByteArray): IoResult<PropertiesRecord> {
         val ctx = try {
-            context()
+            contextFor(location)
         } catch (t: Throwable) {
             return IoResult(null, t.message ?: "provider IO is not available")
         }
@@ -225,7 +239,7 @@ object ProviderIo {
      */
     internal fun open(location: ByteArray, mode: OpenMode): ParcelFileDescriptor {
         val app = appContext ?: throw FileNotFoundException("the provider was not initialised")
-        val ctx = context()
+        val ctx = contextFor(location)
         var docHandle = NativeBridge.nativeDocOpen(ctx, location, mode.native)
         if (docHandle <= 0) throw FileNotFoundException(lastErrorText())
         try {
@@ -444,7 +458,7 @@ object ProviderIo {
      */
     private fun fsOp(op: Int, location: ByteArray, other: ByteArray?, mode: Int): OpResult {
         val ctx = try {
-            context()
+            contextFor(location)
         } catch (t: Throwable) {
             return OpResult(false, 0, t.message ?: "provider IO is not available")
         }
@@ -474,6 +488,17 @@ object ProviderIo {
         }
         return handle
     }
+
+    /**
+     * The session a location is served by: tag 3 (a network place) is served by
+     * the network context, which needs no `blazer-rootd`; every other location
+     * (local, root daemon) by the IO context, with the daemon configured.
+     *
+     * The two are the *same* native context instance; only the daemon setup
+     * differs, so a handle opened here is not tied to either.
+     */
+    private fun contextFor(location: ByteArray): Long =
+        if (location.isNotEmpty() && location[0] == NET_TAG) nativeContext() else context()
 
     /**
      * The provider's native context with the root daemon path configured on it.

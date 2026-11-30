@@ -40,7 +40,7 @@ import java.util.Locale
  * deleted, renamed or moved only when that operation can actually be served.
  * Removal is single-node (a non-empty folder is refused, never walked) and a
  * move never crosses roots (that is a copy, a job-engine task).  A network
- * place advertises read flags only and every write on it is refused by the
+ * place advertises no flags at all and every write on it is refused by the
  * core before it connects (task 6 enables the write path).
  *
  * A docId is decoded by [DocIds] and anything outside the published roots fails
@@ -160,7 +160,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         val result = ProviderIo.stat(location)
         val record = result.value
             ?: throw FileNotFoundException(
-                "no document: ${DocIds.encode(doc)}${result.reason}${sessionNote()}"
+                "no document: ${DocIds.encode(doc)}${result.reason}${sessionNote(doc)}"
             )
         addRow(
             cursor,
@@ -272,7 +272,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         val listing = ProviderIo.list(location, SORT_NAME, false, true)
         val model = listing.value
             ?: throw FileNotFoundException(
-                "cannot list: ${DocIds.encode(parent)}${listing.reason}${sessionNote()}"
+                "cannot list: ${DocIds.encode(parent)}${listing.reason}${sessionNote(parent)}"
             )
         val cursor = MatrixCursor(DOCUMENT_COLUMNS, model.positions)
         for (position in 0 until model.positions) {
@@ -361,7 +361,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         val stat = ProviderIo.stat(location)
         val record = stat.value
             ?: throw FileNotFoundException(
-                "no document: ${DocIds.encode(doc)}${stat.reason}${sessionNote()}"
+                "no document: ${DocIds.encode(doc)}${stat.reason}${sessionNote(doc)}"
             )
         if (record.isDir) throw FileNotFoundException("not a file: ${DocIds.encode(doc)}")
         return ProviderIo.open(location, mode)
@@ -481,7 +481,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             if (result.code == DocumentOps.CORE_EXISTS) {
                 throw FileNotFoundException("already exists: $name")
             }
-            throwRefused(result, "cannot create '$name' in ${DocIds.encode(parent)}")
+            throwRefused(result, "cannot create '$name' in ${DocIds.encode(parent)}", parent)
         }
         return encoded
     }
@@ -533,7 +533,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         if (result.code == DocumentOps.CORE_NOT_EMPTY) {
             throw UnsupportedOperationException("folder is not empty")
         }
-        throwRefused(result, "cannot delete ${DocIds.encode(doc)}")
+        throwRefused(result, "cannot delete ${DocIds.encode(doc)}", doc)
     }
 
     /**
@@ -670,6 +670,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         throwRefused(
             result,
             "cannot move ${DocIds.encode(source)} to '${DocIds.displayName(target)}'",
+            source,
         )
     }
 
@@ -813,12 +814,17 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      * Throw for one refused core operation: a place is read-only until the
      * write path has run against a server (task 6), which the core reports as
      * `NotSupported`; everything else is "not found" for the caller.
+     * [doc] picks the session note, so a place never blames the root daemon.
      */
-    private fun throwRefused(result: ProviderIo.OpResult, message: String): Nothing {
+    private fun throwRefused(
+        result: ProviderIo.OpResult,
+        message: String,
+        doc: DocIds.Doc,
+    ): Nothing {
         if (result.code == DocumentOps.CORE_NOT_SUPPORTED) {
             throw UnsupportedOperationException("a network place is read-only")
         }
-        throw FileNotFoundException("$message${result.reason}${sessionNote()}")
+        throw FileNotFoundException("$message${result.reason}${sessionNote(doc)}")
     }
 
     /**
@@ -828,6 +834,14 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      */
     private fun sessionNote(): String =
         if (ProviderIo.isConfigured()) "" else " (the provider's root session is not configured)"
+
+    /**
+     * The session note for a failure on [doc]: a place is served without the
+     * root daemon ([ProviderIo]), so its failures never blame that session —
+     * otherwise every unreachable place would read as a rootd problem.
+     */
+    private fun sessionNote(doc: DocIds.Doc): String =
+        if (DocIds.root(doc.rootId)?.kind == DocIds.Kind.NETWORK) "" else sessionNote()
 
     private fun kindOf(doc: DocIds.Doc): DocIds.Kind =
         DocIds.root(doc.rootId)?.kind

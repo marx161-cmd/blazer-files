@@ -4,7 +4,7 @@ package dev.blazer.files.logic
 enum class Proto { SFTP, SMB }
 
 /**
- * One network place: the authority (protocol, user, host, port, SMB domain)
+ * One network place: the authority (protocol, user, hosts, port, SMB domain)
  * and the folder the place starts at.  Ported from MaterialFiles' storage
  * entries (study/01_materialfiles_plumbing.md §2.10).
  *
@@ -17,7 +17,8 @@ data class Place(
     val label: String,
     val proto: Proto,
     val user: String,
-    val host: String,
+    /** Tried in order: the Tailscale name first, the numeric address second. */
+    val hosts: List<String>,
     val port: Int,
     /** SMB only: the Windows domain in front of the user, or null. */
     val domain: String?,
@@ -25,14 +26,17 @@ data class Place(
     val relativePath: String,
     val subtitle: String,
 ) {
+    /** The host currently in use; the first one until a fallback was needed. */
+    fun host(index: Int = 0): String = hosts.getOrElse(index) { hosts.first() }
+
     /**
      * The authority a transport is registered with: `sftp://user@host:port`, or
-     * `smb://[domain\]user@host:port`.  The start folder travels as the
-     * location's path, never inside the spec.
+     * `smb://[domain\]user@host:port`, for the host at [hostIndex].  The start
+     * folder travels as the location's path, never inside the spec.
      */
-    fun spec(): String = when (proto) {
-        Proto.SFTP -> "sftp://" + authority(null, user, host, port)
-        Proto.SMB -> "smb://" + authority(domain, user, host, port)
+    fun spec(hostIndex: Int = 0): String = when (proto) {
+        Proto.SFTP -> "sftp://" + authority(null, user, host(hostIndex), port)
+        Proto.SMB -> "smb://" + authority(domain, user, host(hostIndex), port)
     }
 
     /**
@@ -80,7 +84,7 @@ object NetPlaces {
         user = "comrade",
         // Tailscale SSH accepts `none` auth for this user (Task 2 turns it on),
         // so the place carries no secret.
-        host = "comrade.taile6163a.ts.net",
+        hosts = listOf("comrade.taile6163a.ts.net", "100.108.8.60"),
         port = SFTP_PORT,
         domain = null,
         relativePath = "/home/comrade",
@@ -126,7 +130,9 @@ object NetPlaces {
             return Result.failure(IllegalArgumentException("Enter a user name"))
         }
         val host = hostPort.substringBefore(':').trim()
-        if (host.isEmpty() || host.contains('/')) {
+        // A comma separates the host list in a store line, so one host may not
+        // contain one; the dialog adds a single host per place.
+        if (host.isEmpty() || host.contains('/') || host.contains(',')) {
             return Result.failure(IllegalArgumentException("Enter a host name"))
         }
         val port = hostPort.substringAfter(':', SFTP_PORT.toString()).trim().toIntOrNull()
@@ -142,7 +148,7 @@ object NetPlaces {
                 label = label.trim().ifEmpty { host },
                 proto = Proto.SFTP,
                 user = user,
-                host = host,
+                hosts = listOf(host),
                 port = port,
                 domain = null,
                 relativePath = path,
@@ -151,11 +157,14 @@ object NetPlaces {
         )
     }
 
-    /** `proto|label|user[@domain]@host:port|relativePath` — the store format. */
+    /**
+     * `proto|label|user[@domain]@host1,host2:port|relativePath` — the store
+     * format.  The hosts keep their try order; the comma is the separator.
+     */
     fun encode(place: Place): String = listOf(
         scheme(place.proto),
         place.label,
-        authority(place.domain, place.user, place.host, place.port),
+        authority(place.domain, place.user, place.hosts.joinToString(","), place.port),
         place.relativePath,
     ).joinToString("|")
 
@@ -209,10 +218,10 @@ object NetPlaces {
         if (!pathOk) return null
         return Place(
             id = id,
-            label = label.trim().ifEmpty { auth.host },
+            label = label.trim().ifEmpty { auth.hosts.first() },
             proto = proto,
             user = auth.user,
-            host = auth.host,
+            hosts = auth.hosts,
             port = auth.port,
             domain = auth.domain,
             relativePath = relativePath,
@@ -223,11 +232,14 @@ object NetPlaces {
     private class Authority(
         val domain: String?,
         val user: String,
-        val host: String,
+        val hosts: List<String>,
         val port: Int,
     )
 
-    /** `[domain\]user@host[:port]`; the scheme of a pasted address is ignored. */
+    /**
+     * `[domain\]user@host1[,host2][:port]`; the scheme of a pasted address is
+     * ignored.  Empty entries and slashes are refused, never guessed.
+     */
     private fun parseAuthority(text: String, defaultPort: Int): Authority? {
         val raw = text.trim().removePrefix("sftp://").removePrefix("smb://")
         val at = raw.lastIndexOf('@')
@@ -238,12 +250,14 @@ object NetPlaces {
         val domain = if (slash >= 0) userPart.substring(0, slash).trim().ifEmpty { null } else null
         val user = if (slash >= 0) userPart.substring(slash + 1).trim() else userPart.trim()
         if (user.isEmpty()) return null
-        val host = hostPort.substringBefore(':').trim()
-        if (host.isEmpty() || host.contains('/') || host.contains('\\')) return null
+        val hostText = hostPort.substringBefore(':').trim()
+        if (hostText.isEmpty()) return null
+        val hosts = hostText.split(',').map { it.trim() }
+        if (hosts.any { it.isEmpty() || it.contains('/') || it.contains('\\') }) return null
         val portText = hostPort.substringAfter(':', "").trim()
         val port = if (portText.isEmpty()) defaultPort else portText.toIntOrNull() ?: return null
         if (port !in 1..65535) return null
-        return Authority(domain, user, host, port)
+        return Authority(domain, user, hosts, port)
     }
 
     private fun scheme(proto: Proto): String = when (proto) {

@@ -26,7 +26,7 @@ class NetPlacesTest {
         label = "nas",
         proto = Proto.SFTP,
         user = "comrade",
-        host = "nas.local",
+        hosts = listOf("nas.local"),
         port = 2222,
         domain = null,
         relativePath = "/data",
@@ -38,7 +38,7 @@ class NetPlacesTest {
         label = "archive",
         proto = Proto.SMB,
         user = "alice",
-        host = "comrade.taile6163a.ts.net",
+        hosts = listOf("comrade.taile6163a.ts.net"),
         port = 445,
         domain = "WORKGROUP",
         relativePath = "DDRXT4/media",
@@ -84,7 +84,7 @@ class NetPlacesTest {
         assertEquals(100, place.id)
         assertEquals("nas", place.label)
         assertEquals("comrade", place.user)
-        assertEquals("nas.local", place.host)
+        assertEquals(listOf("nas.local"), place.hosts)
         assertEquals(2222, place.port)
         assertNull(place.domain)
         assertEquals("/data", place.relativePath)
@@ -117,10 +117,11 @@ class NetPlacesTest {
     fun theSpecNamesTheProtocolTheDomainAndThePort() {
         assertEquals("sftp://comrade@nas.local:2222", sftp().spec())
         assertEquals("sftp://comrade@comrade.taile6163a.ts.net:22", NetPlaces.COMRADE.spec())
+        assertEquals("sftp://comrade@100.108.8.60:22", NetPlaces.COMRADE.spec(1))
         // SMB carries the Windows domain in front of the user, as a backslash.
         assertEquals("smb://WORKGROUP\\alice@comrade.taile6163a.ts.net:445", smb().spec())
-        assertEquals("smb://alice@nas:445", smb().copy(domain = null, host = "nas").spec())
-        assertEquals("smb://alice@nas:445", smb().copy(domain = "  ", host = "nas").spec())
+        assertEquals("smb://alice@nas:445", smb().copy(domain = null, hosts = listOf("nas")).spec())
+        assertEquals("smb://alice@nas:445", smb().copy(domain = "  ", hosts = listOf("nas")).spec())
     }
 
     @Test
@@ -131,6 +132,7 @@ class NetPlacesTest {
         assertNull(NetPlaces.decode("sftp|nas|no-at-sign|/", 100))
         assertNull(NetPlaces.decode("sftp|nas|@nas.local:22|/", 100))
         assertNull(NetPlaces.decode("sftp|nas|comrade@:22|/", 100))
+        assertNull(NetPlaces.decode("sftp|nas|comrade@comrade.nas,,100.108.8.60:22|/", 100))
         assertNull(NetPlaces.decode("sftp|nas|comrade@nas.local:22|relative", 100))
         // An SMB place names a share; without one there is no root to open.
         assertNull(NetPlaces.decode("smb|nas|alice@nas:445|", 101))
@@ -146,7 +148,10 @@ class NetPlacesTest {
         assertEquals(Proto.SFTP, comrade.proto)
         assertEquals("comrade", comrade.label)
         assertEquals("comrade", comrade.user)
-        assertEquals("comrade.taile6163a.ts.net", comrade.host)
+        assertEquals(
+            listOf("comrade.taile6163a.ts.net", "100.108.8.60"),
+            comrade.hosts,
+        )
         assertEquals(22, comrade.port)
         assertNull(comrade.domain)
         assertEquals("/home/comrade", comrade.relativePath)
@@ -158,7 +163,7 @@ class NetPlacesTest {
         val place = NetPlaces.parseNewPlace("nas", "comrade@nas.local:2222", "/data", 100).getOrThrow()
         assertEquals(Proto.SFTP, place.proto)
         assertEquals("comrade", place.user)
-        assertEquals("nas.local", place.host)
+        assertEquals(listOf("nas.local"), place.hosts)
         assertEquals(2222, place.port)
         assertEquals("/data", place.relativePath)
         assertEquals("SFTP", place.subtitle)
@@ -176,6 +181,8 @@ class NetPlacesTest {
         // A store line is pipe-separated; a separator in a field would lose the place.
         assertTrue(NetPlaces.parseNewPlace("a|b", "u@h:22", "/", 101).isFailure)
         assertTrue(NetPlaces.parseNewPlace("x", "u@h:22", "/a|b", 101).isFailure)
+        // A comma separates the host list, so a single host may not contain one.
+        assertTrue(NetPlaces.parseNewPlace("x", "u@h1,h2:22", "/", 101).isFailure)
     }
 
     @Test
@@ -194,5 +201,30 @@ class NetPlacesTest {
         assertTrue(NetPlaces.decodeAll(emptyList()).isEmpty())
         assertEquals(100, NetPlaces.nextId(listOf(NetPlaces.COMRADE)))
         assertEquals(101, NetPlaces.nextId(listOf(NetPlaces.COMRADE, kept.single())))
+    }
+
+    @Test
+    fun theHostListKeepsItsOrderAndItsFallback() {
+        val two = NetPlaces.COMRADE.copy(label = "desk")
+        val line = NetPlaces.encode(two)
+        assertEquals(
+            "sftp|desk|comrade@comrade.taile6163a.ts.net,100.108.8.60:22|/home/comrade",
+            line,
+        )
+        val back = NetPlaces.decode(line, 100)
+        assertNotNull(back)
+        // The order is the try order: the Tailscale name first, the address second.
+        assertEquals(listOf("comrade.taile6163a.ts.net", "100.108.8.60"), back!!.hosts)
+        assertEquals("comrade.taile6163a.ts.net", back.host(0))
+        assertEquals("100.108.8.60", back.host(1))
+        assertEquals("sftp://comrade@comrade.taile6163a.ts.net:22", back.spec())
+        assertEquals("sftp://comrade@100.108.8.60:22", back.spec(1))
+        // Past the end is the primary host again, never nothing.
+        assertEquals("comrade.taile6163a.ts.net", back.host(9))
+        assertEquals("sftp://comrade@comrade.taile6163a.ts.net:22", back.spec(9))
+
+        // A user-added place has one host.
+        assertEquals(1, sftp().hosts.size)
+        assertEquals(1, NetPlaces.parseNewPlace("n", "u@h:22", "/", 100).getOrThrow().hosts.size)
     }
 }

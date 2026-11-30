@@ -954,7 +954,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         if (hostKeyShownFor == key) return
         hostKeyShownFor = key
         val changed = offer.changed || offer.revoked
-        val host = place.host
+        val host = place.host(NetSession.hostIndex(place))
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.net_host_key_title)
             .setMessage(NetStates.hostKeyText(offer, place.label, host))

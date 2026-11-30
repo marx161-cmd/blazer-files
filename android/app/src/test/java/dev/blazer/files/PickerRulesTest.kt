@@ -378,6 +378,10 @@ class PickerRulesTest {
      * The picker's New button (§fix round 1): a folder and a file are one rule,
      * and it is the provider root's create flag — the folder dialog used to
      * bypass the create gate and `mkdir` on the server.
+     *
+     * Scope: the **picker** asks this.  The browser's New folder submits its own
+     * job and may write to a place, exactly as before this branch — only the
+     * provider/picker surface is read-only until task 6.
      */
     @Test
     fun aNewEntryIsOfferedOnlyWhereTheRootAdvertisesCreate() {

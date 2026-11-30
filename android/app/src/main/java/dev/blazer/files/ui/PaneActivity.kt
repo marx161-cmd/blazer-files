@@ -355,9 +355,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      * The New button: in a picker it keeps its one old meaning (a folder, only
      * when the pick allows one); elsewhere it first asks which kind of entry.
      *
-     * A network place is read-only until the write path exists (task 6), so both
-     * kinds are refused there — see [refuseNewEntryInPlace], which also guards the
-     * job submission itself.
+     * A network place is read-only for the **picker** until the write path exists
+     * (task 6), so both kinds are refused there — see [refuseNewEntryInPlace],
+     * which also guards the job submission itself.  The browser's own New is
+     * untouched: its job engine may write to a place.
      */
     override fun onNewFolderRequested(source: PaneFragment) {
         if (isPicker()) {
@@ -380,15 +381,20 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     /**
      * True (and told) when a new entry may not be made where [source] stands.
      *
-     * The picker's New button used to bypass the create gate: `mkdir` on a
-     * network location is a real directory on the server, and a place has no
-     * provider root that advertises create until task 6.  The test is the
-     * location's kind (a place path can look exactly like a local one) plus the
-     * place's published create flag, asked at the point the job would be
+     * **Picker only.**  The picker's New button used to bypass the create gate:
+     * `mkdir` on a network location is a real directory on the server, and a
+     * place has no provider root that advertises create until task 6.  The test is
+     * the location's kind (a place path can look exactly like a local one) plus
+     * the place's published create flag, asked at the point the job would be
      * submitted — so a folder and a file cannot diverge, and no dialog is the only
      * guard.
+     *
+     * The browser keeps its own write path: only the provider/picker surface is
+     * read-only until task 6, so a New folder in a place from [FilesActivity]
+     * submits its job exactly as before.
      */
     private fun refuseNewEntryInPlace(source: PaneFragment): Boolean {
+        if (!isPicker()) return false
         if (source.currentLocation().kind != Core.KIND_NET) return false
         val place = source.currentPlace()
         if (place != null && DocUri.netCreateAllowed(place)) return false
@@ -414,8 +420,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 if (!EntryNames.isValid(name)) {
                     input.error = getString(R.string.error_generic)
                 } else if (refuseNewEntryInPlace(source)) {
-                    // The place became read-only under us (or this dialog was
-                    // opened before the check): nothing is submitted.
+                    // A picker in a place whose root advertises no create: nothing
+                    // is submitted (the browser never reaches this).
                     dialog.dismiss()
                 } else {
                     val location = source.currentLocation()

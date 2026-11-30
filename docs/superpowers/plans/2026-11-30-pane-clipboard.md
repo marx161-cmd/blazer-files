@@ -293,7 +293,7 @@ git commit -m "feat: New file action in the pane"
 
 - [ ] **Step 1: Add the strip item and the strings**
 
-Strings, after `action_move`: `action_paste` = `Paste`, `clipboard_copied` = `%1$d items copied`, `clipboard_cut` = `%1$d items cut`, `clipboard_already_here` = `Already in this folder`, `clipboard_nested` = `A folder cannot be pasted inside itself`, `clipboard_paste_busy` = `A paste is still running`.
+Strings, after `action_move`: `action_paste` = `Paste`, `clipboard_already_here` = `Already in this folder`, `clipboard_nested` = `A folder cannot be pasted inside itself`, `clipboard_paste_busy` = `A paste is still running`, and two plurals: `clipboard_copied` (`one` = `%1$d item copied`, `other` = `%1$d items copied`) and `clipboard_cut` (`one` = `%1$d item cut`, `other` = `%1$d items cut`).
 
 In `action_strip.xml`, after `strip_move`:
 
@@ -312,7 +312,8 @@ Replace the body of `onCopyRequested(source, move)` (keep the picker guard and t
 source.jobSourcesAsync(targets) { sources ->
     if (sources == null) return@jobSourcesAsync
     FileClipboard.put(targets, sources, move)
-    toast(getString(if (move) R.string.clipboard_cut else R.string.clipboard_copied, targets.size))
+    val count = if (move) R.plurals.clipboard_cut else R.plurals.clipboard_copied
+    toast(resources.getQuantityString(count, targets.size, targets.size))
     source.clearSelection()
     updatePasteVisibility()
 }
@@ -322,13 +323,16 @@ source.jobSourcesAsync(targets) { sources ->
 
 - [ ] **Step 3: Harden the pending slot (Task 1 review minors)**
 
-Add two tests to `FileClipboardTest.kt`:
+Add three tests to `FileClipboardTest.kt`:
 - `onJobFinished_ignores_the_idle_sentinel`: put a cut, `markPasteSubmitted(7, g)`, `onJobFinished(7, STATE_FAILED)` (which resets the pending id to 0), then `onJobFinished(0, STATE_DONE)` must return false and the clipboard must still hold the cut.
 - `hasPendingPaste_tracks_a_submitted_paste`: false before, true after `markPasteSubmitted(7, g)`, false after `onJobFinished(7, STATE_DONE)`.
+- `done_job_keeps_a_copy`: `put(..., move = false)`, `markPasteSubmitted(12, g)`, `onJobFinished(12, STATE_DONE)` returns false, `snapshot()` is still present, `hasPendingPaste()` is false.
 
-Run them and see them fail (no `hasPendingPaste`; the sentinel case clears). Then in `FileClipboard`:
+Run them and see them fail (no `hasPendingPaste`; the sentinel case clears; the DONE copy clears). Then in `FileClipboard`:
 - `onJobFinished`: change the first guard to `if (pendingJobId == 0L || jobId != pendingJobId) return false`.
+- On `DONE`, clear only when the live snapshot still has that generation **and** its `move` is true; a completed copy's paste leaves the clipboard in place.
 - add `@Synchronized fun hasPendingPaste(): Boolean = pendingJobId != 0L`.
+- add `@Synchronized fun releaseStalePaste(isLive: (Long) -> Boolean): Boolean`: false for an idle slot or a live job, else zero `pendingJobId`/`pendingGeneration` and return true. Call it from `PaneActivity.onStart()` **after** `Transfers.addListener(this)` and before `updatePasteVisibility()` as `FileClipboard.releaseStalePaste { Transfers.find(it)?.isActive == true }`, so a job that finished and was evicted while the pane was stopped cannot wedge Paste. Tests: `releaseStalePaste_clears_a_finished_job`, `releaseStalePaste_keeps_a_live_job`, `releaseStalePaste_ignores_an_idle_slot`.
 
 - [ ] **Step 4: Paste**
 
@@ -344,7 +348,10 @@ private fun onPasteRequested(dest: PaneFragment) {
     if (FileClipboard.hasPendingPaste()) {
         toast(getString(R.string.clipboard_paste_busy)); return
     }
-    val snap = FileClipboard.snapshot() ?: return
+    val snap = FileClipboard.snapshot()
+    if (snap == null) {
+        updatePasteVisibility(); return
+    }
     val place = dest.currentLocation()
     if (snap.move && FileClipboard.allLiveIn(place.path)) {
         toast(getString(R.string.clipboard_already_here)); return
@@ -353,13 +360,20 @@ private fun onPasteRequested(dest: PaneFragment) {
         toast(getString(R.string.clipboard_nested)); return
     }
     val go: () -> Unit = {
-        val job = Transfers.copy(this, snap.sources, place.toBridge(), place.path, snap.move)
-        if (job <= 0) {
-            toast(Core.lastError())
+        val submit: () -> Unit = {
+            val job = Transfers.copy(this, snap.sources, place.toBridge(), place.path, snap.move)
+            if (job <= 0) {
+                toast(Core.lastError())
+            } else {
+                FileClipboard.markPasteSubmitted(job, snap.generation)
+                updatePasteVisibility()
+                showProgress()
+            }
+        }
+        if (hardBlocked(place.path.display)) {
+            refuseIfHardBlocked(listOf(place)) { submit() }
         } else {
-            FileClipboard.markPasteSubmitted(job, snap.generation)
-            updatePasteVisibility()
-            showProgress()
+            submit()
         }
     }
     val verb = if (snap.move) R.string.action_move else R.string.action_copy
@@ -396,7 +410,7 @@ Add `R.id.strip_paste` to the picker `intArrayOf(...)` visibility loop in `onCre
 - [ ] **Step 6: Build and run the whole host suite**
 
 Run: `cd ~/builds/android/blazer-documentsui/android && ./gradlew :app:testDevDebugUnitTest :app:testSystemDebugUnitTest :app:assembleSystemRelease`
-Expected: `BUILD SUCCESSFUL`, 0 test failures in both flavors. Counts: 207/flavor before this plan, 216 after Task 1, 219 after Task 2, 221 after this task.
+Expected: `BUILD SUCCESSFUL`, 0 test failures in both flavors. Counts: 207/flavor before this plan, 216 after Task 1, 219 after Task 2, 225 after this task.
 
 - [ ] **Step 7: Commit**
 

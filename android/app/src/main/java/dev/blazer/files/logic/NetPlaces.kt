@@ -106,6 +106,34 @@ object NetPlaces {
     const val SFTP_PORT = 22
     const val SMB_PORT = 445
 
+    /** The port a place of [proto] gets when the dialog names none. */
+    fun defaultPort(proto: Proto): Int = if (proto == Proto.SMB) SMB_PORT else SFTP_PORT
+
+    /**
+     * The address the edit dialog shows after its protocol is switched from
+     * [from] to [to]: a port that is still the old protocol's default
+     * (`445` <-> `22`) becomes the new one, and a port the owner typed is left
+     * alone — an SMB place edited into an SFTP one must not keep `:445`.
+     *
+     * An address without a port is unchanged: the new protocol's default then
+     * applies when the dialog parses it.  Only the port moves; the user and host
+     * are what the owner typed.
+     */
+    fun addressForSwitch(address: String, from: Proto, to: Proto): String {
+        val text = address.trim()
+        if (text.isEmpty()) return address
+        val at = text.lastIndexOf('@')
+        if (at <= 0) return address
+        val user = text.substring(0, at)
+        val hostPort = text.substring(at + 1)
+        val colon = hostPort.lastIndexOf(':')
+        if (colon < 0) return address
+        val host = hostPort.substring(0, colon)
+        val port = hostPort.substring(colon + 1).trim().toIntOrNull()
+        if (port == null || port != defaultPort(from)) return address
+        return "$user@$host:${defaultPort(to)}"
+    }
+
     /** 1 is comrade, 2..99 are reserved, the owner's places start here. */
     const val FIRST_ADDED_ID = 100
 
@@ -178,9 +206,9 @@ object NetPlaces {
         if (raw.substringAfter('@').contains(',')) {
             return Result.failure(PlaceError(PlaceField.ADDRESS, "One host per place"))
         }
-        val defaultPort = if (proto == Proto.SMB) SMB_PORT else SFTP_PORT
+        val fallbackPort = defaultPort(proto)
         val text = if (dom == null) raw else "$dom\\$raw"
-        val auth = parseAuthority(text, defaultPort, proto)
+        val auth = parseAuthority(text, fallbackPort, proto)
             ?: return Result.failure(PlaceError(PlaceField.ADDRESS, "Use user@host[:port]"))
         val path = startPath.trim()
         val relativePath = when (proto) {
@@ -296,8 +324,8 @@ object NetPlaces {
             "smb" -> Proto.SMB
             else -> return null
         }
-        val defaultPort = if (proto == Proto.SMB) SMB_PORT else SFTP_PORT
-        val auth = parseAuthority(authorityText, defaultPort, proto) ?: return null
+        val fallbackPort = defaultPort(proto)
+        val auth = parseAuthority(authorityText, fallbackPort, proto) ?: return null
         val relativePath = path.trim()
         val pathOk = when (proto) {
             Proto.SFTP -> relativePath.startsWith("/")

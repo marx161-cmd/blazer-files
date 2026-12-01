@@ -1017,10 +1017,27 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .create()
 
         /** Only the fields the chosen protocol has: SFTP has no domain. */
+        var lastProto = protos[protoSpinner.selectedItemPosition]
         fun syncFields() {
-            val smb = protos[protoSpinner.selectedItemPosition] == Proto.SMB
+            val proto = protos[protoSpinner.selectedItemPosition]
+            val smb = proto == Proto.SMB
+            if (!smb) {
+                // Hide AND clear: a hidden field must not travel.  A leftover SMB
+                // domain reached the parser and refused the very address on
+                // screen ("an SFTP address cannot contain a backslash"), so the
+                // SMB -> SFTP switch dead-ended on a field nobody could see.
+                domain.setText("")
+            }
             domain.visibility = if (smb) View.VISIBLE else View.GONE
             start.hint = getString(if (smb) R.string.net_place_share else R.string.net_place_start)
+            if (proto != lastProto) {
+                // A port that was only the old protocol's default follows the
+                // protocol; a port the owner typed stays.
+                address.setText(
+                    NetPlaces.addressForSwitch(address.text.toString(), lastProto, proto)
+                )
+            }
+            lastProto = proto
         }
         protoSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) =

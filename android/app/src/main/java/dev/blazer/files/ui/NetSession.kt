@@ -42,6 +42,17 @@ object NetSession {
     private val registered = ConcurrentHashMap<Int, String>()
     private val listeners = CopyOnWriteArrayList<Listener>()
 
+    /**
+     * The one lock around the native place table: [configure] inserts a place
+     * (its spec, identity and **secret**) and [forget] removes one.  Serialised,
+     * a removal cannot be followed by an insert of the same id — a NET listing
+     * asks [configure] from its own pool at any moment, so an unserialised
+     * configure could put a removed place's password back after `removePlace`
+     * cleared it.  In-process only: every writer to a context's table is here
+     * (the provider has its own context and its own tables).
+     */
+    private val placeLock = Any()
+
     /** The app context [load] was given; its files dir holds known_hosts. */
     @Volatile
     private var context: Context? = null
@@ -101,16 +112,21 @@ object NetSession {
      * process dies, and a document another app already holds for the place
      * would stay readable.  [load] calls this for every id that disappeared, and
      * the pane calls it when the owner removes a place.
+     *
+     * Under [placeLock], so a concurrent [configure] can neither run before this
+     * clear and then be undone by it, nor run after it and put the id back.
      */
     fun forget(id: Int) {
-        NativeBridge.nativeNetPlaceClear(Core.ctx, id)
-        NativeBridge.nativeNetPlaceClear(Core.ctx, 1000 + id)
-        // The provider has its own context (its own place table): a removal
-        // clears both, never just the one the pane happens to be using.
-        ProviderIo.forgetNet(id)
-        statuses.remove(id)
-        activeHost.remove(id)
-        registered.remove(id)
+        synchronized(placeLock) {
+            NativeBridge.nativeNetPlaceClear(Core.ctx, id)
+            NativeBridge.nativeNetPlaceClear(Core.ctx, 1000 + id)
+            // The provider has its own context (its own place table): a removal
+            // clears both, never just the one the pane happens to be using.
+            ProviderIo.forgetNet(id)
+            statuses.remove(id)
+            activeHost.remove(id)
+            registered.remove(id)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -140,23 +156,30 @@ object NetSession {
      */
     fun configure() {
         val app = context ?: return
+        // The SSH config is a file read: outside the lock, so a removal never
+        // waits for I/O.
         val config = readSshConfig()
         val knownHosts = NetIdentity.knownHosts(app.filesDir.absolutePath)
-        for (place in places) {
-            val spec = place.spec(0)
-            val secret = PlaceStore.secret(app, place.id)
-            if (secret == null && registered[place.id] == spec) continue
-            val id = NetIdentity.resolve(place.host(0), config)
-            val rc = NativeBridge.nativeNetPlaceSet(
-                Core.ctx,
-                place.id,
-                spec.toByteArray(Charsets.UTF_8),
-                id.identityFile.toByteArray(Charsets.UTF_8),
-                knownHosts.toByteArray(Charsets.UTF_8),
-                secret?.toByteArray(Charsets.UTF_8),
-            )
-            if (rc == 0) {
-                if (secret == null) registered[place.id] = spec else registered.remove(place.id)
+        // One lock with [forget].  The list is read under it, and [load] assigns
+        // `places` **before** it forgets what disappeared, so a place removed
+        // while this loop was waiting on the lock is never inserted again.
+        synchronized(placeLock) {
+            for (place in places) {
+                val spec = place.spec(0)
+                val secret = PlaceStore.secret(app, place.id)
+                if (secret == null && registered[place.id] == spec) continue
+                val id = NetIdentity.resolve(place.host(0), config)
+                val rc = NativeBridge.nativeNetPlaceSet(
+                    Core.ctx,
+                    place.id,
+                    spec.toByteArray(Charsets.UTF_8),
+                    id.identityFile.toByteArray(Charsets.UTF_8),
+                    knownHosts.toByteArray(Charsets.UTF_8),
+                    secret?.toByteArray(Charsets.UTF_8),
+                )
+                if (rc == 0) {
+                    if (secret == null) registered[place.id] = spec else registered.remove(place.id)
+                }
             }
         }
     }

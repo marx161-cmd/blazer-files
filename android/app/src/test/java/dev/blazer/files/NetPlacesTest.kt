@@ -395,6 +395,74 @@ class NetPlacesTest {
         assertEquals(Proto.SFTP, NetPlaces.parseNewPlace("n", "u@h", "/", 100).getOrThrow().proto)
     }
 
+    @Test
+    fun switchingAnSmbPlaceToSftpDropsItsDomainAndItsSmbPort() {
+        // The edit dialog prefills from the stored place: address
+        // `user@host:port` (no domain) and the domain in its own field.
+        val smb = NetPlaces.decode("smb|archive|WORKGROUP\\alice@nas.lan:445|DDRXT4/media|100", 100)!!
+        assertEquals("alice@nas.lan:445", "alice@${smb.hosts.first()}:${smb.port}")
+
+        // On a switch to SFTP the dialog hides AND clears the domain field, and
+        // moves a default port to the new protocol's default.  A hidden field
+        // must not travel: the leftover domain used to reach the parser and
+        // refuse the very address the owner saw ("An SFTP address cannot
+        // contain a backslash" on the address row).
+        assertEquals(22, NetPlaces.defaultPort(Proto.SFTP))
+        assertEquals(445, NetPlaces.defaultPort(Proto.SMB))
+        assertEquals(
+            "alice@nas.lan:22",
+            NetPlaces.addressForSwitch("alice@nas.lan:445", Proto.SMB, Proto.SFTP),
+        )
+        assertEquals(
+            "alice@nas.lan:445",
+            NetPlaces.addressForSwitch("alice@nas.lan:22", Proto.SFTP, Proto.SMB),
+        )
+        // A port the owner typed is left alone, and so is an address with none
+        // (the new protocol's default then applies).
+        assertEquals(
+            "alice@nas.lan:1445",
+            NetPlaces.addressForSwitch("alice@nas.lan:1445", Proto.SMB, Proto.SFTP),
+        )
+        assertEquals(
+            "alice@nas.lan",
+            NetPlaces.addressForSwitch("alice@nas.lan", Proto.SMB, Proto.SFTP),
+        )
+        // A pasted domain in the address survives the switch as text; the parser
+        // refuses it for SFTP, which is why the dialog clears its own field.
+        assertEquals(
+            "WORKGROUP\\alice@nas.lan:22",
+            NetPlaces.addressForSwitch("WORKGROUP\\alice@nas.lan:445", Proto.SMB, Proto.SFTP),
+        )
+
+        // What the dialog now hands the parser (SFTP, no domain, port switched)
+        // is a place that saves and reads back.
+        val switched = NetPlaces.parseNewPlace(
+            label = smb.label,
+            address = NetPlaces.addressForSwitch("alice@nas.lan:445", Proto.SMB, Proto.SFTP),
+            startPath = "/srv/media",
+            id = smb.id,
+            proto = Proto.SFTP,
+            domain = null,
+        ).getOrThrow()
+        assertEquals(Proto.SFTP, switched.proto)
+        assertNull(switched.domain)
+        assertEquals("alice", switched.user)
+        assertEquals(listOf("nas.lan"), switched.hosts)
+        assertEquals(22, switched.port)
+        assertEquals("/srv/media", switched.relativePath)
+        assertEquals("/srv/media", switched.panePath())
+        assertEquals("sftp://alice@nas.lan:22", switched.spec())
+        assertEquals(switched, NetPlaces.decode(NetPlaces.encode(switched), 999))
+
+        // The bug itself, pinned: the same switch with the domain still in the
+        // field is refused, so clearing it is what makes the switch work.
+        val leftover = NetPlaces.parseNewPlace(
+            smb.label, "alice@nas.lan", "/srv/media", 100, Proto.SFTP, "WORKGROUP",
+        ).exceptionOrNull()
+        assertTrue("a domain is not an SFTP address part: $leftover", leftover is PlaceError)
+        assertEquals(PlaceField.ADDRESS, (leftover as PlaceError).field)
+    }
+
     private fun illegalArgument(block: () -> Unit): IllegalArgumentException? = try {
         block()
         null

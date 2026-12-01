@@ -13,6 +13,7 @@ import dev.blazer.files.Core
 import dev.blazer.files.R
 import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.host.HostSource
+import dev.blazer.files.logic.NetworkWrites
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.PathRules
 import dev.blazer.files.logic.Place
@@ -443,6 +444,11 @@ open class PickActivity : PaneActivity() {
             toast(reason)
             return
         }
+        // A tree grant carries write only where a write can be served: a place
+        // whose transport passed its round-trip offers it, an unverified one
+        // (SMB today) is granted read-only — the same answer its root flag gives
+        // (task 4 minor (d), settled by the task 6 gate).
+        var writable = true
         val uri = if (pane.currentKind() == Core.KIND_NET) {
             // A place folder: our own provider's tree id, built from the place
             // (never from the path text, which may look local).
@@ -451,6 +457,7 @@ open class PickActivity : PaneActivity() {
                 toast(getString(R.string.picker_blocked))
                 return
             }
+            writable = NetworkWrites.allows(place)
             DocUri.netTreeDocumentIdAt(place, path.bytes)?.let {
                 DocumentsContract.buildTreeDocumentUri(DocUri.authority(packageName), it)
             }
@@ -469,10 +476,10 @@ open class PickActivity : PaneActivity() {
             data = uri
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                     Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
                     Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
             )
+            if (writable) addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         }
         setResult(Activity.RESULT_OK, result)
         finish()

@@ -315,14 +315,17 @@ class PickerRulesTest {
     }
 
     /**
-     * A place is read-only until the write path exists (task 6): the picker must
-     * refuse a create instead of returning a URI that fails on save.
+     * A create is offered only for a place whose transport passed its provider
+     * round-trip (task 6): the picker must refuse a create that would fail on
+     * save, and it must do so per place, not per kind.
      */
     @Test
-    fun createInAPlaceIsOfferedOnlyWhenItsRootAdvertisesIt() {
-        val place = NetPlaces.COMRADE
-        publish(place)
-        assertFalse("a place advertises no create yet", DocUri.netCreateAllowed(place))
+    fun createInAPlaceIsOfferedOnlyWhenItsTransportPassed() {
+        val sftp = NetPlaces.COMRADE
+        val nas = smb("ddrxt4")
+        publish(sftp, nas)
+        assertTrue("SFTP passed its round-trip (comrade)", DocUri.netCreateAllowed(sftp))
+        assertFalse("SMB has not run its round-trip yet", DocUri.netCreateAllowed(nas))
         assertFalse("an unpublished place never offers create", DocUri.netCreateAllowed(smb("ddrxt4", id = 200)))
     }
 
@@ -376,21 +379,22 @@ class PickerRulesTest {
 
     /**
      * The picker's New button (§fix round 1): a folder and a file are one rule,
-     * and it is the provider root's create flag — the folder dialog used to
+     * and it is the transport gate's root flag — the folder dialog used to
      * bypass the create gate and `mkdir` on the server.
      *
      * Scope: the **picker** asks this.  The browser's New folder submits its own
-     * job and may write to a place, exactly as before this branch — only the
-     * provider/picker surface is read-only until task 6.
+     * job and may write to a place, exactly as before this branch.
      */
     @Test
     fun aNewEntryIsOfferedOnlyWhereTheRootAdvertisesCreate() {
-        val place = NetPlaces.COMRADE
-        publish(place)
-        assertFalse("a new folder inside a place", DocUri.netCreateAllowed(place))
-        assertFalse("a new file inside a place", DocUri.netCreateAllowed(place))
-        // The rule is the flag's arithmetic, not a picker-local choice, so task 6
-        // flipping the flag flips this guard with it.
+        val sftp = NetPlaces.COMRADE
+        val nas = smb("ddrxt4")
+        publish(sftp, nas)
+        assertTrue("a new folder inside a verified place", DocUri.netCreateAllowed(sftp))
+        assertTrue("a new file inside a verified place", DocUri.netCreateAllowed(sftp))
+        assertFalse("no new entry in an unverified place", DocUri.netCreateAllowed(nas))
+        // The rule is the flag's arithmetic, not a picker-local choice, so a
+        // gate that flips flips this guard with it.
         assertFalse(DocumentOps.rootSupportsCreate(0))
         assertFalse(DocumentOps.rootSupportsCreate(DocumentOps.ROOT_FLAG_LOCAL_ONLY))
         assertTrue(DocumentOps.rootSupportsCreate(DocumentOps.ROOT_FLAG_SUPPORTS_CREATE))

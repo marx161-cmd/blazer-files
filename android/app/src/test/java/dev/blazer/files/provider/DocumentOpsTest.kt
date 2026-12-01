@@ -207,12 +207,20 @@ class DocumentOpsTest {
             for (isDirectory in listOf(false, true)) {
                 for (isRoot in listOf(false, true)) {
                     for (canCreate in listOf(false, true)) {
-                        val flags = DocumentOps.documentFlags(kind, isDirectory, isRoot, canCreate)
-                        assertEquals(
-                            "$kind dir=$isDirectory root=$isRoot create=$canCreate",
-                            0,
-                            flags and DocumentOps.FLAG_SUPPORTS_MOVE_NOT_ADVERTISED,
-                        )
+                        for (netWrites in listOf(false, true)) {
+                            val flags = DocumentOps.documentFlags(
+                                kind,
+                                isDirectory,
+                                isRoot,
+                                canCreate,
+                                netWrites = netWrites,
+                            )
+                            assertEquals(
+                                "$kind dir=$isDirectory root=$isRoot create=$canCreate net=$netWrites",
+                                0,
+                                flags and DocumentOps.FLAG_SUPPORTS_MOVE_NOT_ADVERTISED,
+                            )
+                        }
                     }
                 }
             }
@@ -222,26 +230,25 @@ class DocumentOpsTest {
     @Test
     fun aRootDocumentIsNeverDeletedRenamedOrMoved() {
         // Every published root: the row is a folder you can create in, and
-        // nothing else.  Deleting `termux:` would delete Termux home.
-        for (kind in listOf(
-            DocIds.Kind.LOCAL,
-            DocIds.Kind.SYSTEM_ROOT,
-            DocIds.Kind.SYNTHETIC,
-        )) {
+        // nothing else.  Deleting `termux:` would delete Termux home, and
+        // deleting `net1:` would ask the server to remove its own root.
+        for (kind in DocIds.Kind.values()) {
+            if (kind == DocIds.Kind.SYNTHETIC) continue // `apps:` cannot create
             val flags = DocumentOps.documentFlags(
                 kind = kind,
                 isDirectory = true,
                 isRoot = true,
                 canCreate = true,
+                netWrites = kind == DocIds.Kind.NETWORK,
             )
             assertEquals("$kind root", DocumentOps.FLAG_DIR_SUPPORTS_CREATE, flags)
         }
     }
 
     @Test
-    fun aNetworkDocumentAdvertisesNothingAtAll() {
-        // The core refuses every write, create, delete and rename on a place
-        // before it connects, so a flag would be a promise broken on use.
+    fun aNetworkDocumentAdvertisesNothingUntilItsTransportWasVerified() {
+        // An unverified transport (SMB today) writes nowhere: the flag would be
+        // a promise broken on use.  The default is the closed answer.
         for (isDir in listOf(false, true)) {
             for (isRoot in listOf(false, true)) {
                 assertEquals(
@@ -254,20 +261,72 @@ class DocumentOpsTest {
     }
 
     @Test
+    fun aVerifiedPlaceAdvertisesExactlyWhatTheProviderImplements() {
+        // Task 6: an SFTP place that passed its round-trip serves write, create,
+        // delete and rename, so its rows say so — the same words as a path root.
+        val file = DocumentOps.documentFlags(
+            kind = DocIds.Kind.NETWORK,
+            isDirectory = false,
+            isRoot = false,
+            canCreate = false,
+            netWrites = true,
+        )
+        assertEquals(
+            DocumentOps.FLAG_SUPPORTS_WRITE or DocumentOps.FLAG_SUPPORTS_DELETE or
+                DocumentOps.FLAG_SUPPORTS_RENAME,
+            file,
+        )
+        val dir = DocumentOps.documentFlags(
+            kind = DocIds.Kind.NETWORK,
+            isDirectory = true,
+            isRoot = false,
+            canCreate = true,
+            netWrites = true,
+        )
+        assertEquals(
+            DocumentOps.FLAG_DIR_SUPPORTS_CREATE or DocumentOps.FLAG_SUPPORTS_DELETE or
+                DocumentOps.FLAG_SUPPORTS_RENAME,
+            dir,
+        )
+        // The place's own root document is never deleted or renamed (that would
+        // ask the server to remove the folder the root stands for), exactly as
+        // for a path root.
+        assertEquals(
+            DocumentOps.FLAG_DIR_SUPPORTS_CREATE,
+            DocumentOps.documentFlags(
+                kind = DocIds.Kind.NETWORK,
+                isDirectory = true,
+                isRoot = true,
+                canCreate = true,
+                netWrites = true,
+            ),
+        )
+        // Never `FLAG_SUPPORTS_MOVE`: a cross-root move is still refused.
+        assertEquals(0, file and DocumentOps.FLAG_SUPPORTS_MOVE_NOT_ADVERTISED)
+    }
+
+    @Test
     fun onlyAPathBackedDirectoryTakesChildren() {
         assertTrue(DocumentOps.canCreateIn(DocIds.Kind.LOCAL, hasPath = true))
         assertTrue(DocumentOps.canCreateIn(DocIds.Kind.SYSTEM_ROOT, hasPath = true))
         assertTrue("a package folder is a real directory", DocumentOps.canCreateIn(DocIds.Kind.SYNTHETIC, hasPath = true))
         // `apps:` itself lists packages; it is not a folder to create in.
         assertFalse(DocumentOps.canCreateIn(DocIds.Kind.SYNTHETIC, hasPath = false))
+        // A place takes children only when its transport passed its round-trip.
         assertFalse(DocumentOps.canCreateIn(DocIds.Kind.NETWORK, hasPath = true))
+        assertTrue(DocumentOps.canCreateIn(DocIds.Kind.NETWORK, hasPath = true, netWrites = true))
     }
 
     @Test
     fun aRootRowKeepsLocalOnlyAndAdvertisesCreate() {
-        // Root.FLAG_LOCAL_ONLY 1<<2, Root.FLAG_SUPPORTS_CREATE 1<<3.
-        assertEquals(0x00000004, DocumentOps.ROOT_FLAG_LOCAL_ONLY)
-        assertEquals(0x00000008, DocumentOps.ROOT_FLAG_SUPPORTS_CREATE)
+        // `DocumentsContract.Root` numbers its flags from 1<<0 (unlike
+        // `Document`'s 1<<1..): Root.FLAG_SUPPORTS_CREATE = 1, and
+        // Root.FLAG_LOCAL_ONLY = 2.  The previous pair here (4, 8) are
+        // Root.FLAG_SUPPORTS_RECENTS and Root.FLAG_SUPPORTS_SEARCH, operations
+        // this provider does not implement, so every root advertised two things
+        // it cannot serve and no create at all.
+        assertEquals(0x00000001, DocumentOps.ROOT_FLAG_SUPPORTS_CREATE)
+        assertEquals(0x00000002, DocumentOps.ROOT_FLAG_LOCAL_ONLY)
         for (kind in listOf(DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT)) {
             assertEquals(
                 "$kind root",
@@ -289,19 +348,25 @@ class DocumentOpsTest {
                 DocumentOps.ROOT_FLAG_SUPPORTS_CREATE == 0,
         )
         // A place is published, and it is not local: its documents are on
-        // another machine, and it promises no write either.
+        // another machine.  With no transport verified it promises no write
+        // either; with one verified it advertises create inside the root.
         assertEquals(
-            "a network root claims nothing",
+            "an unverified network root claims nothing",
             0,
             DocumentOps.rootFlags(DocIds.Kind.NETWORK),
         )
+        assertEquals(
+            "a verified network root offers create (and still not LOCAL_ONLY)",
+            DocumentOps.ROOT_FLAG_SUPPORTS_CREATE,
+            DocumentOps.rootFlags(DocIds.Kind.NETWORK, netWrites = true),
+        )
         assertTrue(
             "no LOCAL_ONLY for a place",
-            DocumentOps.rootFlags(DocIds.Kind.NETWORK) and
+            DocumentOps.rootFlags(DocIds.Kind.NETWORK, netWrites = true) and
                 DocumentOps.ROOT_FLAG_LOCAL_ONLY == 0,
         )
         assertTrue(
-            "no create bit for a place",
+            "no create bit for an unverified place",
             DocumentOps.rootFlags(DocIds.Kind.NETWORK) and
                 DocumentOps.ROOT_FLAG_SUPPORTS_CREATE == 0,
         )
@@ -440,31 +505,35 @@ class DocumentOpsTest {
     }
 
     @Test
-    fun onlyNetworkRootsArePublishedWithoutAWriteFlag() {
+    fun onlyNetworkRootsFollowTheTransportGate() {
         publish(NetPlaces.COMRADE)
         val published = DocIds.publishedRoots()
         // The six fixed roots first, the place last (see DocIdsTest).
         assertEquals(DocIds.netRootId(NetPlaces.PLACE_COMRADE), published.last().id)
         for (root in published) {
-            val flags = DocumentOps.rootFlags(root.kind)
             if (root.kind == DocIds.Kind.NETWORK) {
-                // Not local (the documents are on another machine) and no
-                // create: a place advertises nothing at all.
-                assertEquals("a place advertises no flags", 0, flags)
+                // comrade is SFTP and has a verified write path, so the row
+                // says "create inside me" — and still never "local".
+                val flags = DocumentOps.rootFlags(root.kind, netWrites = true)
+                assertEquals(
+                    "a verified place offers create",
+                    DocumentOps.ROOT_FLAG_SUPPORTS_CREATE,
+                    flags,
+                )
                 assertEquals(
                     "a place is not local",
                     0,
                     flags and DocumentOps.ROOT_FLAG_LOCAL_ONLY,
                 )
-                assertEquals(
-                    "a place promises no create",
-                    0,
-                    flags and DocumentOps.ROOT_FLAG_SUPPORTS_CREATE,
-                )
             } else if (root.kind != DocIds.Kind.SYNTHETIC) {
+                val flags = DocumentOps.rootFlags(root.kind)
                 assertTrue(
                     "${root.id} can create inside the root",
                     flags and DocumentOps.ROOT_FLAG_SUPPORTS_CREATE != 0,
+                )
+                assertTrue(
+                    "${root.id} is local",
+                    flags and DocumentOps.ROOT_FLAG_LOCAL_ONLY != 0,
                 )
             }
         }

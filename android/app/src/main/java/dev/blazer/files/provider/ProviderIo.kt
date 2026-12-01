@@ -12,6 +12,7 @@ import android.util.Log
 import dev.blazer.files.NativeBridge
 import dev.blazer.files.logic.NetIdentity
 import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.PlaceStore
 import dev.blazer.files.ui.RootSupport
 import dev.blazer.files.wire.ListingModel
 import dev.blazer.files.wire.PropertiesRecord
@@ -90,6 +91,20 @@ object ProviderIo {
     private val netRegistrations = ConcurrentHashMap<Int, NetRegistration>()
 
     /**
+     * The one lock around this provider's native place table: [ensureNetPlace]
+     * inserts a place (its spec, identity and **secret**) and [forgetNet]
+     * removes one.
+     *
+     * Serialised *and* re-checked under the lock, so a caller that read a
+     * removed place's secret just before the removal cannot put it back
+     * afterwards (the insert would otherwise land after the clear, and the
+     * password would outlive the place until the provider process dies).  This
+     * is the provider's own lock; the pane's `NetSession.placeLock` guards its
+     * own context and its own table.
+     */
+    private val netLock = Any()
+
+    /**
      * Remember the provider's application context.  Cheap and idempotent: the
      * native context and the daemon extraction happen on first use, never in
      * `onCreate` (the system creates the provider for a mere `queryRoots`).
@@ -129,25 +144,51 @@ object ProviderIo {
             return IoResult(null, t.message ?: "provider IO is not available")
         }
         val wanted = NetRegistration(spec, secret != null)
-        if (secret == null && netRegistrations[place.id] == wanted) return IoResult(Unit, null)
-        val identity = NetIdentity.resolve(place.host(0), sshConfig()).identityFile
-        val knownHosts = NetIdentity.knownHosts(app.filesDir.absolutePath)
-        val rc = try {
-            NativeBridge.nativeNetPlaceSet(
-                ctx,
-                place.id,
-                spec.toByteArray(Charsets.UTF_8),
-                identity.toByteArray(Charsets.UTF_8),
-                knownHosts.toByteArray(Charsets.UTF_8),
-                secret?.toByteArray(Charsets.UTF_8),
-            )
-        } catch (t: Throwable) {
-            return IoResult(null, t.message ?: "the network place could not be registered")
+        // The one lock with [forgetNet]: inside it, and after re-reading the
+        // store, a place removed while this caller was reading its secret is
+        // never inserted again.
+        synchronized(netLock) {
+            if (secret == null && netRegistrations[place.id] == wanted) return IoResult(Unit, null)
+            if (!stillStored(app, place.id)) {
+                return IoResult(null, "the place was removed")
+            }
+            val identity = NetIdentity.resolve(place.host(0), sshConfig()).identityFile
+            val knownHosts = NetIdentity.knownHosts(app.filesDir.absolutePath)
+            val rc = try {
+                NativeBridge.nativeNetPlaceSet(
+                    ctx,
+                    place.id,
+                    spec.toByteArray(Charsets.UTF_8),
+                    identity.toByteArray(Charsets.UTF_8),
+                    knownHosts.toByteArray(Charsets.UTF_8),
+                    secret?.toByteArray(Charsets.UTF_8),
+                )
+            } catch (t: Throwable) {
+                return IoResult(null, t.message ?: "the network place could not be registered")
+            }
+            if (rc != 0) return IoResult(null, lastErrorText())
+            netRegistrations[place.id] = wanted
+            return IoResult(Unit, null)
         }
-        if (rc != 0) return IoResult(null, lastErrorText())
-        netRegistrations[place.id] = wanted
-        return IoResult(Unit, null)
     }
+
+    /**
+     * True when [id] is still one of the places the store publishes (comrade
+     * and the owner's stored places).
+     *
+     * Read under [netLock], just before an insert: the store is the authority
+     * on "this place exists", and it is updated before `NetSession.forget`
+     * clears the tables, so a removal that happened while the caller was busy
+     * is visible here and the secret is not re-inserted.  Cheap — a
+     * `SharedPreferences` read and a handful of lines.
+     *
+     * A store that cannot be read answers **true**: the check exists to stop a
+     * *re-insert after a removal*, and refusing every registration on a
+     * preference read failure would make every place unreadable for a reason
+     * that has nothing to do with the place.
+     */
+    private fun stillStored(app: Context, id: Int): Boolean =
+        runCatching { PlaceStore.places(app).any { it.id == id } }.getOrDefault(true)
 
     /**
      * Drop [id] from this provider's own native place table and from the
@@ -157,14 +198,17 @@ object ProviderIo {
      * Safe before the context exists (nothing was registered then) and cheap
      * otherwise: two table removals, like the pane's `NetSession.forget`.  Both
      * slots the pane uses are cleared — the place's own id and the fallback
-     * probe slot (`1000 + id`).
+     * probe slot (`1000 + id`).  Under [netLock], the one lock
+     * [ensureNetPlace] inserts under.
      */
     fun forgetNet(id: Int) {
-        netRegistrations.remove(id)
-        val ctx = handle
-        if (ctx == 0L) return
-        NativeBridge.nativeNetPlaceClear(ctx, id)
-        NativeBridge.nativeNetPlaceClear(ctx, 1000 + id)
+        synchronized(netLock) {
+            netRegistrations.remove(id)
+            val ctx = handle
+            if (ctx == 0L) return
+            NativeBridge.nativeNetPlaceClear(ctx, id)
+            NativeBridge.nativeNetPlaceClear(ctx, 1000 + id)
+        }
     }
 
     /**
@@ -232,6 +276,27 @@ object ProviderIo {
             return IoResult(null, "the properties record could not be decoded")
         }
         return IoResult(record, null)
+    }
+
+    /**
+     * Make this provider's session for [location]'s transport live before a
+     * **change** (task 6).
+     *
+     * Why: `fs-net` retries an idempotent call (`stat`, `list`, `open_read`) once
+     * when it finds the cached session dead — it drops it and reconnects — but it
+     * deliberately does not retry `open_write`/`mkdir`/`remove`/`rename` (the
+     * change may already have landed).  A place whose SFTP session went away
+     * while idle (Tailscale SSH ends an idle connection; observed on comrade)
+     * therefore made the *first* create/rename/delete after the idle period fail
+     * once with "session closed", although a second attempt always worked.
+     *
+     * One `stat` here is that retrying call: the session is replaced before the
+     * change is attempted.  The answer is deliberately ignored — for a create
+     * this stats the new name, which does not exist yet, and `NotFound` proves
+     * the transport is alive just as well as a hit does.
+     */
+    fun warm(location: ByteArray) {
+        stat(location)
     }
 
     // ------------------------------------------------------- reading / writing

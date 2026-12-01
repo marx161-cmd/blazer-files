@@ -376,28 +376,33 @@ fn create_rename_and_remove_work_through_the_daemon() {
 // Refusals
 
 #[test]
-fn every_op_is_refused_on_a_network_place_before_connecting() {
-    // The place host does not exist (`.invalid`), so a connection attempt would
-    // show up as a timeout/connection error, not a typed NotSupported.
+fn every_op_reaches_a_network_place_now() {
+    // Task 6: create, delete and rename on a place are served by this core; the
+    // per-transport gate lives in the app (`NetworkWrites`) and the provider
+    // asks it before every change.  Loopback port 1 refuses at once, so each op
+    // comes back as a connection failure instead of the typed pre-connect
+    // `NotSupported` — which is the proof this layer no longer decides.
     let ctx = blazer_ctx_new(1);
-    let loc = net("sftp://comrade@example.invalid:22", b"/home/comrade/x.txt");
-    let other = net("sftp://comrade@example.invalid:22", b"/home/comrade/y.txt");
+    let loc = net("sftp://comrade@127.0.0.1:1", b"/home/comrade/x.txt");
+    let other = net("sftp://comrade@127.0.0.1:1", b"/home/comrade/y.txt");
     for kind in [FS_OP_MKDIR, FS_OP_CREATE_FILE, FS_OP_REMOVE] {
-        assert_eq!(
-            op(ctx, kind, &loc, None, 0),
+        let rc = op(ctx, kind, &loc, None, 0);
+        assert!(rc < 0, "op {kind} must fail on a refused connection");
+        assert_ne!(
+            rc,
             negative(FsErrorKind::NotSupported),
-            "op {kind}: {}",
+            "op {kind}: the core no longer decides: {}",
             error_text()
         );
     }
-    assert_eq!(
-        op(ctx, FS_OP_RENAME, &loc, Some(&other), 0),
-        negative(FsErrorKind::NotSupported),
-        "{}",
-        error_text()
-    );
+    let rc = op(ctx, FS_OP_RENAME, &loc, Some(&other), 0);
+    assert!(rc < 0);
+    assert_ne!(rc, negative(FsErrorKind::NotSupported), "{}", error_text());
     let text = error_text().to_lowercase();
-    assert!(text.contains("network"), "the refusal should say why: {text}");
+    assert!(
+        !text.contains("never run against a server"),
+        "the old refusal must be gone: {text}"
+    );
     blazer_ctx_free(ctx);
 }
 

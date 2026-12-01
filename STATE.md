@@ -4,8 +4,10 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to
-`main` and installed; branch deleted). Before that:
+Last updated: 2026-12-01 02:05 by OpenCode (network places task 6: per-transport
+write gate, SFTP round-trip verified, SMB read-only; build installed). Before
+that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
+and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
 
 ## Documents-provider track (phases 1-3c) — read the ledger first
@@ -143,6 +145,45 @@ plan `docs/superpowers/plans/2026-11-30-pane-clipboard.md`, ledger and reports i
   review triage. Merged to `main` at `8e46132` (fast-forward); a final one-liner
   gave the rename confirmation its own label instead of the red "Delete".
 
+**Network places — branch `network-places`, tasks 1-6 done (task 6 = writes).**
+Plan `docs/superpowers/plans/2026-11-30-network-places.md`, ledger
+`.superpowers/sdd/2026-11-30-network-places/progress.md`. The branch is NOT merged;
+the controller merges after the whole-branch verification.
+
+- Places (SFTP + SMB) with stable ids and a per-place secret, a transport layer
+  (SFTP `none` auth, SMB domain, app-owned `known_hosts` under the app files
+  dir), one provider root per place (`net<id>`, docIds relative to the place's
+  provider root), picker picks/trees, and the add/edit dialog + pane B at
+  `comrade:/home/comrade`.
+- **Writes are gated per transport** (`logic/NetworkWrites.kt`): a place is
+  writable only after its own live provider round-trip passed. The gate is the
+  single source for the provider's root create flag, its document flags, the
+  picker's create guard and the provider's own refusal, so an unverified place is
+  read-only even through an old grant.
+- **SFTP is verified** (2026-12-01 01:55-02:02, comrade): a third-party caller with
+  a tree grant created a file, wrote 17 B, read them back byte-exact, renamed,
+  created a folder, moved the file into it, read it again and deleted both — plus
+  the picker's own Save flow created a file on comrade. Server-side listing on
+  comrade matched every step. **SMB stays read-only**: its share needs the
+  operator's `blazer` password, which must be entered on the phone; the gate flag
+  is `false` and will stay so until that round-trip runs.
+- Found and fixed on the way: `DocumentsContract.Root` numbers its flags from
+  1<<0, so the old `ROOT_FLAG_LOCAL_ONLY = 4` / `ROOT_FLAG_SUPPORTS_CREATE = 8`
+  were *SupportsRecents* / *SupportsSearch* — every root advertised two
+  unimplemented operations and no create. Now 2 / 1. Also: a place's first
+  change after an idle period failed once with "session closed" (fs-net does not
+  retry non-idempotent calls); the provider revives the session with one stat
+  before a change (`ProviderIo.warm`).
+- **INTERNET permission fact:** `android.permission.INTERNET` is declared in the
+  manifest (added by the provider-roots task `e5d8eda`), and it is *required*:
+  without it netd refuses the DNS lookup of a place host, so a network place
+  cannot even be listed. The provider serves the place in its own process, so the
+  permission must stay in both flavours.
+- Installed after task 6: `0.2-system`, versionCode 3600, lastUpdateTime
+  2026-12-01 01:55:11, md5 `249fe1988ae9655d2e3a35871e6145e1`, 19,247,901 B.
+  Suites at that commit: rust workspace 367/42 bins, rust-jni 57, gradle
+  271/flavour.
+
 ## Next steps
 
 0. Provider phase and the pane clipboard are **done** (summaries above). Work
@@ -151,7 +192,12 @@ plan `docs/superpowers/plans/2026-11-30-pane-clipboard.md`, ledger and reports i
    a. ~~Pane New / Paste~~ **shipped 2026-11-30 20:06** (summary above).
    b. **Network roots** (plan phase 4): `fs-net` SSH "none" auth + app-owned
       `known_hosts`, then publish `comrade` as a provider root and allow writes
-      only after a live SFTP `write_at` round-trip.
+      only after a live SFTP `write_at` round-trip. **Tasks 1-6 done on
+      `network-places`** (see the summary above): SFTP writes verified, SMB
+      intentionally read-only until the operator enters the share password on the
+      phone and its round-trip is run. Open: merge the branch after the
+      whole-branch verification; an SMB place now has a create-less root row, so
+      the picker's New is refused there.
    c. **Restyle verification** — nobody has recorded how the installed build
       looks or behaves (wallpaper show-through, blur, holo overlay, icons).
 2. Everyday use: the operator uses the pane daily. Record any restyle or

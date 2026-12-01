@@ -1,6 +1,7 @@
 package dev.blazer.files.provider
 
 import dev.blazer.files.host.HostRegistry
+import dev.blazer.files.logic.NetworkWrites
 import dev.blazer.files.logic.PathRules
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.Proto
@@ -248,13 +249,15 @@ object DocUri {
 
     /**
      * True when a create inside [place] will not fail on save: only when the
-     * place's published root advertises `Root.FLAG_SUPPORTS_CREATE`, which it
-     * does not until the write path has run against a server (task 6).
+     * transport's provider round-trip has passed (`NetworkWrites.allows`), which
+     * is the same answer the published root row's `Root.FLAG_SUPPORTS_CREATE`
+     * comes from.  Task 4 minor (f): this used to be a per-kind rule, so a
+     * verified SFTP place and an unverified SMB one got the same answer.
      */
     fun netCreateAllowed(place: Place): Boolean {
         if (netRootRow(place) == null) return false
         if (DocIds.root(DocIds.netRootId(place.id)) == null) return false
-        return DocumentOps.netRootSupportsCreate()
+        return DocumentOps.netRootSupportsCreate(NetworkWrites.allows(place))
     }
 
     /**

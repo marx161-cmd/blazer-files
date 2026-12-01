@@ -486,18 +486,27 @@ fn closing_a_write_handle_twice_is_a_typed_error() {
 }
 
 #[test]
-fn a_write_open_on_a_network_place_is_refused_before_connecting() {
-    // Review 3a F1: `fs-net`'s `write_at` has never been executed against a
-    // server, so a writable fd must never route there yet.  The refusal happens
-    // before the registry resolves the place, so no connection is attempted
-    // (the host has no such host, and the address is `.invalid` on purpose).
+fn a_write_open_on_a_network_place_reaches_the_transport_now() {
+    // Task 6: the per-transport write gate lives in the app (`NetworkWrites`),
+    // not here, so this layer must *try* the place.  The loopback port 1 refuses
+    // at once, so the outcome is a connection failure — the proof that the old
+    // blanket `NotSupported` ("the positional write path has never run against a
+    // server") is gone — and never a timeout.
     let ctx = blazer_ctx_new(1);
-    let loc = net("sftp://comrade@example.invalid:22", b"/home/comrade/x.txt");
+    let loc = net("sftp://comrade@127.0.0.1:1", b"/home/comrade/x.txt");
     let handle = open(ctx, &loc, DOC_MODE_WRITE);
-    assert_eq!(handle, negative(FsErrorKind::NotSupported), "{}", error_text());
+    assert!(handle < 0, "a refused connection is an error");
+    assert_ne!(
+        handle,
+        negative(FsErrorKind::NotSupported),
+        "the core no longer decides: {}",
+        error_text()
+    );
     let text = error_text().to_lowercase();
-    assert!(text.contains("network"), "the message should say why: {text}");
-    assert!(text.contains("write"), "the message should name the operation: {text}");
+    assert!(
+        !text.contains("never run against a server"),
+        "the old pre-connect refusal must be gone: {text}"
+    );
     blazer_ctx_free(ctx);
 }
 

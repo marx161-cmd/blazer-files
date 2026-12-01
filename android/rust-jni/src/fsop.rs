@@ -15,11 +15,11 @@
 //!
 //! Refusals, all typed:
 //!
-//! - a network place (`Sftp`/`Smb`), before the registry resolves it, so a
-//!   refusal never opens a connection (the same rule as `doc.rs`, review 3a
-//!   F1);
-//! - anything that is not the local filesystem or the root daemon (an archive
-//!   is read-only, a host tree is somebody else's provider);
+//! - anything this core cannot serve (an archive is read-only, a host tree is
+//!   somebody else's provider).  A network place is served: the per-transport
+//!   write gate lives in the app (`NetworkWrites`), not here (task 6 of the
+//!   network-roots plan) — the provider asks it before every change, and its
+//!   flags say the same thing;
 //! - a rename between two roots or two backend instances: that is a copy plus
 //!   a delete, a job engine task, not a provider call (`CrossDevice`);
 //! - a rename onto an existing name (`Exists`, never replace): a move that
@@ -158,16 +158,20 @@ fn create_file(
 }
 
 /// Which roots these operations are enabled for.  Fails closed.
+///
+/// A network place is **not** refused here any more (task 6 of the
+/// network-roots plan): the per-transport gate lives in the app
+/// (`NetworkWrites`), the provider asks it before every change, and the
+/// published flags say the same thing.  A second table in the core would be a
+/// second source of truth, and a transport the app enabled would fail here on
+/// first use.  Everything this core cannot serve — an archive, a host tree
+/// someone else's provider owns — still fails closed.
 fn check_backend(root: &RootSpec) -> Result<(), FsError> {
     match root {
-        RootSpec::Local | RootSpec::Root => Ok(()),
-        RootSpec::Sftp { .. } | RootSpec::Smb { .. } => Err(FsError::with_message(
-            FsErrorKind::NotSupported,
-            "create, delete and rename on a network place are not enabled yet: the write path has never run against a server",
-        )),
+        RootSpec::Local | RootSpec::Root | RootSpec::Sftp { .. } | RootSpec::Smb { .. } => Ok(()),
         _ => Err(FsError::with_message(
             FsErrorKind::NotSupported,
-            "create, delete and rename are only enabled for local storage and the root daemon yet",
+            "create, delete and rename are only enabled for local storage, the root daemon and network places yet",
         )),
     }
 }

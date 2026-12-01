@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fs_backend::{Backend, CancelToken, Create, OpCtx, ReadHandle, WriteHandle, WriteOpts};
-use fs_types::{BPath, FsError, FsErrorKind, Location, RootSpec};
+use fs_types::{BPath, FsError, FsErrorKind, Location};
 
 use crate::ctx::Ctx;
 
@@ -155,23 +155,14 @@ impl DocHandle {
     /// handoff because it is about to truncate; nothing can observe the old size
     /// in between (the fd is not handed out until then).
     pub fn open(ctx: &Arc<Ctx>, location: &Location, mode: DocMode) -> Result<DocHandle, FsError> {
-        // Review 3a F1 is a condition on this layer: fs-net's `write_at` has
-        // never been executed against a server, so a writable fd must not route
-        // to a network place yet.  Refuse here, before the registry resolves
-        // (and connects to) the place.
-        if mode.write {
-            match location.root {
-                RootSpec::Sftp { .. } | RootSpec::Smb { .. } => {
-                    return Err(FsError::with_message(
-                        FsErrorKind::NotSupported,
-                        "writing to a network place is not enabled yet: the positional write path has never run against a server",
-                    )
-                    .path(location.path.clone()))
-                }
-                _ => {}
-            }
-        }
-
+        // No transport refusal here (task 6 of the network-roots plan).
+        // `fs-net`'s `write_at` is now enabled per transport by the *app*:
+        // `NetworkWrites` says which place may be written through, the provider
+        // asks it before it opens a write mode, and the published flags say the
+        // same thing.  A second copy of that table in the core would be a second
+        // source of truth, and a transport enabled in the app but not here would
+        // fail on first use; the core simply serves the backend the location
+        // names.
         let (backend, path) = ctx.registry.resolve(location)?;
         let path = path.clone();
         let cancel = CancelToken::new();

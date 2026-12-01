@@ -8,6 +8,7 @@ import android.provider.DocumentsContract.Document
 import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
 import android.webkit.MimeTypeMap
+import dev.blazer.files.logic.NetworkWrites
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceStore
@@ -39,9 +40,14 @@ import java.util.Locale
  * writable root advertises `Root.FLAG_SUPPORTS_CREATE`, and a document is
  * deleted, renamed or moved only when that operation can actually be served.
  * Removal is single-node (a non-empty folder is refused, never walked) and a
- * move never crosses roots (that is a copy, a job-engine task).  A network
- * place advertises no flags at all and every write on it is refused by the
- * core before it connects (task 6 enables the write path).
+ * move never crosses roots (that is a copy, a job-engine task).
+ *
+ * Network places (task 6): a place is writable only when its **own** transport
+ * has passed a live provider round-trip (`NetworkWrites`).  That one answer
+ * decides the place's root flag, its documents' flags and the provider's own
+ * refusal of a write/create/delete/rename/move, so a caller holding an older
+ * grant hears the same rule as the flags.  SFTP is verified; SMB is read-only
+ * until its round-trip runs.
  *
  * A docId is decoded by [DocIds] and anything outside the published roots fails
  * with `FileNotFoundException`, so the default `DocumentsProvider` behaviour
@@ -86,12 +92,26 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             row.add(Root.COLUMN_ROOT_ID, docId)
             row.add(Root.COLUMN_DOCUMENT_ID, docId)
             row.add(Root.COLUMN_TITLE, root.title)
-            // Local files only; create inside the root is advertised where it
-            // is implemented (the `apps:` root lists packages, and a network
-            // place is read-only, so neither advertises it).
-            row.add(Root.COLUMN_FLAGS, DocumentOps.rootFlags(root.kind))
+            // Local files only, and create inside the root only where it is
+            // implemented (the `apps:` root lists packages).  A network place
+            // answers from its own transport through [rootFlagsOf].
+            row.add(Root.COLUMN_FLAGS, rootFlagsOf(root))
         }
         return cursor
+    }
+
+    /**
+     * The flags of one published root row: the six fixed roots by kind, and a
+     * place from **its own** transport gate (`NetworkWrites.allows(place)`), so
+     * two places of different protocols get two different answers.
+     *
+     * A place this provider has not read from the store fails closed rather than
+     * claiming create for something it cannot serve.
+     */
+    private fun rootFlagsOf(root: DocIds.Root): Int {
+        if (root.kind != DocIds.Kind.NETWORK) return DocumentOps.rootFlags(root.kind)
+        val place = netPlaces[root.id] ?: return DocumentOps.rootFlags(root.kind, netWrites = false)
+        return DocumentOps.rootFlags(root.kind, netWrites = NetworkWrites.allows(place))
     }
 
     /**
@@ -315,7 +335,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
                 openCore(doc, rootLocation(doc), open)
             }
             DocIds.Kind.SYSTEM_ROOT -> openCore(doc, rootLocation(doc), open)
-            DocIds.Kind.NETWORK -> openCore(doc, netLocation(doc), open)
+            DocIds.Kind.NETWORK -> openCore(doc, netLocation(doc, write = open.write), open)
         }
     }
 
@@ -410,10 +430,12 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         }
         val directory = mimeType == Document.MIME_TYPE_DIR
         return when (kindOf(parent)) {
-            // A place is read-only until the write path has run against a
-            // server (task 6); the core refuses before it connects, and the
-            // refusal is reported as "not supported", not as "not found".
-            DocIds.Kind.NETWORK -> createThrough(parent, displayName, directory) { netLocation(it) }
+            // A place answers from its own transport gate: an SFTP place whose
+            // round-trip passed takes a create, an SMB place that has not is
+            // refused here (`netLocation(..., write = true)`), before the core.
+            DocIds.Kind.NETWORK -> createThrough(parent, displayName, directory) {
+                netLocation(it, write = true)
+            }
             // `apps:` itself lists packages; it is not a folder to create in,
             // even though its children (packages) are.
             DocIds.Kind.SYNTHETIC -> {
@@ -498,7 +520,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         val doc = published(documentId)
         DocumentOps.rootProblem(doc, "deleted")?.let { throw UnsupportedOperationException(it) }
         when (kindOf(doc)) {
-            DocIds.Kind.NETWORK -> deleteThrough(doc, netLocation(doc))
+            DocIds.Kind.NETWORK -> deleteThrough(doc, netLocation(doc, write = true))
             DocIds.Kind.LOCAL -> deleteLocal(doc)
             DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> deleteThrough(doc, rootLocation(doc))
         }
@@ -559,7 +581,10 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         val target = DocumentOps.withName(source, displayName)
             ?: throw FileNotFoundException("cannot address '$displayName'")
         return when (kindOf(source)) {
-            DocIds.Kind.NETWORK -> moveThrough(source, target) { netLocation(it) }
+            // A rename inside a place is a change on the server, so the
+            // transport gate is asked here too (a target of a place is always
+            // in the same place: `withName` keeps the `net<id>` root).
+            DocIds.Kind.NETWORK -> moveThrough(source, target) { netLocation(it, write = true) }
             DocIds.Kind.LOCAL -> moveLocal(source, target)
             DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC ->
                 moveThrough(source, target) { rootLocation(it) }
@@ -601,7 +626,10 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             )
         if (target.rel.contentEquals(source.rel)) return sourceDocumentId
         return when (kindOf(source)) {
-            DocIds.Kind.NETWORK -> moveThrough(source, target) { netLocation(it) }
+            // A move inside a place changes the server, so the transport gate is
+            // asked here too.  Both documents are in the same place: a
+            // cross-root move was refused above.
+            DocIds.Kind.NETWORK -> moveThrough(source, target) { netLocation(it, write = true) }
             DocIds.Kind.LOCAL -> moveLocal(source, target)
             DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC ->
                 moveThrough(source, target) { rootLocation(it) }
@@ -798,23 +826,61 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      * by root spec, so a location and its registration must name the same host:
      * a place that only answers on the second address lists here as failing
      * rather than silently listing something else.
+     *
+     * [write] is true for every call that will change the document (a write
+     * mode, create, delete, rename, move): the transport gate is checked first,
+     * so a caller that kept a grant from before the gate closed — or that
+     * ignores the flags — is refused here instead of being allowed to write
+     * through a transport whose round-trip has not passed.
      */
-    private fun netLocation(doc: DocIds.Doc): ByteArray {
+    private fun netLocation(doc: DocIds.Doc, write: Boolean = false): ByteArray {
+        val place = netPlace(doc)
+        if (write) requireNetWrites(place)
         val app = context ?: throw FileNotFoundException("the provider was not initialised")
-        val place = netPlaces[doc.rootId]
-            ?: throw FileNotFoundException("root not published: ${doc.rootId}")
         val ensured = ProviderIo.ensureNetPlace(place, place.spec(0), PlaceStore.secret(app, place.id))
         if (ensured.value == null) {
             throw FileNotFoundException("the place is not available: ${place.label}${ensured.reason}")
         }
-        return DocumentOps.netLocationOf(place, doc.rel)
+        val location = DocumentOps.netLocationOf(place, doc.rel)
+        // A change must not be the call that discovers a dead session: `fs-net`
+        // retries an idempotent stat and not a write, so revive the session here
+        // (ProviderIo.warm's doc comment has the device finding).
+        if (write) ProviderIo.warm(location)
+        return location
+    }
+
+    /** The place a network document belongs to, or "not published". */
+    private fun netPlace(doc: DocIds.Doc): Place =
+        netPlaces[doc.rootId] ?: throw FileNotFoundException("root not published: ${doc.rootId}")
+
+    /** The place a document belongs to, or `null` when it is not a network one. */
+    private fun netPlaceOrNull(doc: DocIds.Doc): Place? =
+        if (DocIds.root(doc.rootId)?.kind == DocIds.Kind.NETWORK) netPlaces[doc.rootId] else null
+
+    /**
+     * Refuse a change on a place whose transport has not passed its provider
+     * round-trip (task 6).
+     *
+     * The published flags already say so, but a document provider's flags are
+     * advice: a caller may hold a persisted grant from before the gate closed,
+     * or simply ignore them.  The refusal is the same class the core used to
+     * raise for every place, so a caller's handling does not change.
+     */
+    private fun requireNetWrites(place: Place) {
+        if (!NetworkWrites.allows(place)) {
+            throw UnsupportedOperationException(
+                "this network place is read-only: its ${place.proto} write path has not passed a provider round-trip"
+            )
+        }
     }
 
     /**
-     * Throw for one refused core operation: a place is read-only until the
-     * write path has run against a server (task 6), which the core reports as
-     * `NotSupported`; everything else is "not found" for the caller.
-     * [doc] picks the session note, so a place never blames the root daemon.
+     * Throw for one refused core operation.  `NotSupported` is the core's "this
+     * backend cannot serve that operation" — a place never answers it any more
+     * (the transport gate refuses first, in [requireNetWrites]), so it reaches
+     * the caller as "not supported" with the same class it always had;
+     * everything else is "not found" for them.  [doc] picks the session note, so
+     * a place never blames the root daemon.
      */
     private fun throwRefused(
         result: ProviderIo.OpResult,
@@ -822,7 +888,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         doc: DocIds.Doc,
     ): Nothing {
         if (result.code == DocumentOps.CORE_NOT_SUPPORTED) {
-            throw UnsupportedOperationException("a network place is read-only")
+            throw UnsupportedOperationException("this operation is not supported for that document")
         }
         throw FileNotFoundException("$message${result.reason}${sessionNote(doc)}")
     }
@@ -993,9 +1059,11 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      * One document row.  [Document.COLUMN_SIZE] is set for files only, and
      * [Document.COLUMN_LAST_MODIFIED] only when the backend knows a time.
      * Flags come from [DocumentOps.documentFlags]: write, create, delete and
-     * rename only where the operation can actually be served, nothing for a
-     * network place, and no `FLAG_SUPPORTS_MOVE` while a cross-root move is
-     * refused.
+     * rename only where the operation can actually be served — for a network
+     * place that is its **own** transport's gate answer
+     * (`NetworkWrites.allows(place)`), so an SFTP place that passed its
+     * round-trip is writable while an SMB place that has not advertises nothing
+     * — and no `FLAG_SUPPORTS_MOVE` while a cross-root move is refused.
      */
     private fun addRow(
         cursor: MatrixCursor,
@@ -1011,6 +1079,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         // Named arguments on purpose: `mtimeMs` and `size` are both `Long?`, and
         // swapping them would compile and silently mis-fill two columns.
         val kind = kindOf(doc)
+        val netWrites = netPlaceOrNull(doc)?.let { NetworkWrites.allows(it) } == true
         val values = documentRowValues(
             documentId = DocIds.encode(doc),
             displayName = displayName,
@@ -1021,7 +1090,12 @@ class BlazerDocumentsProvider : DocumentsProvider() {
                 kind = kind,
                 isDirectory = mime == Document.MIME_TYPE_DIR,
                 isRoot = doc.rel.isEmpty(),
-                canCreate = DocumentOps.canCreateIn(kind, hasPath = doc.pkg != null || kind != DocIds.Kind.SYNTHETIC),
+                canCreate = DocumentOps.canCreateIn(
+                    kind,
+                    hasPath = doc.pkg != null || kind != DocIds.Kind.SYNTHETIC,
+                    netWrites = netWrites,
+                ),
+                netWrites = netWrites,
             ),
         )
         for (value in values) row.add(value)
@@ -1129,7 +1203,7 @@ internal fun documentRowValues(
     documentId, // COLUMN_DOCUMENT_ID
     displayName, // COLUMN_DISPLAY_NAME
     mime, // COLUMN_MIME_TYPE
-    flags, // COLUMN_FLAGS: write only where it can be served; no create yet
+    flags, // COLUMN_FLAGS: only what can actually be served
     mtimeMs, // COLUMN_LAST_MODIFIED (null = unknown)
     size, // COLUMN_SIZE (null for directories / unknown)
 )

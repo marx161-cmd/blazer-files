@@ -60,10 +60,18 @@ internal object DocumentOps {
     const val FLAG_SUPPORTS_RENAME = 0x00000002
     /** `Document.FLAG_DIR_SUPPORTS_CREATE` (a directory that takes new children). */
     const val FLAG_DIR_SUPPORTS_CREATE = 0x00000008
-    /** `Root.FLAG_SUPPORTS_CREATE` (the picker may create inside this root). */
-    const val ROOT_FLAG_SUPPORTS_CREATE = 0x00000008
-    /** `Root.FLAG_LOCAL_ONLY`. */
-    const val ROOT_FLAG_LOCAL_ONLY = 0x00000004
+    /**
+     * `Root.FLAG_SUPPORTS_CREATE` (1 << 0).
+     *
+     * `DocumentsContract.Root` numbers its flags from **1 << 0**, unlike
+     * `Document`'s 1 << 1 up, so this is 1, not the 8 it used to be — that value
+     * (and the old `ROOT_FLAG_LOCAL_ONLY = 4`) are `FLAG_SUPPORTS_SEARCH` and
+     * `FLAG_SUPPORTS_RECENTS`, which this provider does not implement.  Every
+     * root used to advertise two operations it cannot serve and no create.
+     */
+    const val ROOT_FLAG_SUPPORTS_CREATE = 0x00000001
+    /** `Root.FLAG_LOCAL_ONLY` (1 << 1). */
+    const val ROOT_FLAG_LOCAL_ONLY = 0x00000002
 
     /**
      * `Document.FLAG_SUPPORTS_MOVE` (1 << 6).
@@ -212,26 +220,34 @@ internal object DocumentOps {
      * True when a directory of [kind] can take new children.  [hasPath] is
      * false only for the synthetic `apps:` node itself, which names a listing
      * of packages rather than a directory.
+     *
+     * [netWrites] is the transport gate's answer for the place
+     * (`NetworkWrites.allows(place)`), **per place**, never per kind: an SFTP
+     * place that passed its round-trip takes children while an SMB place that
+     * has not takes none.  The default is the closed answer, so a call site that
+     * omits it cannot open a place by accident.
      */
-    fun canCreateIn(kind: DocIds.Kind, hasPath: Boolean): Boolean = when (kind) {
+    fun canCreateIn(kind: DocIds.Kind, hasPath: Boolean, netWrites: Boolean = false): Boolean = when (kind) {
         DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT -> true
         DocIds.Kind.SYNTHETIC -> hasPath
-        DocIds.Kind.NETWORK -> false
+        DocIds.Kind.NETWORK -> netWrites
     }
 
     /**
      * The capability word of one document row.
      *
-     * - a network document advertises nothing: every write, create, delete and
-     *   rename on a place is refused in the core before it connects, so a flag
-     *   would be a promise we break on use;
+     * - a network document advertises nothing until its transport passed its
+     *   provider round-trip (task 6), and then exactly what a path document
+     *   does: write, delete, rename, and create for a folder that takes
+     *   children.  [netWrites] is `NetworkWrites.allows(place)`;
      * - a file advertises write, delete and rename;
      * - a directory advertises delete and rename, plus
      *   [FLAG_DIR_SUPPORTS_CREATE] when [canCreate] says new children can be
      *   created in it;
-     * - a **root** document (`termux:`, `apps:`, `apps:<pkg>`) is never
-     *   deleted or renamed — deleting `termux:` would delete Termux home — so it
-     *   only ever keeps the create flag its directories need.
+     * - a **root** document (`termux:`, `apps:`, `apps:<pkg>`, `net1:`) is never
+     *   deleted or renamed — deleting `termux:` would delete Termux home, and
+     *   deleting `net1:` would ask a server to remove its own root — so it only
+     *   ever keeps the create flag its directories need.
      *
      * Everything advertised here is implemented.  `moveDocument` works only
      * inside one root, and a flag cannot express that, so
@@ -243,8 +259,9 @@ internal object DocumentOps {
         isDirectory: Boolean,
         isRoot: Boolean,
         canCreate: Boolean,
+        netWrites: Boolean = false,
     ): Int {
-        if (kind == DocIds.Kind.NETWORK) return 0
+        if (kind == DocIds.Kind.NETWORK && !netWrites) return 0
         var flags = if (isDirectory) {
             if (canCreate) FLAG_DIR_SUPPORTS_CREATE else 0
         } else {
@@ -264,16 +281,20 @@ internal object DocumentOps {
      * `createDocument` there always fails ("not a folder"), so it must not offer
      * "New file"/"New folder".  Same rule as [canCreateIn], one row up.
      *
+     * A network place answers from its transport ([netWrites] =
+     * `NetworkWrites.allows(place)`): `Root.FLAG_SUPPORTS_CREATE` once its
+     * round-trip passed, nothing at all before that — a create offered there
+     * would fail on save.
+     *
      * `Root.FLAG_LOCAL_ONLY` means the content lives on this device (not in a
      * cloud that syncs it).  A network place must never claim it — its documents
-     * are on another machine — so a place advertises **no** flags at all until
-     * the write path exists (task 6).
+     * are on another machine — so a place's flags never include it.
      */
-    fun rootFlags(kind: DocIds.Kind): Int = when (kind) {
+    fun rootFlags(kind: DocIds.Kind, netWrites: Boolean = false): Int = when (kind) {
         DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT ->
             ROOT_FLAG_LOCAL_ONLY or ROOT_FLAG_SUPPORTS_CREATE
         DocIds.Kind.SYNTHETIC -> ROOT_FLAG_LOCAL_ONLY
-        DocIds.Kind.NETWORK -> 0
+        DocIds.Kind.NETWORK -> if (netWrites) ROOT_FLAG_SUPPORTS_CREATE else 0
     }
 
     /**
@@ -286,15 +307,16 @@ internal object DocumentOps {
     fun rootSupportsCreate(flags: Int): Boolean = flags and ROOT_FLAG_SUPPORTS_CREATE != 0
 
     /**
-     * True when a network root's published flags say "create inside me works".
+     * True when a network root's published flags say "create inside me works",
+     * for the transport gate's answer [netWrites] of **that** place.
      *
      * The picker offers a Create (and a New folder/file) in a place only when
-     * this answers true, so the flag stays the single statement of what the write
-     * path can serve: it is `false` for `rootFlags(NETWORK) = 0` today and turns
-     * true by itself when task 6 advertises create for a transport that passed
-     * its round-trip.
+     * this answers true, and it asks with the place's own answer from
+     * `NetworkWrites.allows(place)` — the same call the provider's root row
+     * makes, so the flag and the guard cannot disagree (task 4 minor (f)).
      */
-    fun netRootSupportsCreate(): Boolean = rootSupportsCreate(rootFlags(DocIds.Kind.NETWORK))
+    fun netRootSupportsCreate(netWrites: Boolean): Boolean =
+        rootSupportsCreate(rootFlags(DocIds.Kind.NETWORK, netWrites))
 
     private const val SLASH: Byte = '/'.code.toByte()
 }

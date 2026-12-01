@@ -94,8 +94,9 @@ class ProviderWriteRulesTest {
             assertEquals("$kind dir", 0, dir and DocumentOps.FLAG_SUPPORTS_WRITE)
         }
 
-        // FS_NET is refused for write modes (review 3a F1), and for create,
-        // delete and rename too, so it must not promise one.
+        // An unverified transport (SMB today) writes nowhere, so it promises
+        // nothing; a place whose round-trip passed (SFTP) serves every
+        // operation, and the gate is what decides (task 6).
         assertEquals(
             0,
             DocumentOps.documentFlags(
@@ -103,6 +104,7 @@ class ProviderWriteRulesTest {
                 isDirectory = false,
                 isRoot = false,
                 canCreate = false,
+                netWrites = false,
             ),
         )
         assertEquals(
@@ -112,8 +114,19 @@ class ProviderWriteRulesTest {
                 isDirectory = true,
                 isRoot = false,
                 canCreate = true,
+                netWrites = false,
             ),
         )
+        val verified = DocumentOps.documentFlags(
+            kind = DocIds.Kind.NETWORK,
+            isDirectory = false,
+            isRoot = false,
+            canCreate = false,
+            netWrites = true,
+        )
+        assertTrue("a verified place's file is writable", verified and DocumentOps.FLAG_SUPPORTS_WRITE != 0)
+        assertTrue("and deletable", verified and DocumentOps.FLAG_SUPPORTS_DELETE != 0)
+        assertTrue("and renamable", verified and DocumentOps.FLAG_SUPPORTS_RENAME != 0)
     }
 
     @Test

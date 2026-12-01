@@ -1,12 +1,14 @@
 package dev.blazer.files.provider
 
 import dev.blazer.files.logic.NetPlaces
-import dev.blazer.files.logic.NetworkWrites
+import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.Proto
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -19,7 +21,7 @@ import org.junit.Test
  * and is the **only** source of the provider's write/create flags and of the
  * picker's create guard, so neither can drift from it.
  */
-class NetworkWritesTest {
+class NetworkGateTest {
 
     @After
     fun clearNetworkRoots() {
@@ -35,20 +37,20 @@ class NetworkWritesTest {
         assertEquals(
             "exactly one verified transport, and it is SFTP",
             listOf(Proto.SFTP),
-            Proto.values().filter { NetworkWrites.verified(it) },
+            Proto.values().filter { NetworkGate.verified(it) },
         )
-        assertFalse("SMB stays read-only until its own round-trip", NetworkWrites.verified(Proto.SMB))
+        assertFalse("SMB stays read-only until its own round-trip", NetworkGate.verified(Proto.SMB))
     }
 
     @Test
     fun theGateAnswersPerPlaceNotPerKind() {
         // Two places are one kind (`NETWORK`) and get two answers: the rule is
         // the transport's, never the kind's (task 4 minor (f)).
-        assertTrue("an SFTP place is writable", NetworkWrites.allows(NetPlaces.COMRADE))
-        assertFalse("an SMB place is not, even though it is a place", NetworkWrites.allows(smb("ddrxt4")))
+        assertTrue("an SFTP place is writable", NetworkGate.allows(NetPlaces.COMRADE))
+        assertFalse("an SMB place is not, even though it is a place", NetworkGate.allows(smb("ddrxt4")))
         // Two SFTP places are both writable, whatever their start folders.
         val other = NetPlaces.COMRADE.copy(id = 101, label = "other", relativePath = "/srv")
-        assertTrue(NetworkWrites.allows(other))
+        assertTrue(NetworkGate.allows(other))
     }
 
     @Test
@@ -57,7 +59,7 @@ class NetworkWritesTest {
         val sftp = NetPlaces.COMRADE
         val nas = smb("ddrxt4")
 
-        val sftpFlags = DocumentOps.rootFlags(DocIds.Kind.NETWORK, netWrites = NetworkWrites.allows(sftp))
+        val sftpFlags = DocumentOps.rootFlags(DocIds.Kind.NETWORK, netWrites = NetworkGate.allows(sftp))
         assertEquals(
             "a verified place offers create inside its root",
             DocumentOps.ROOT_FLAG_SUPPORTS_CREATE,
@@ -66,10 +68,10 @@ class NetworkWritesTest {
         assertEquals(
             "an unverified place promises nothing",
             0,
-            DocumentOps.rootFlags(DocIds.Kind.NETWORK, netWrites = NetworkWrites.allows(nas)),
+            DocumentOps.rootFlags(DocIds.Kind.NETWORK, netWrites = NetworkGate.allows(nas)),
         )
         for (place in listOf(sftp, nas)) {
-            val flags = DocumentOps.rootFlags(DocIds.Kind.NETWORK, NetworkWrites.allows(place))
+            val flags = DocumentOps.rootFlags(DocIds.Kind.NETWORK, NetworkGate.allows(place))
             assertEquals(
                 "${place.label} is on another machine, never local",
                 0,
@@ -91,7 +93,7 @@ class NetworkWritesTest {
             isDirectory = false,
             isRoot = false,
             canCreate = DocumentOps.canCreateIn(DocIds.Kind.NETWORK, hasPath = true, netWrites = true),
-            netWrites = NetworkWrites.allows(sftp),
+            netWrites = NetworkGate.allows(sftp),
         )
         assertEquals(
             DocumentOps.FLAG_SUPPORTS_WRITE or DocumentOps.FLAG_SUPPORTS_DELETE or
@@ -104,7 +106,7 @@ class NetworkWritesTest {
             isDirectory = true,
             isRoot = false,
             canCreate = DocumentOps.canCreateIn(DocIds.Kind.NETWORK, hasPath = true, netWrites = true),
-            netWrites = NetworkWrites.allows(sftp),
+            netWrites = NetworkGate.allows(sftp),
         )
         assertEquals(
             DocumentOps.FLAG_DIR_SUPPORTS_CREATE or DocumentOps.FLAG_SUPPORTS_DELETE or
@@ -123,7 +125,7 @@ class NetworkWritesTest {
                     isDirectory = isDir,
                     isRoot = false,
                     canCreate = DocumentOps.canCreateIn(DocIds.Kind.NETWORK, hasPath = true, netWrites = false),
-                    netWrites = NetworkWrites.allows(nas),
+                    netWrites = NetworkGate.allows(nas),
                 ),
             )
         }
@@ -143,11 +145,48 @@ class NetworkWritesTest {
         for (place in listOf(NetPlaces.COMRADE, smb("ddrxt4"))) {
             assertEquals(
                 DocumentOps.rootSupportsCreate(
-                    DocumentOps.rootFlags(DocIds.Kind.NETWORK, NetworkWrites.allows(place))
+                    DocumentOps.rootFlags(DocIds.Kind.NETWORK, NetworkGate.allows(place))
                 ),
                 DocUri.netCreateAllowed(place),
             )
         }
+    }
+
+    @Test
+    fun onlyAReadVerifiedTransportIsPublished() {
+        // A published root row is a promise that the place can be *read*: another
+        // app's picker will open it and list it.  SMB has never completed a read
+        // against a server (the device place points at TEST-NET-1 and has no
+        // password), so it is not offered at all until it has — the publication
+        // gate (final review, Important 2).  SFTP passed its round-trip on
+        // comrade.
+        assertEquals(
+            "exactly one read-verified transport, and it is SFTP",
+            listOf(Proto.SFTP),
+            Proto.values().filter { NetworkGate.readVerified(it) },
+        )
+        assertFalse(
+            "SMB has not read a byte through the provider",
+            NetworkGate.readVerified(Proto.SMB),
+        )
+
+        val nas = smb("ddrxt4")
+        // The provider's root table and the picker's own rows both come from
+        // `netRootRow`, so one filtered answer covers `queryRoots` and the
+        // picker: an unread place is in neither.
+        assertNull("an unread place has no root row", DocUri.netRootRow(nas))
+        assertEquals(
+            listOf("net1"),
+            DocUri.netRootRows(listOf(NetPlaces.COMRADE, nas)).map { it.id },
+        )
+        assertEquals(setOf(1), DocUri.supportedPlaceIds(listOf(NetPlaces.COMRADE, nas)))
+        // Nothing but the transport decides it: the same place over a verified
+        // transport is published, so enabling SMB is the gate's one line and
+        // nothing else has to be remembered.
+        assertNotNull(
+            "the same share over a verified transport",
+            DocUri.netRootRow(nas.copy(proto = Proto.SFTP)),
+        )
     }
 
     // ---------------------------------------------------------------- helpers

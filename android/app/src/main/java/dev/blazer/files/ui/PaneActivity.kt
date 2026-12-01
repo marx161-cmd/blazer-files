@@ -1036,6 +1036,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 address.setText(
                     NetPlaces.addressForSwitch(address.text.toString(), lastProto, proto)
                 )
+                // The start folder has the old protocol's shape: an absolute
+                // `/home/comrade` is a path on an SFTP server, and read as an
+                // SMB share it would silently become share `home`.  Cleared, not
+                // reinterpreted; the hint (set above) says what is wanted now.
+                start.setText("")
             }
             lastProto = proto
         }

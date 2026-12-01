@@ -197,6 +197,15 @@ object NetPlaces {
         if (dom != null && dom.contains('\\')) {
             return Result.failure(PlaceError(PlaceField.DOMAIN, "A domain cannot contain a backslash"))
         }
+        // The address and the domain field are two spellings of one authority:
+        // `WORKGROUP\alice@nas` with the domain set to `WORKGROUP` would store
+        // the user as `WORKGROUP\alice` and read back `WORKGROUP\WORKGROUP\alice`,
+        // an account that can never authenticate.  One domain, in one field.
+        if (dom != null && address.contains('\\')) {
+            return Result.failure(
+                PlaceError(PlaceField.ADDRESS, "The domain is already set: use user@host here")
+            )
+        }
         val raw = address.trim().removePrefix("sftp://").removePrefix("smb://")
         if (raw.isEmpty()) {
             return Result.failure(PlaceError(PlaceField.ADDRESS, "Enter user@host"))

@@ -142,19 +142,47 @@ form; an SFTP place rejects a domain.
 - Add/edit place uses the ported MaterialFiles fields; the protocol picker selects
   SFTP or SMB.
 
-### Writes
+### Publication and writes
 
-Each transport is enabled only after a live **provider** round-trip (probe app:
-create → write → read → rename → delete through `openFileDescriptor`), because
-pane copies use buffered `write_all`, not the positional `write_at` that has never
-faced a server. A transport that fails its round-trip ships read-only (flags and
-`DocumentOps` refusals) and the finding is ledgered. The current blanket network
-write refusal in `DocHandle::open` is lifted as part of this task.
+Two facts per transport, each proven by its own live **provider** round-trip
+against a real server, and each an allowlist keyed by protocol in
+`logic/NetworkGate.kt`:
+
+- **read — publication.** Before a transport's provider **read** round-trip
+  (open a place folder, list it, read a file back through `content://`) has
+  passed, an **unverified transport is not published at all**: the place has no
+  `net<id>` root, so `queryRoots` does not list it, our picker and every other
+  app's picker are not offered it, and its docIds do not decode. SFTP passed on
+  2026-12-01 (comrade). SMB has not — no SMB read has ever faced a server,
+  because the share needs the operator's `blazer` password typed on the phone —
+  so an SMB place is not published today.
+- **write.** A published place is writable only after the provider write
+  round-trip (probe app: create → write 17 B → read back → rename → delete
+  through `openFileDescriptor`), because pane copies use buffered `write_all`,
+  not the positional `write_at` that had to face a server. The answer decides
+  `Root.FLAG_SUPPORTS_CREATE`, the document flags, the picker's create guard and
+  WRITE grants, and the provider's own refusals. A transport that fails its
+  write round-trip stays read-only (flags and `DocumentOps` refusals) and the
+  finding is ledgered. The old blanket network write refusal in
+  `DocHandle::open` is lifted; the app gate is what refuses.
+
+**Scope.** The gate covers the **provider/picker surface**: what the provider
+advertises to pickers (`queryRoots`, flags, refusals) and what our picker hands
+out (URIs and their grants). The pane's own job engine talks to `fs-net`
+directly and is **not** gated — browsing, copying and deleting inside a place
+from the browser is the owner's own action on his own server.
+
+**The store is the live truth.** The provider re-reads the place store on every
+place document call, never once per process: a place keeps its `net<id>` root
+when edited, so a cached table would serve the old authority, and a removed-then-
+reused id could pair an old authority with a new place's secret.
 
 ## Risks
 
-- SMB never wrote through the provider; if the round-trip fails, SMB is read-only
-  until fixed.
+- SMB has faced no provider round-trip at all yet (read or write): no SMB read
+  has hit a server, so the transport is **not published** until the operator's
+  `blazer` password enables one read round-trip; write is enabled only after
+  that plus the write round-trip.
 - First provider access before any pane connect fails closed on an unknown key.
 - Latency is bounded by fs-net's 5 s connect / 30 s per op; there is no separate
   provider deadline (follow-up).

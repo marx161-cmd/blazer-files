@@ -1,0 +1,96 @@
+package dev.blazer.files.logic
+
+/**
+ * What the **provider** may do through each network transport: publish it, and
+ * write through it (task 6 of the network-roots plan; the read half is the
+ * final review's Important 2).
+ *
+ * A transport is enabled by fact, not by wish.  It is **published** only after a
+ * live provider **read** round-trip (open a place folder, list it, read a file
+ * back byte-exact, through `content://` on the phone), and **written through**
+ * only after its own live provider **write** round-trip — create → write 17 B →
+ * read back → rename → delete, in a scratch folder on a real server — has also
+ * passed.  Two questions with two allowlists, because a transport can be proven
+ * one way and not the other; each is **per protocol**, so a transport that fails
+ * or has not run yet leaves the others exactly as they were.  There is no global
+ * switch that a single finding could turn off for every place at once.
+ *
+ * The default for both is `false`: an allowlist, so a protocol added later (or
+ * dropped from the list after a regression) is unpublished and read-only until
+ * it is listed here, and a call site that forgets to pass an answer gets the
+ * closed one.
+ *
+ * What derives from the **read** gate — nothing else may restate it:
+ * - the provider's root rows (`queryRoots`) and the picker's own place rows,
+ *   both through `DocUri.netRootRow`/`netRootRows`/`supportedPlaceIds`.  An
+ *   unread place therefore has no `net<id>` root at all: its docIds do not
+ *   decode, so no document, tree or create URI of it can be handed out.
+ *
+ * What derives from the **write** gate — nothing else may restate it:
+ * - the provider's root row (`Root.FLAG_SUPPORTS_CREATE`) and its document rows
+ *   (write / create / delete / rename), via `DocumentOps`;
+ * - the picker's create guard, `DocUri.netCreateAllowed(place)`, and the single-
+ *   document/tree grant's WRITE flag;
+ * - the provider's own refusal of a write, create, delete, rename or move on a
+ *   place, so a caller holding an older grant cannot write through a transport
+ *   that has not passed.
+ *
+ * Scope: the **provider/picker** surface (the picker, and other apps through
+ * `content://`).  The browser's own job engine talks to `fs-net` directly and is
+ * the owner's action; it is not gated here.  This file says what the provider
+ * advertises and serves.
+ *
+ * A place carries no secret, so nothing here can reach one: this decides by
+ * [Place.proto] alone.
+ */
+object NetworkGate {
+
+    /**
+     * The transports whose provider **write** round-trip has passed, with the
+     * date it did.
+     *
+     * - **SFTP** — 2026-12-01, comrade (`/home/comrade/netprobe-scratch`):
+     *   create → open `w` → write 17 B → read back byte-exact → rename → delete,
+     *   through a third-party caller's tree grant.
+     * - **SMB** — *not yet*.  Its round-trip needs the operator's `blazer`
+     *   password on the real share, entered on the phone; the protocol's write
+     *   path is unproven until then, so it stays read-only.  Adding it here is a
+     *   one-line change **after** that run passes — never before.
+     */
+    private val WRITE_VERIFIED: Set<Proto> = setOf(Proto.SFTP)
+
+    /**
+     * The transports whose provider **read** round-trip has passed.
+     *
+     * - **SFTP** — 2026-12-01, comrade: the same device run listed a place
+     *   folder through the provider and read a file back byte-exact (the write
+     *   round-trip above includes both directions).
+     * - **SMB** — *not yet*.  No SMB read has faced a server: the device place
+     *   points at TEST-NET-1 and carries no password, because the operator's
+     *   `blazer` password has to be typed on the phone.  Until that one read
+     *   round-trip runs, an SMB place is not published at all — every picker
+     *   hides it and `queryRoots` does not list it.  Flipping it is the one-line
+     *   change of adding `Proto.SMB` here **after** that run passes.
+     */
+    private val READ_VERIFIED: Set<Proto> = setOf(Proto.SFTP)
+
+    /** True when [proto]'s provider read round-trip has passed. */
+    fun readVerified(proto: Proto): Boolean = proto in READ_VERIFIED
+
+    /** True when [proto]'s provider write round-trip has passed. */
+    fun verified(proto: Proto): Boolean = proto in WRITE_VERIFIED
+
+    /**
+     * True when the provider may publish [place]'s root (and so serve reads of
+     * it).  Asked by `DocUri.netRootRow` — the one builder both the provider's
+     * root table and the picker's rows come from.
+     */
+    fun publishes(place: Place): Boolean = readVerified(place.proto)
+
+    /**
+     * True when the provider may write through [place]'s transport.  The one
+     * question every write call site asks; it is per place because it is per
+     * protocol.
+     */
+    fun allows(place: Place): Boolean = verified(place.proto)
+}

@@ -521,7 +521,7 @@ fn register_sftp(ctx: *mut Ctx, id: u32, spec: &str) {
 
 #[test]
 fn a_write_open_on_a_network_place_reaches_the_transport_now() {
-    // Task 6: the per-transport write gate lives in the app (`NetworkWrites`),
+    // Task 6: the per-transport write gate lives in the app (`NetworkGate`),
     // not here, so this layer must *try* the place.  The loopback port 1 refuses
     // at once, so the outcome is a **connection failure** — which is the proof
     // the old blanket `NotSupported` is gone.  Asserting the error *class* (not

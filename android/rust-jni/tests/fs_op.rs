@@ -412,7 +412,7 @@ fn create_rename_and_remove_work_through_the_daemon() {
 #[test]
 fn every_op_reaches_a_network_place_now() {
     // Task 6: create, delete and rename on a place are served by this core; the
-    // per-transport gate lives in the app (`NetworkWrites`) and the provider
+    // per-transport gate lives in the app (`NetworkGate`) and the provider
     // asks it before every change.  Loopback port 1 refuses at once, so each op
     // comes back as a **connection-class** failure instead of the typed
     // pre-connect `NotSupported`.  The class is asserted (not just "not

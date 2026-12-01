@@ -192,9 +192,26 @@ class PickerRulesTest {
         subtitle = "SMB",
     )
 
-    /** Publish exactly the rows the provider's `queryRoots` would. */
+    /**
+     * Publish the raw root rows of [places] — the id arithmetic these rules are
+     * about — deliberately bypassing `NetworkGate.publishes`: an SMB place is not
+     * published by the app until its read round-trip runs (the publication gate
+     * has its own test, `NetworkGateTest.onlyAReadVerifiedTransportIsPublished`),
+     * and the paths above a place root can only be exercised on a place rooted at
+     * `/<share>`, which today means SMB.
+     */
     private fun publish(vararg places: Place) {
-        DocIds.setNetworkRoots(DocUri.netRootRows(places.toList()))
+        DocIds.setNetworkRoots(
+            places.mapNotNull { place ->
+                DocUri.netRootPathOf(place) ?: return@mapNotNull null
+                DocIds.Root(
+                    id = DocIds.netRootId(place.id),
+                    title = place.label,
+                    kind = DocIds.Kind.NETWORK,
+                    path = place.providerRootPath(),
+                )
+            }
+        )
     }
 
     @After
@@ -289,11 +306,13 @@ class PickerRulesTest {
 
     /**
      * The picker now shows places: the rows it publishes are the provider's own
-     * (`net<id>`, label, remote root), and only a place with a provider root is
-     * offered at all.
+     * (`net<id>`, label, remote root), and only a place with a provider root
+     * **whose transport passed a read round-trip** is offered at all (final
+     * review, Important 2: an SMB place is not published until an SMB read has
+     * faced a server).
      */
     @Test
-    fun everyPlaceWithAProviderRootIsPublishedAndSupported() {
+    fun onlyAReadVerifiedPlaceWithAProviderRootIsPublishedAndSupported() {
         val sfp = NetPlaces.COMRADE
         val nas = smb("ddrxt4/media")
         // An SMB place with no share has no provider root: the server root
@@ -301,13 +320,13 @@ class PickerRulesTest {
         val broken = smb("", id = 101)
 
         val rows = DocUri.netRootRows(listOf(sfp, nas, broken))
-        assertEquals(listOf("net1", "net100"), rows.map { it.id })
+        assertEquals("only the read-verified SFTP place", listOf("net1"), rows.map { it.id })
         assertEquals("comrade", rows[0].title)
         assertEquals(DocIds.Kind.NETWORK, rows[0].kind)
         assertEquals("/", rows[0].path)
-        assertEquals("the SMB root is the share", "/ddrxt4", rows[1].path)
+        assertNull("SMB has no read round-trip yet", DocUri.netRootRow(nas))
 
-        assertEquals(setOf(1, 100), DocUri.supportedPlaceIds(listOf(sfp, nas, broken)))
+        assertEquals(setOf(1), DocUri.supportedPlaceIds(listOf(sfp, nas, broken)))
         assertNull("no row for a place without a provider root", DocUri.netRootRow(broken))
 
         // A duplicate id must not become two rows for one place.

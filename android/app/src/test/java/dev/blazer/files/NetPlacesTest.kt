@@ -358,6 +358,29 @@ class NetPlacesTest {
     }
 
     @Test
+    fun aDomainInTheAddressIsRefusedWhenTheDomainFieldAlreadyHasIt() {
+        // The address and the domain field are two spellings of one authority.
+        // `WORKGROUP\alice@nas` with the domain field set to `WORKGROUP` used to
+        // be accepted, stored as user `WORKGROUP\alice` and read back as
+        // `smb://WORKGROUP\WORKGROUP\alice@nas:445` — an account that cannot
+        // authenticate, with nothing on screen saying why.
+        val refused = NetPlaces.parseNewPlace(
+            "nas", "WORKGROUP\\alice@nas.lan", "DDRXT4", 100, Proto.SMB, "WORKGROUP",
+        ).exceptionOrNull()
+        assertTrue("one domain, one field: $refused", refused is PlaceError)
+        assertEquals(PlaceField.ADDRESS, (refused as PlaceError).field)
+
+        // Without the domain field the same address still parses, and it round-
+        // trips through the store line unchanged (one `WORKGROUP\`, not two).
+        val once = NetPlaces.parseNewPlace(
+            "nas", "WORKGROUP\\alice@nas.lan", "DDRXT4", 100, Proto.SMB, null,
+        ).getOrThrow()
+        assertEquals("WORKGROUP", once.domain)
+        assertEquals("alice", once.user)
+        assertEquals(once, NetPlaces.decode(NetPlaces.encode(once), 999))
+    }
+
+    @Test
     fun theDialogRefusesABackslashInAnSftpAddress() {
         // SFTP has no domain: `a\b@host` would be stored, then silently dropped
         // by the next read (the codec refuses it), so the dialog stops it first.

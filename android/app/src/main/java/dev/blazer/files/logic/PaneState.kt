@@ -8,7 +8,10 @@ package dev.blazer.files.logic
  */
 object PaneState {
 
-    /** First byte is the location kind (0 local, 2 root), then the path bytes. */
+    /**
+     * First byte is the location kind (0 local, 2 root, 3 network place), then
+     * the path bytes.
+     */
     fun saveCurrent(kind: Int, path: PathBytes): ByteArray {
         val out = ByteArray(path.bytes.size + 1)
         out[0] = kind.toByte()
@@ -19,7 +22,11 @@ object PaneState {
     fun restoreCurrent(saved: ByteArray?): Pair<Int, PathBytes>? {
         if (saved == null || saved.size < 2) return null
         val kind = saved[0].toInt()
-        if (kind != 0 && kind != 2) return null
+        // 0 local, 2 root, 3 a network place.  A NET folder restores as NET: the
+        // pane re-derives its place from the path (`placeContaining`), so a
+        // folder inside a place is read through that place and never as a local
+        // path that merely looks the same.
+        if (kind != 0 && kind != 2 && kind != 3) return null
         val path = saved.copyOfRange(1, saved.size)
         if (path[0] != '/'.code.toByte()) return null
         return kind to PathBytes.of(path)

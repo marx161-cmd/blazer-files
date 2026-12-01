@@ -46,6 +46,12 @@ class HostAndStateRulesTest {
         val rootSaved = PaneState.saveCurrent(2, path)
         assertEquals(2, PaneState.restoreCurrent(rootSaved)!!.first)
         assertEquals(0, PaneState.restoreCurrent(saved)!!.first)
+        // A network place's folder restores as a network folder (kind 3); the
+        // pane re-derives which place owns it, so a restored pane in a place is
+        // not silently read as a local path.
+        val netSaved = PaneState.saveCurrent(3, path)
+        assertEquals(3, PaneState.restoreCurrent(netSaved)!!.first)
+        assertEquals(path, PaneState.restoreCurrent(netSaved)!!.second)
         assertNull(PaneState.restoreCurrent(null))
         assertNull(PaneState.restoreCurrent(ByteArray(0)))
         assertNull(PaneState.restoreCurrent(byteArrayOf(9, '/'.code.toByte())))

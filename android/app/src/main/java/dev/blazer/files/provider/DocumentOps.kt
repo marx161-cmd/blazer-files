@@ -36,9 +36,11 @@ internal object DocumentOps {
     const val CORE_CROSS_DEVICE = 8
 
     /**
-     * `NotSupported`: what the core answers for every create/delete/rename on a
-     * network place, before it resolves a backend (`fsop.rs` `check_backend`),
-     * so a refusal never opens a connection.
+     * `NotSupported`: the core's typed "this backend cannot serve that
+     * operation".  It is no longer what a network place answers for
+     * create/delete/rename — the app's `NetworkGate` refuses first, and the core
+     * serves the place — so code 12 now means a backend or an op that genuinely
+     * lacks the capability (an archive's write, an append on a network place).
      */
     const val CORE_NOT_SUPPORTED = 12
 
@@ -241,7 +243,7 @@ internal object DocumentOps {
      * of packages rather than a directory.
      *
      * [netWrites] is the transport gate's answer for the place
-     * (`NetworkWrites.allows(place)`), **per place**, never per kind: an SFTP
+     * (`NetworkGate.allows(place)`), **per place**, never per kind: an SFTP
      * place that passed its round-trip takes children while an SMB place that
      * has not takes none.  The default is the closed answer, so a call site that
      * omits it cannot open a place by accident.
@@ -258,7 +260,7 @@ internal object DocumentOps {
      * - a network document advertises nothing until its transport passed its
      *   provider round-trip (task 6), and then exactly what a path document
      *   does: write, delete, rename, and create for a folder that takes
-     *   children.  [netWrites] is `NetworkWrites.allows(place)`;
+     *   children.  [netWrites] is `NetworkGate.allows(place)`;
      * - a file advertises write, delete and rename;
      * - a directory advertises delete and rename, plus
      *   [FLAG_DIR_SUPPORTS_CREATE] when [canCreate] says new children can be
@@ -301,7 +303,7 @@ internal object DocumentOps {
      * "New file"/"New folder".  Same rule as [canCreateIn], one row up.
      *
      * A network place answers from its transport ([netWrites] =
-     * `NetworkWrites.allows(place)`): `Root.FLAG_SUPPORTS_CREATE` once its
+     * `NetworkGate.allows(place)`): `Root.FLAG_SUPPORTS_CREATE` once its
      * round-trip passed, nothing at all before that — a create offered there
      * would fail on save.
      *
@@ -331,7 +333,7 @@ internal object DocumentOps {
      *
      * The picker offers a Create (and a New folder/file) in a place only when
      * this answers true, and it asks with the place's own answer from
-     * `NetworkWrites.allows(place)` — the same call the provider's root row
+     * `NetworkGate.allows(place)` — the same call the provider's root row
      * makes, so the flag and the guard cannot disagree (task 4 minor (f)).
      */
     fun netRootSupportsCreate(netWrites: Boolean): Boolean =

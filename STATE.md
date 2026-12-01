@@ -4,7 +4,11 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-01 02:05 by OpenCode (network places task 6: per-transport
+Last updated: 2026-12-01 03:05 by OpenCode (network places: whole-branch final
+fix wave — provider refreshes the place store on every document call, publication
+gated on a per-transport **read** round-trip, SMB therefore not published, minor
+fixes; build installed). Before
+that: 2026-12-01 02:05 by OpenCode (network places task 6: per-transport
 write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
@@ -155,20 +159,30 @@ the controller merges after the whole-branch verification.
   dir), one provider root per place (`net<id>`, docIds relative to the place's
   provider root), picker picks/trees, and the add/edit dialog + pane B at
   `comrade:/home/comrade`.
-- **Writes are gated per transport** (`logic/NetworkWrites.kt`): a place is
-  writable only after its own live provider round-trip passed. The gate is the
-  single source for the provider's root create flag, its document flags, the
-  picker's create guard and the provider's own refusal, so an unverified place is
-  read-only even through an old grant.
-- **SFTP is verified** (2026-12-01 01:55-02:02 and again 02:22 after the flag fix,
-  comrade): a third-party caller with
+- **Two gates per transport, both live-proven** (`logic/NetworkGate.kt`): a
+  place is **published** only after a provider **read** round-trip, and
+  **writable** only after the provider **write** round-trip. The read gate is the
+  single source for "this place has a `net<id>` root at all" (the provider's
+  `queryRoots`, our picker's row list and any other app's picker); the write gate
+  is the single source for the provider's root create flag, its document flags,
+  the picker's create guard, the picker's WRITE grants and the provider's own
+  refusal, so an unverified place is read-only even through an old grant.
+  **Unverified transports are not published.** The gate covers the
+  **provider/picker** surface; the pane's own job engine talks to `fs-net`
+  directly and is the owner's action, not gated.
+- **SFTP is verified both ways** (2026-12-01 01:55-02:02 and again 02:22 after
+  the flag fix, comrade): a third-party caller with
   a tree grant created a file, wrote 17 B, read them back byte-exact, renamed,
   created a folder, moved the file into it, read it again and deleted both — plus
   the picker's own Save flow created a file on comrade. Server-side listing on
   comrade matched every step. A created file's row now reads
-  `flags=70` = write|delete|rename. **SMB stays read-only**: its share needs the
-  operator's `blazer` password, which must be entered on the phone; the gate flag
-  is `false` and will stay so until that round-trip runs.
+  `flags=70` = write|delete|rename. **SMB is neither read- nor write-verified and
+  is not published**: no SMB read has ever faced a server (the device place
+  pointed at TEST-NET-1 and carried no password) because the share needs the
+  operator's `blazer` password typed on the phone. An SMB place has **no root
+  row** in `queryRoots` and no picker row until that read round-trip runs; then
+  write stays off until its write round-trip runs too. Both flips are one line
+  each in `NetworkGate`.
 - Found and fixed on the way: `DocumentsContract.Root` numbers its flags from
   1<<0, so the old `ROOT_FLAG_LOCAL_ONLY = 4` / `ROOT_FLAG_SUPPORTS_CREATE = 8`
   were *SupportsRecents* / *SupportsSearch* — every root advertised two
@@ -194,14 +208,20 @@ the controller merges after the whole-branch verification.
   without it netd refuses the DNS lookup of a place host, so a network place
   cannot even be listed. The provider serves the place in its own process, so the
   permission must stay in both flavours.
-- Installed after task 6 (fix round 1): `0.2-system`, versionCode 3600,
-  lastUpdateTime **2026-12-01 02:21:32**, md5
-  `9599e36c50ba5a333a676c78d1767d61`, 19,247,901 B — the same size as the task-5
-  build, i.e. unchanged by the write path. The ~4.2 MB this APK is bigger than
-  the 11-30 build is the network transports (russh/russh-sftp + the SMB client)
-  linked into `libblazer_fs_core.so`, not a regression.
-  Suites at that commit: rust workspace 367/42 bins, rust-jni 58, gradle
-  273/flavour.
+- **The provider re-reads the place store on every place document call**
+  (`ensurePlaces`), so a place edited in the pane serves the new authority from
+  the next `content://` call, with no process restart; a removed place stops
+  decoding at once. Final fix wave, device-checked: a place edited from
+  `comrade@…` to `testuser@192.0.2.10` failed with `SSH connect timed out` on the
+  **same pid** (32088), and edited back to comrade served a document again, still
+  the same pid. SMB place added with a share: store line present, `queryRoots`
+  does **not** list `net100`, `net100:` answers "No result found".
+- Installed after the final fix wave: `0.2-system`, versionCode 3600,
+  lastUpdateTime **2026-12-01 02:58:55**, md5
+  `55fca5131443c85cc6a2b1c97f016bfa`, 19,247,901 B. Suites at that commit: rust
+  workspace 367/42 bins (serial run; the parallel run flaked once in
+  `fs-root`'s `a_daemon_whose_output_closed_is_restarted`), rust-jni 58, gradle
+  275/flavour (1 skipped each).
 
 ## Next steps
 
@@ -211,12 +231,12 @@ the controller merges after the whole-branch verification.
    a. ~~Pane New / Paste~~ **shipped 2026-11-30 20:06** (summary above).
    b. **Network roots** (plan phase 4): `fs-net` SSH "none" auth + app-owned
       `known_hosts`, then publish `comrade` as a provider root and allow writes
-      only after a live SFTP `write_at` round-trip. **Tasks 1-6 done on
-      `network-places`** (see the summary above): SFTP writes verified, SMB
-      intentionally read-only until the operator enters the share password on the
-      phone and its round-trip is run. Open: merge the branch after the
-      whole-branch verification; an SMB place now has a create-less root row, so
-      the picker's New is refused there.
+      only after a live SFTP `write_at` round-trip. **Tasks 1-6 + the final fix
+      wave are done on `network-places`** (see the summary above): SFTP read and
+      write verified, SMB neither, so an SMB place is **not published**; run one
+      SMB read round-trip (operator types the `blazer` share password on the
+      phone) to publish it, then one write round-trip to enable create. Open:
+      merge the branch after the whole-branch verification is signed off.
    c. **Restyle verification** — nobody has recorded how the installed build
       looks or behaves (wallpaper show-through, blur, holo overlay, icons).
 2. Everyday use: the operator uses the pane daily. Record any restyle or

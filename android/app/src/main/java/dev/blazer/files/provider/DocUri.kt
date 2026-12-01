@@ -1,7 +1,7 @@
 package dev.blazer.files.provider
 
 import dev.blazer.files.host.HostRegistry
-import dev.blazer.files.logic.NetworkWrites
+import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.PathRules
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.Proto
@@ -220,9 +220,15 @@ object DocUri {
     /**
      * The root row a place has in the picker, built the same way `queryRoots`
      * builds it (root id, label, remote root), or `null` when the place has no
-     * provider root to offer.
+     * provider root to offer **or its transport has not passed a read
+     * round-trip** (`NetworkGate.publishes`).
+     *
+     * This is the publication gate: the provider's root table, the picker's own
+     * rows and the picker's create/tree URIs all come from here, so an unread
+     * transport (SMB today) is offered nowhere and its docIds do not decode.
      */
     fun netRootRow(place: Place): DocIds.Root? {
+        if (!NetworkGate.publishes(place)) return null
         netRootPathOf(place) ?: return null
         return DocIds.Root(
             id = DocIds.netRootId(place.id),
@@ -249,7 +255,7 @@ object DocUri {
 
     /**
      * True when a create inside [place] will not fail on save: only when the
-     * transport's provider round-trip has passed (`NetworkWrites.allows`), which
+     * transport's provider round-trip has passed (`NetworkGate.allows`), which
      * is the same answer the published root row's `Root.FLAG_SUPPORTS_CREATE`
      * comes from.  Task 4 minor (f): this used to be a per-kind rule, so a
      * verified SFTP place and an unverified SMB one got the same answer.
@@ -257,7 +263,7 @@ object DocUri {
     fun netCreateAllowed(place: Place): Boolean {
         if (netRootRow(place) == null) return false
         if (DocIds.root(DocIds.netRootId(place.id)) == null) return false
-        return DocumentOps.netRootSupportsCreate(NetworkWrites.allows(place))
+        return DocumentOps.netRootSupportsCreate(NetworkGate.allows(place))
     }
 
     /**

@@ -13,7 +13,7 @@ import dev.blazer.files.Core
 import dev.blazer.files.R
 import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.host.HostSource
-import dev.blazer.files.logic.NetworkWrites
+import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.PathRules
 import dev.blazer.files.logic.Place
@@ -64,7 +64,9 @@ open class PickActivity : PaneActivity() {
      * This picker is the provider's own process but not its caller: no
      * `queryRoots` has necessarily run, and `EXTRA_INITIAL_URI` is decoded while
      * the panes are built.  The rows are exactly the ones `queryRoots` publishes
-     * (same store, same codec), so an id handed out here decodes back there.
+     * (same store, same codec, same publication gate), so an id handed out here
+     * decodes back there — and a place whose transport has not passed a read
+     * round-trip (SMB today) is in neither.
      */
     override fun onCreate(savedInstanceState: Bundle?) {
         NetSession.load(this)
@@ -251,8 +253,9 @@ open class PickActivity : PaneActivity() {
         // place is a `net<id>` root of our own provider now (plan
         // 2026-11-30-network-places).  The roots were published before the
         // initial folder was decoded (onCreate); publish again in case the store
-        // changed since, then offer exactly the places that have a root.  A place
-        // with none (an SMB place whose share did not parse) is hidden.
+        // changed since, then offer exactly the places that have a root **and**
+        // have passed a read round-trip: an SMB place today is hidden, because no
+        // SMB read has faced a server (final review, Important 2).
         publishPlaceRoots()
         panes().forEach { it.hideNetRowsExcept(DocUri.supportedPlaceIds(NetSession.places)) }
         // Stock hides documents that do not match the requested types (N5);
@@ -358,10 +361,25 @@ open class PickActivity : PaneActivity() {
         val selected = pane.selectedItems()
         val uris = ArrayList<Uri>()
         val mimes = ArrayList<String?>()
+        // The single-document grant mirrors the tree grant: a place gets WRITE
+        // only when its transport passed the write round-trip, so a read-only
+        // place never hands out permission its provider would refuse.  A mixed
+        // selection keeps WRITE only when every returned document is writable.
+        var writable = true
+        fun noteWrite(path: PathBytes, kind: Int) {
+            if (kind != Core.KIND_NET) return
+            val place = pane.placeAt(path)
+            if (place == null || !NetworkGate.allows(place)) writable = false
+        }
         if (explicit != null) {
             for (row in explicit) {
                 if (row.isDir()) continue // a directory is never a document result
-                resolveUri(row.pathBytes, pane.rowKind(row))?.let { uris.add(it); mimes.add(mimeOf(row)) }
+                val kind = pane.rowKind(row)
+                resolveUri(row.pathBytes, kind)?.let {
+                    uris.add(it)
+                    mimes.add(mimeOf(row))
+                    noteWrite(row.pathBytes, kind)
+                }
             }
         } else {
             for (item in selected) {
@@ -374,7 +392,11 @@ open class PickActivity : PaneActivity() {
                     toast("${item.name}: the name is not valid UTF-8 and cannot be returned as a document")
                     return
                 }
-                resolveUri(item.pathBytes, item.kind)?.let { uris.add(it); mimes.add(mimeOfItem(item.nameBytes)) }
+                resolveUri(item.pathBytes, item.kind)?.let {
+                    uris.add(it)
+                    mimes.add(mimeOfItem(item.nameBytes))
+                    noteWrite(item.pathBytes, item.kind)
+                }
             }
         }
         if (uris.isEmpty()) {
@@ -394,9 +416,12 @@ open class PickActivity : PaneActivity() {
         }
         var flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
         if (mode == MODE_OPEN) {
-            // Stock grants WRITE even for read-only documents (study 04 §2.5).
-            flags = flags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            // Stock grants WRITE even for read-only documents (study 04 §2.5),
+            // and the grant stays persistable — but a place only gets WRITE when
+            // its transport passed the write round-trip, the same answer the
+            // tree grant and every provider refusal give.
+            flags = flags or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            if (writable) flags = flags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         }
         result.addFlags(flags)
         setResult(Activity.RESULT_OK, result)
@@ -457,7 +482,7 @@ open class PickActivity : PaneActivity() {
                 toast(getString(R.string.picker_blocked))
                 return
             }
-            writable = NetworkWrites.allows(place)
+            writable = NetworkGate.allows(place)
             DocUri.netTreeDocumentIdAt(place, path.bytes)?.let {
                 DocumentsContract.buildTreeDocumentUri(DocUri.authority(packageName), it)
             }

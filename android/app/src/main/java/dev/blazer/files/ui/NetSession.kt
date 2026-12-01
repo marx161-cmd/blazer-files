@@ -44,12 +44,14 @@ object NetSession {
 
     /**
      * The one lock around the native place table: [configure] inserts a place
-     * (its spec, identity and **secret**) and [forget] removes one.  Serialised,
-     * a removal cannot be followed by an insert of the same id — a NET listing
-     * asks [configure] from its own pool at any moment, so an unserialised
-     * configure could put a removed place's password back after `removePlace`
-     * cleared it.  In-process only: every writer to a context's table is here
-     * (the provider has its own context and its own tables).
+     * (its spec, identity and **secret**), [forget] removes one, and [probe]
+     * inserts the fallback probe slot (`1000 + id`).  Serialised, a removal
+     * cannot be followed by an insert of the same id — a NET listing asks
+     * [configure] from its own pool at any moment, so an unserialised configure
+     * (or fallback probe registration) could put a removed place's password back
+     * after `removePlace` cleared it.  In-process only: every writer to a
+     * context's table is here (the provider has its own context and its own
+     * tables).
      */
     private val placeLock = Any()
 
@@ -262,15 +264,24 @@ object NetSession {
         val probeId = if (hostIndex == 0) place.id else 1000 + place.id
         if (hostIndex != 0) {
             val app = context ?: return false
-            val rc = NativeBridge.nativeNetPlaceSet(
-                Core.ctx,
-                probeId,
-                spec.toByteArray(Charsets.UTF_8),
-                NetIdentity.resolve(place.host(hostIndex), readSshConfig()).identityFile
-                    .toByteArray(Charsets.UTF_8),
-                NetIdentity.knownHosts(app.filesDir.absolutePath).toByteArray(Charsets.UTF_8),
-                PlaceStore.secret(app, place.id)?.toByteArray(Charsets.UTF_8),
-            )
+            // The ssh config is a file read: outside the lock, like [configure].
+            val identity = NetIdentity.resolve(place.host(hostIndex), readSshConfig()).identityFile
+            val knownHosts = NetIdentity.knownHosts(app.filesDir.absolutePath)
+            val secret = PlaceStore.secret(app, place.id)
+            // Under the one lock with [configure] and [forget]: a removal that
+            // lands between the caller's read and this insert must not be undone
+            // by it, or the fallback slot would outlive the place (with its
+            // password) until the process dies (final review, minor 5).
+            val rc = synchronized(placeLock) {
+                NativeBridge.nativeNetPlaceSet(
+                    Core.ctx,
+                    probeId,
+                    spec.toByteArray(Charsets.UTF_8),
+                    identity.toByteArray(Charsets.UTF_8),
+                    knownHosts.toByteArray(Charsets.UTF_8),
+                    secret?.toByteArray(Charsets.UTF_8),
+                )
+            }
             if (rc != 0) return false
         }
         return NativeBridge.nativeNetProbe(Core.ctx, probeId, PROBE_MS) == 1

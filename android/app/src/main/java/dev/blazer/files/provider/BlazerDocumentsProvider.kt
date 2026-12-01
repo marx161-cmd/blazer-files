@@ -8,7 +8,7 @@ import android.provider.DocumentsContract.Document
 import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
 import android.webkit.MimeTypeMap
-import dev.blazer.files.logic.NetworkWrites
+import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceStore
@@ -42,12 +42,15 @@ import java.util.Locale
  * Removal is single-node (a non-empty folder is refused, never walked) and a
  * move never crosses roots (that is a copy, a job-engine task).
  *
- * Network places (task 6): a place is writable only when its **own** transport
- * has passed a live provider round-trip (`NetworkWrites`).  That one answer
- * decides the place's root flag, its documents' flags and the provider's own
- * refusal of a write/create/delete/rename/move, so a caller holding an older
- * grant hears the same rule as the flags.  SFTP is verified; SMB is read-only
- * until its round-trip runs.
+ * Network places (task 6 + final review): a place is **published** only when
+ * its own transport has passed a live provider **read** round-trip, and
+ * **writable** only when it has also passed the **write** round-trip
+ * (`NetworkGate`).  An unread place (SMB today) has no root row here and no
+ * root id at all, so a picker never offers it; a read place's write answer
+ * decides its root flag, its documents' flags and the provider's own refusal of
+ * a write/create/delete/rename/move, so a caller holding an older grant hears
+ * the same rule as the flags.  The store is re-read before every place
+ * document operation, so an edit is served from the next call on.
  *
  * A docId is decoded by [DocIds] and anything outside the published roots fails
  * with `FileNotFoundException`, so the default `DocumentsProvider` behaviour
@@ -58,10 +61,14 @@ import java.util.Locale
 class BlazerDocumentsProvider : DocumentsProvider() {
 
     /**
-     * The places this provider has read from the store, by root id (`net<id>`).
-     * Replaced by every [reloadPlaces]; a provider process can be asked for a
-     * place document before it ever served `queryRoots` (a restored URI, a tree
-     * grant), so [published] reads the store once when this is still empty.
+     * The places this provider has read from the store, by root id (`net<id>`),
+     * and only those whose transport has passed a **read** round-trip
+     * ([NetworkGate.publishes]): an unread place is not published at all, so its
+     * root is not in `queryRoots` and its docIds do not decode here.
+     *
+     * Replaced by every [reloadPlaces], which [ensurePlaces] runs before **every**
+     * place document operation: see there for why there is no once-per-process
+     * cache.
      */
     @Volatile
     private var netPlaces: Map<String, Place> = emptyMap()
@@ -102,7 +109,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
 
     /**
      * The flags of one published root row: the six fixed roots by kind, and a
-     * place from **its own** transport gate (`NetworkWrites.allows(place)`), so
+     * place from **its own** transport gate (`NetworkGate.allows(place)`), so
      * two places of different protocols get two different answers.
      *
      * A place this provider has not read from the store fails closed rather than
@@ -111,7 +118,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
     private fun rootFlagsOf(root: DocIds.Root): Int {
         if (root.kind != DocIds.Kind.NETWORK) return DocumentOps.rootFlags(root.kind)
         val place = netPlaces[root.id] ?: return DocumentOps.rootFlags(root.kind, netWrites = false)
-        return DocumentOps.rootFlags(root.kind, netWrites = NetworkWrites.allows(place))
+        return DocumentOps.rootFlags(root.kind, netWrites = NetworkGate.allows(place))
     }
 
     /**
@@ -129,6 +136,10 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         val byRoot = LinkedHashMap<String, Place>(places.size * 2)
         val roots = ArrayList<DocIds.Root>(places.size)
         for (place in places) {
+            // Publication is the transport's read gate: a place no provider read
+            // has faced is not offered anywhere (neither here nor in the picker,
+            // which builds its rows from the same `DocUri.netRootRow`).
+            if (!NetworkGate.publishes(place)) continue
             val rootId = DocIds.netRootId(place.id)
             // A store line cannot repeat an id, but a duplicate must not become
             // two roots for one place either.
@@ -816,9 +827,20 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         return doc
     }
 
-    /** Read the place store once per provider process before the first place use. */
+    /**
+     * Re-read the place store before **every** place use.
+     *
+     * Not once per provider process: a place keeps its `net<id>` root when it is
+     * edited, so a table read at the first call would go on serving the old
+     * authority — the registration cache matches on `(spec, hasSecret)`, so the
+     * bridge would keep the old session — and an id that was removed and later
+     * reused would pair the **old** authority with the **new** place's secret.
+     * A store read is one cached `SharedPreferences` lookup and a handful of
+     * lines, and it is what makes "the provider serves what the store says now"
+     * true without restarting a process.
+     */
     private fun ensurePlaces() {
-        if (netPlaces.isEmpty()) reloadPlaces()
+        reloadPlaces()
     }
 
     /** True for the six fixed roots and for a place the store currently lists. */
@@ -875,7 +897,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      * raise for every place, so a caller's handling does not change.
      */
     private fun requireNetWrites(place: Place) {
-        if (!NetworkWrites.allows(place)) {
+        if (!NetworkGate.allows(place)) {
             throw UnsupportedOperationException(
                 "this network place is read-only: its ${place.proto} write path has not passed a provider round-trip"
             )
@@ -1069,7 +1091,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      * Flags come from [DocumentOps.documentFlags]: write, create, delete and
      * rename only where the operation can actually be served — for a network
      * place that is its **own** transport's gate answer
-     * (`NetworkWrites.allows(place)`), so an SFTP place that passed its
+     * (`NetworkGate.allows(place)`), so an SFTP place that passed its
      * round-trip is writable while an SMB place that has not advertises nothing
      * — and no `FLAG_SUPPORTS_MOVE` while a cross-root move is refused.
      */
@@ -1087,7 +1109,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         // Named arguments on purpose: `mtimeMs` and `size` are both `Long?`, and
         // swapping them would compile and silently mis-fill two columns.
         val kind = kindOf(doc)
-        val netWrites = netPlaceOrNull(doc)?.let { NetworkWrites.allows(it) } == true
+        val netWrites = netPlaceOrNull(doc)?.let { NetworkGate.allows(it) } == true
         val values = documentRowValues(
             documentId = DocIds.encode(doc),
             displayName = displayName,

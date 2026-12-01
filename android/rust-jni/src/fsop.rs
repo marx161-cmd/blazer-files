@@ -17,7 +17,7 @@
 //!
 //! - anything this core cannot serve (an archive is read-only, a host tree is
 //!   somebody else's provider).  A network place is served: the per-transport
-//!   write gate lives in the app (`NetworkWrites`), not here (task 6 of the
+//!   write gate lives in the app (`NetworkGate`), not here (task 6 of the
 //!   network-roots plan) — the provider asks it before every change, and its
 //!   flags say the same thing;
 //! - a rename between two roots or two backend instances: that is a copy plus
@@ -161,7 +161,7 @@ fn create_file(
 ///
 /// A network place is **not** refused here any more (task 6 of the
 /// network-roots plan): the per-transport gate lives in the app
-/// (`NetworkWrites`), the provider asks it before every change, and the
+/// (`NetworkGate`), the provider asks it before every change, and the
 /// published flags say the same thing.  A second table in the core would be a
 /// second source of truth, and a transport the app enabled would fail here on
 /// first use.  Everything this core cannot serve — an archive, a host tree

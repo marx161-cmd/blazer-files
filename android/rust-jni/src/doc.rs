@@ -157,7 +157,7 @@ impl DocHandle {
     pub fn open(ctx: &Arc<Ctx>, location: &Location, mode: DocMode) -> Result<DocHandle, FsError> {
         // No transport refusal here (task 6 of the network-roots plan).
         // `fs-net`'s `write_at` is now enabled per transport by the *app*:
-        // `NetworkWrites` says which place may be written through, the provider
+        // `NetworkGate` says which place may be written through, the provider
         // asks it before it opens a write mode, and the published flags say the
         // same thing.  A second copy of that table in the core would be a second
         // source of truth, and a transport enabled in the app but not here would
@@ -262,8 +262,13 @@ impl DocHandle {
     ///   with `in_place`, so the drop only closes it (no `OP_REMOVE`, no
     ///   leftover-temp registration) and the owner-inherit is skipped because
     ///   `create = Never` means nothing was created.
-    /// - network and archive: unreachable.  A network place refuses every write
-    ///   mode in [`DocHandle::open`], and an archive has no writable handle.
+    /// - network: the place's own writable handle, exactly as a file on the
+    ///   server.  `DocHandle::open` no longer refuses a transport — the app's
+    ///   `NetworkGate` decides which place may be written through, and the core
+    ///   serves the backend the location names — so this is `fs-net`'s
+    ///   `open_write` with `truncate`, opened and dropped like the others.
+    /// - archive: unreachable.  An archive has no writable handle, so the fd is
+    ///   never writable and this call is refused above as `NotSupported`.
     ///
     /// A read-only handle refuses (`NotSupported`): there is no writable fd to
     /// serve.

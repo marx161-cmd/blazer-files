@@ -149,6 +149,14 @@
 - Modify: `android/app/src/main/java/dev/blazer/files/ui/PaneActivity.kt` (add/edit dialog, pane B start)
 - Modify: `android/app/src/main/res/values/strings.xml`
 - Modify: `android/app/src/main/java/dev/blazer/files/ui/NetSession.kt` (secret on register)
+- Modify: `android/app/src/main/java/dev/blazer/files/ui/PaneFragment.kt` (root row start path, tie-break)
+- Modify: `android/app/src/main/java/dev/blazer/files/logic/NetPlaces.kt` (`panePath()`)
+- Modify: `android/app/src/main/java/dev/blazer/files/provider/ProviderIo.kt` (`forgetNet`)
+
+**Carried from Task 4's review (latent until places are addable here):**
+- `Place.panePath()`: SFTP = `relativePath`; SMB = `/` + the share-relative path. The pane's root row and repository listing must use it — today an SMB place's start path is not absolute, so its row cannot open.
+- `placeContaining` tie-break: two SFTP places both have provider root `/`; on equal root length prefer the place whose `panePath()` is a prefix of the path (comrade currently wins by store order). Persisting the place id in `PaneState` is the durable fix but not required by this plan.
+- `ProviderIo.forgetNet(id)` on place removal (clears the provider's native table).
 
 **Interfaces:**
 - Consumes: `PlaceStore`, `NetPlaces.parseNewPlace` (extended with protocol/domain/secret), `PaneFragment.startAt`.
@@ -158,10 +166,11 @@
 
 **Carried from Task 1's review:** the dialog must reject `\` in an SFTP address *before* saving (otherwise the place is stored then silently dropped), and it must catch `PlaceStore.save`'s `IllegalArgumentException` instead of crashing.
 
-- [ ] **Step 1: Implement** the dialog (protocol spinner; SMB asks for domain/password/share+path; SFTP asks for user/password-or-key/path), save through `PlaceStore`, reload places, warm the new place.
-- [ ] **Step 2: Implement** the pane B start; no fallback path when comrade is unreachable.
-- [ ] **Step 3: Build and device-check**: pane B opens at `/home/comrade`; the add dialog creates an SMB place that appears in the roots list. Removing a place calls `NetSession.forget(id)` **and** a new `ProviderIo.forgetNet(id)` so neither the pane's nor the provider's native table keeps the secret until process death.
-- [ ] **Step 4: Commit** `feat: add/edit places and start pane B at comrade home`.
+- [ ] **Step 1: Implement** the dialog (protocol spinner; SMB asks for domain/user/password/share+path; SFTP asks for user/password/path), save through `PlaceStore`, reload places, warm the new place. Reject `\` in an SFTP address and catch `PlaceStore.save`'s `IllegalArgumentException`.
+- [ ] **Step 2: Pane paths.** Add `Place.panePath()` and use it wherever the pane treats a place's folder as a local path (root row start, `NetSession` listing, restore/`placeFor`). Make `placeContaining` prefer the place whose `panePath()` is a prefix when two places share a provider root. Add `ProviderIo.forgetNet(id)` and call it (with `NetSession.forget`) when a place is removed.
+- [ ] **Step 3: Implement** the pane B start; no fallback path when comrade is unreachable.
+- [ ] **Step 4: Build and device-check**: pane B opens at `/home/comrade`; the add dialog creates an SMB place that appears in the roots list; removing it clears both native tables.
+- [ ] **Step 5: Commit** `feat: add/edit places and start pane B at comrade home`.
 
 ---
 

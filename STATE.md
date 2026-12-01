@@ -4,7 +4,9 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-01 03:05 by OpenCode (network places: whole-branch final
+Last updated: 2026-12-01 11:10 by OpenCode (network places: SMB verified read +
+write on the real DDRXT4 share, both gates on; branch merged to `main`). Before
+that: 2026-12-01 03:05 by OpenCode (network places: whole-branch final
 fix wave — provider refreshes the place store on every document call, publication
 gated on a per-transport **read** round-trip, SMB therefore not published, minor
 fixes; build installed). Before
@@ -216,12 +218,12 @@ the controller merges after the whole-branch verification.
   the same pid. SMB place added with the real share and password: `queryRoots`
   lists `net100` once `Proto.SMB` is in the read gate, and after the write
   round-trip the place is fully writable.
-- Installed after the final fix wave: `0.2-system`, versionCode 3600,
-  lastUpdateTime **2026-12-01 02:58:55**, md5
-  `55fca5131443c85cc6a2b1c97f016bfa`, 19,247,901 B. Suites at that commit: rust
-  workspace 367/42 bins (serial run; the parallel run flaked once in
-  `fs-root`'s `a_daemon_whose_output_closed_is_restarted`), rust-jni 58, gradle
-  275/flavour (1 skipped each).
+- Installed after the SMB verification: `0.2-system`, versionCode 3600,
+  lastUpdateTime **2026-12-01 11:09:35**, md5
+  `a80fb48248f1a8938ec6bc0b7a55e973`, 19,264,285 B. Suites on that tree: rust
+  workspace 367/42 bins (`--no-fail-fast`; the default-parallel run flaked once
+  in `fs-root`'s `a_daemon_whose_output_closed_is_restarted` at load 24, and the
+  full re-run was green), rust-jni 58, gradle 275/flavour (1 skipped each).
 
 ## Next steps
 

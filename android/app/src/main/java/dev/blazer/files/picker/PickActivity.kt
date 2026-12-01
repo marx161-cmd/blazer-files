@@ -66,7 +66,7 @@ open class PickActivity : PaneActivity() {
      * the panes are built.  The rows are exactly the ones `queryRoots` publishes
      * (same store, same codec, same publication gate), so an id handed out here
      * decodes back there — and a place whose transport has not passed a read
-     * round-trip (SMB today) is in neither.
+     * round-trip is in neither, whatever the allowlists happen to contain.
      */
     override fun onCreate(savedInstanceState: Bundle?) {
         NetSession.load(this)
@@ -470,8 +470,8 @@ open class PickActivity : PaneActivity() {
             return
         }
         // A tree grant carries write only where a write can be served: a place
-        // whose transport passed its round-trip offers it, an unverified one
-        // (SMB today) is granted read-only — the same answer its root flag gives
+        // whose transport passed its write round-trip offers it, an unverified
+        // one is granted read-only — the same answer its root flag gives
         // (task 4 minor (d), settled by the task 6 gate).
         var writable = true
         val uri = if (pane.currentKind() == Core.KIND_NET) {

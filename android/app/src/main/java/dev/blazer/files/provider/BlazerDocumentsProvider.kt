@@ -45,8 +45,8 @@ import java.util.Locale
  * Network places (task 6 + final review): a place is **published** only when
  * its own transport has passed a live provider **read** round-trip, and
  * **writable** only when it has also passed the **write** round-trip
- * (`NetworkGate`).  An unread place (SMB today) has no root row here and no
- * root id at all, so a picker never offers it; a read place's write answer
+ * (`NetworkGate`).  An unread place has no root row here and no root id at
+ * all, so a picker never offers it; a read place's write answer
  * decides its root flag, its documents' flags and the provider's own refusal of
  * a write/create/delete/rename/move, so a caller holding an older grant hears
  * the same rule as the flags.  The store is re-read before every place

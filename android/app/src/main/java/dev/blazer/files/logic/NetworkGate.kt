@@ -52,12 +52,12 @@ object NetworkGate {
      * - **SFTP** — 2026-12-01, comrade (`/home/comrade/netprobe-scratch`):
      *   create → open `w` → write 17 B → read back byte-exact → rename → delete,
      *   through a third-party caller's tree grant.
-     * - **SMB** — *not yet*.  Its round-trip needs the operator's `blazer`
-     *   password on the real share, entered on the phone; the protocol's write
-     *   path is unproven until then, so it stays read-only.  Adding it here is a
-     *   one-line change **after** that run passes — never before.
+     * - **SMB** — 2026-12-01, DDRXT4 (`/mnt/DDRXT4/netprobe-scratch`): the same
+     *   round-trip through a third-party tree grant (create → write 17 B → read
+     *   back → rename → move → delete); append was refused and left the file
+     *   intact.
      */
-    private val WRITE_VERIFIED: Set<Proto> = setOf(Proto.SFTP)
+    private val WRITE_VERIFIED: Set<Proto> = setOf(Proto.SFTP, Proto.SMB)
 
     /**
      * The transports whose provider **read** round-trip has passed.
@@ -65,14 +65,10 @@ object NetworkGate {
      * - **SFTP** — 2026-12-01, comrade: the same device run listed a place
      *   folder through the provider and read a file back byte-exact (the write
      *   round-trip above includes both directions).
-     * - **SMB** — *not yet*.  No SMB read has faced a server: the device place
-     *   points at TEST-NET-1 and carries no password, because the operator's
-     *   `blazer` password has to be typed on the phone.  Until that one read
-     *   round-trip runs, an SMB place is not published at all — every picker
-     *   hides it and `queryRoots` does not list it.  Flipping it is the one-line
-     *   change of adding `Proto.SMB` here **after** that run passes.
+     * - **SMB** — 2026-12-01, DDRXT4: the write round-trip's reads, plus the
+     *   pane's own listing of the share.  An SMB place is published now.
      */
-    private val READ_VERIFIED: Set<Proto> = setOf(Proto.SFTP)
+    private val READ_VERIFIED: Set<Proto> = setOf(Proto.SFTP, Proto.SMB)
 
     /** True when [proto]'s provider read round-trip has passed. */
     fun readVerified(proto: Proto): Boolean = proto in READ_VERIFIED
@@ -85,12 +81,69 @@ object NetworkGate {
      * it).  Asked by `DocUri.netRootRow` — the one builder both the provider's
      * root table and the picker's rows come from.
      */
-    fun publishes(place: Place): Boolean = readVerified(place.proto)
+    fun publishes(place: Place): Boolean = liveAnswers(place).publishes
 
     /**
      * True when the provider may write through [place]'s transport.  The one
      * question every write call site asks; it is per place because it is per
      * protocol.
      */
-    fun allows(place: Place): Boolean = verified(place.proto)
+    fun allows(place: Place): Boolean = liveAnswers(place).allows
+
+    /**
+     * The answers the app runs with: exactly the two allowlists, for [place]'s
+     * transport and nothing else about the place — unless [answersOverride] is
+     * set (tests only).
+     */
+    internal fun liveAnswers(place: Place): GateAnswers =
+        answersOverride?.invoke(place.proto)
+            ?: answersFor(place.proto, readVerified(place.proto), verified(place.proto))
+
+    /**
+     * A test hook, `null` in production: when set, [liveAnswers] asks it first
+     * and falls through to the allowlists for a `null` answer.
+     *
+     * It exists because every transport may be verified at a given time (both
+     * are, since 2026-12-01), and the `false` side of an answer must still be
+     * exercisable on the **live** path — `publishes`, the provider's root table,
+     * the picker's rows, the create guard and the flags — not only through
+     * [answersFor].  A test sets it, asserts, and restores it in a `finally`;
+     * nothing in the app reads or writes it.
+     */
+    internal var answersOverride: ((Proto) -> GateAnswers?)? = null
+
+    /**
+     * The rule as a value: **publication is the read round-trip** and
+     * **create/write is the write round-trip**, for [proto], and neither answer
+     * implies the other.
+     *
+     * This is the seam a test asks for the `false` side of an answer: the two
+     * allowlists contain whichever transports have been verified *on the phone*,
+     * and a test that hardcoded one of them as unverified would break the day it
+     * passes (which is exactly what happened when SMB was verified on 2026-12-01).
+     * A test asserts what each answer *implies* through this, and compares the
+     * live answer against the allowlists, so it never restates today's facts.
+     */
+    internal fun answersFor(
+        proto: Proto,
+        readVerified: Boolean,
+        writeVerified: Boolean,
+    ): GateAnswers = GateAnswers(proto, publishes = readVerified, allows = writeVerified)
 }
+
+/**
+ * The two answers for one transport (see [NetworkGate.answersFor]).
+ *
+ * Every surface that promises something about a place asks one of these two
+ * booleans — the published root row (`publishes`), the root's create flag, the
+ * document flags and the picker's create guard (`allows`) — so there is one
+ * place where "which transports are enabled" is decided and no second table.
+ */
+internal class GateAnswers(
+    /** The transport these answers are about. */
+    val proto: Proto,
+    /** Its provider **read** round-trip passed: publish the root and serve reads. */
+    val publishes: Boolean,
+    /** Its provider **write** round-trip passed: create, write, delete, rename. */
+    val allows: Boolean,
+)

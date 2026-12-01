@@ -176,13 +176,12 @@ the controller merges after the whole-branch verification.
   created a folder, moved the file into it, read it again and deleted both — plus
   the picker's own Save flow created a file on comrade. Server-side listing on
   comrade matched every step. A created file's row now reads
-  `flags=70` = write|delete|rename. **SMB is neither read- nor write-verified and
-  is not published**: no SMB read has ever faced a server (the device place
-  pointed at TEST-NET-1 and carried no password) because the share needs the
-  operator's `blazer` password typed on the phone. An SMB place has **no root
-  row** in `queryRoots` and no picker row until that read round-trip runs; then
-  write stays off until its write round-trip runs too. Both flips are one line
-  each in `NetworkGate`.
+  `flags=70` = write|delete|rename. **SMB is read- and write-verified
+  (2026-12-01, DDRXT4 `/mnt/DDRXT4/netprobe-scratch`)** through the same
+  third-party tree grant: create → 17 B write → exact read-back → rename →
+  append refused (file intact) → move → delete, tree empty; the share also lists
+  in the pane (`DDRXT4: connected`). Both gates now include `Proto.SMB`, so an
+  SMB place is published and writable.
 - Found and fixed on the way: `DocumentsContract.Root` numbers its flags from
   1<<0, so the old `ROOT_FLAG_LOCAL_ONLY = 4` / `ROOT_FLAG_SUPPORTS_CREATE = 8`
   were *SupportsRecents* / *SupportsSearch* — every root advertised two
@@ -214,8 +213,9 @@ the controller merges after the whole-branch verification.
   decoding at once. Final fix wave, device-checked: a place edited from
   `comrade@…` to `testuser@192.0.2.10` failed with `SSH connect timed out` on the
   **same pid** (32088), and edited back to comrade served a document again, still
-  the same pid. SMB place added with a share: store line present, `queryRoots`
-  does **not** list `net100`, `net100:` answers "No result found".
+  the same pid. SMB place added with the real share and password: `queryRoots`
+  lists `net100` once `Proto.SMB` is in the read gate, and after the write
+  round-trip the place is fully writable.
 - Installed after the final fix wave: `0.2-system`, versionCode 3600,
   lastUpdateTime **2026-12-01 02:58:55**, md5
   `55fca5131443c85cc6a2b1c97f016bfa`, 19,247,901 B. Suites at that commit: rust
@@ -229,14 +229,10 @@ the controller merges after the whole-branch verification.
    continues on `main` (`8e46132`); the `pane-clipboard` branch was deleted.
 1. Candidates, in the order I would take them:
    a. ~~Pane New / Paste~~ **shipped 2026-11-30 20:06** (summary above).
-   b. **Network roots** (plan phase 4): `fs-net` SSH "none" auth + app-owned
-      `known_hosts`, then publish `comrade` as a provider root and allow writes
-      only after a live SFTP `write_at` round-trip. **Tasks 1-6 + the final fix
-      wave are done on `network-places`** (see the summary above): SFTP read and
-      write verified, SMB neither, so an SMB place is **not published**; run one
-      SMB read round-trip (operator types the `blazer` share password on the
-      phone) to publish it, then one write round-trip to enable create. Open:
-      merge the branch after the whole-branch verification is signed off.
+   b. **Network roots** — **done 2026-12-01**: SFTP (comrade) and SMB (DDRXT4)
+      are both read- and write-verified through the provider; the branch
+      `network-places` is being merged into `main`. Deferred minors are listed in
+      `.superpowers/sdd/2026-11-30-network-places/progress.md`.
    c. **Restyle verification** — nobody has recorded how the installed build
       looks or behaves (wallpaper show-through, blur, holo overlay, icons).
 2. Everyday use: the operator uses the pane daily. Record any restyle or

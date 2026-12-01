@@ -3,6 +3,7 @@ package dev.blazer.files
 import dev.blazer.files.logic.PathRules
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.NetPlaces
+import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.Proto
 import dev.blazer.files.logic.ProviderTrust
 import dev.blazer.files.provider.DocIds
@@ -11,6 +12,7 @@ import dev.blazer.files.provider.DocumentOps
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -194,11 +196,10 @@ class PickerRulesTest {
 
     /**
      * Publish the raw root rows of [places] — the id arithmetic these rules are
-     * about — deliberately bypassing `NetworkGate.publishes`: an SMB place is not
-     * published by the app until its read round-trip runs (the publication gate
-     * has its own test, `NetworkGateTest.onlyAReadVerifiedTransportIsPublished`),
-     * and the paths above a place root can only be exercised on a place rooted at
-     * `/<share>`, which today means SMB.
+     * about — deliberately bypassing `NetworkGate.publishes`: the picker's
+     * create/publication rules ask the gate themselves (they have their own
+     * tests in `NetworkGateTest`), and a test of those rules must not depend on
+     * which transports happen to be verified today.
      */
     private fun publish(vararg places: Place) {
         DocIds.setNetworkRoots(
@@ -306,10 +307,13 @@ class PickerRulesTest {
 
     /**
      * The picker now shows places: the rows it publishes are the provider's own
-     * (`net<id>`, label, remote root), and only a place with a provider root
-     * **whose transport passed a read round-trip** is offered at all (final
-     * review, Important 2: an SMB place is not published until an SMB read has
-     * faced a server).
+     * (`net<id>`, label, remote root), and only a place whose transport passed a
+     * **read** round-trip is offered at all (final review, Important 2).
+     *
+     * Stated as the rule — published *iff* the transport's read answer **and** a
+     * provider root exists — so it holds whichever transports are verified.  The
+     * both-ways half asks the gate's seam with an explicit answer instead of
+     * hardcoding a transport as unread.
      */
     @Test
     fun onlyAReadVerifiedPlaceWithAProviderRootIsPublishedAndSupported() {
@@ -318,34 +322,60 @@ class PickerRulesTest {
         // An SMB place with no share has no provider root: the server root
         // cannot be listed, so it must not be offered (and no id is built).
         val broken = smb("", id = 101)
+        val places = listOf(sfp, nas, broken)
 
-        val rows = DocUri.netRootRows(listOf(sfp, nas, broken))
-        assertEquals("only the read-verified SFTP place", listOf("net1"), rows.map { it.id })
-        assertEquals("comrade", rows[0].title)
-        assertEquals(DocIds.Kind.NETWORK, rows[0].kind)
-        assertEquals("/", rows[0].path)
-        assertNull("SMB has no read round-trip yet", DocUri.netRootRow(nas))
+        val published = places.filter { DocUri.netRootRow(it) != null }
+        for (place in places) {
+            assertEquals(
+                "${place.label}: a row iff read-verified and rooted",
+                NetworkGate.readVerified(place.proto) && DocUri.netRootPathOf(place) != null,
+                DocUri.netRootRow(place) != null,
+            )
+        }
+        assertEquals(published.map { DocIds.netRootId(it.id) }, DocUri.netRootRows(places).map { it.id })
+        assertEquals(published.map { it.id }.toSet(), DocUri.supportedPlaceIds(places))
 
-        assertEquals(setOf(1), DocUri.supportedPlaceIds(listOf(sfp, nas, broken)))
-        assertNull("no row for a place without a provider root", DocUri.netRootRow(broken))
+        // The row of a published place names the provider root.
+        val row = DocUri.netRootRow(sfp) ?: throw AssertionError("comrade is published")
+        assertEquals("comrade", row.title)
+        assertEquals(DocIds.Kind.NETWORK, row.kind)
+        assertEquals("/", row.path)
+
+        // Both directions for one place, through the gate's seam: unread is
+        // unpublished even when writable, read is published even when not
+        // writable, and a rootless place is never published.
+        val unread = NetworkGate.answersFor(Proto.SMB, readVerified = false, writeVerified = true)
+        assertNull("write alone publishes nothing", DocUri.netRootRow(nas, unread))
+        val read = NetworkGate.answersFor(Proto.SMB, readVerified = true, writeVerified = false)
+        assertNotNull("a read-verified place is published", DocUri.netRootRow(nas, read))
+        assertNull("no row for a place without a provider root", DocUri.netRootRow(broken, read))
 
         // A duplicate id must not become two rows for one place.
         assertEquals(1, DocUri.netRootRows(listOf(sfp, sfp.copy(label = "again"))).size)
     }
 
     /**
-     * A create is offered only for a place whose transport passed its provider
-     * round-trip (task 6): the picker must refuse a create that would fail on
-     * save, and it must do so per place, not per kind.
+     * A create is offered only where the transport passed its provider **write**
+     * round-trip *and* the place is published (task 6): the picker must refuse a
+     * create that would fail on save, and it must do so per place, not per kind.
      */
     @Test
     fun createInAPlaceIsOfferedOnlyWhenItsTransportPassed() {
         val sftp = NetPlaces.COMRADE
         val nas = smb("ddrxt4")
         publish(sftp, nas)
-        assertTrue("SFTP passed its round-trip (comrade)", DocUri.netCreateAllowed(sftp))
-        assertFalse("SMB has not run its round-trip yet", DocUri.netCreateAllowed(nas))
-        assertFalse("an unpublished place never offers create", DocUri.netCreateAllowed(smb("ddrxt4", id = 200)))
+        for (place in listOf(sftp, nas)) {
+            assertEquals("${place.label}: create iff writable", NetworkGate.allows(place), DocUri.netCreateAllowed(place))
+        }
+
+        // Both answers, through the seam, and publication checked first.
+        assertTrue(DocUri.netCreateAllowed(nas, NetworkGate.answersFor(Proto.SMB, true, true)))
+        assertFalse("published but read-only", DocUri.netCreateAllowed(nas, NetworkGate.answersFor(Proto.SMB, true, false)))
+        assertFalse("writable but unpublished", DocUri.netCreateAllowed(nas, NetworkGate.answersFor(Proto.SMB, false, true)))
+
+        // A place the provider does not publish never offers create.
+        assertFalse("a place without a root row", DocUri.netCreateAllowed(smb("", id = 201)))
+        assertFalse("a place whose root the provider did not register", DocUri.netCreateAllowed(smb("ddrxt4", id = 200)))
     }
 
     /**
@@ -409,11 +439,19 @@ class PickerRulesTest {
         val sftp = NetPlaces.COMRADE
         val nas = smb("ddrxt4")
         publish(sftp, nas)
-        assertTrue("a new folder inside a verified place", DocUri.netCreateAllowed(sftp))
-        assertTrue("a new file inside a verified place", DocUri.netCreateAllowed(sftp))
-        assertFalse("no new entry in an unverified place", DocUri.netCreateAllowed(nas))
-        // The rule is the flag's arithmetic, not a picker-local choice, so a
-        // gate that flips flips this guard with it.
+        // A folder and a file are one rule: the root flag's arithmetic for that
+        // place, from the gate's answer — never a picker-local choice, and the
+        // same answer the provider's `queryRoots` publishes.
+        for (place in listOf(sftp, nas)) {
+            assertEquals(
+                "${place.label}: the New button follows the root flag",
+                DocumentOps.rootSupportsCreate(
+                    DocumentOps.rootFlags(DocIds.Kind.NETWORK, netWrites = NetworkGate.allows(place))
+                ),
+                DocUri.netCreateAllowed(place),
+            )
+        }
+        // The arithmetic itself, both ways.
         assertFalse(DocumentOps.rootSupportsCreate(0))
         assertFalse(DocumentOps.rootSupportsCreate(DocumentOps.ROOT_FLAG_LOCAL_ONLY))
         assertTrue(DocumentOps.rootSupportsCreate(DocumentOps.ROOT_FLAG_SUPPORTS_CREATE))

@@ -1,6 +1,7 @@
 package dev.blazer.files.provider
 
 import dev.blazer.files.host.HostRegistry
+import dev.blazer.files.logic.GateAnswers
 import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.PathRules
 import dev.blazer.files.logic.Place
@@ -225,10 +226,19 @@ object DocUri {
      *
      * This is the publication gate: the provider's root table, the picker's own
      * rows and the picker's create/tree URIs all come from here, so an unread
-     * transport (SMB today) is offered nowhere and its docIds do not decode.
+     * transport is offered nowhere and its docIds do not decode.
      */
-    fun netRootRow(place: Place): DocIds.Root? {
-        if (!NetworkGate.publishes(place)) return null
+    fun netRootRow(place: Place): DocIds.Root? = netRootRow(place, NetworkGate.liveAnswers(place))
+
+    /**
+     * [netRootRow] for an explicit gate answer (the seam of
+     * `NetworkGate.answersFor`): the row exists **iff** [answers] publishes the
+     * place, whatever the allowlists contain today.  A test asks this with both
+     * answers, so the rule is exercised in both directions without hardcoding a
+     * transport as unverified.
+     */
+    internal fun netRootRow(place: Place, answers: GateAnswers): DocIds.Root? {
+        if (!answers.publishes) return null
         netRootPathOf(place) ?: return null
         return DocIds.Root(
             id = DocIds.netRootId(place.id),
@@ -254,16 +264,26 @@ object DocUri {
         places.filter { netRootRow(it) != null }.mapTo(LinkedHashSet()) { it.id }
 
     /**
-     * True when a create inside [place] will not fail on save: only when the
-     * transport's provider round-trip has passed (`NetworkGate.allows`), which
-     * is the same answer the published root row's `Root.FLAG_SUPPORTS_CREATE`
-     * comes from.  Task 4 minor (f): this used to be a per-kind rule, so a
-     * verified SFTP place and an unverified SMB one got the same answer.
+     * True when a create inside [place] will not fail on save: the place is
+     * published (its root row exists) and its transport's **write** round-trip
+     * passed (`NetworkGate.allows`), which is the same answer the published root
+     * row's `Root.FLAG_SUPPORTS_CREATE` comes from.  Task 4 minor (f): this used
+     * to be a per-kind rule, so a verified and an unverified place got one
+     * answer.
      */
-    fun netCreateAllowed(place: Place): Boolean {
-        if (netRootRow(place) == null) return false
+    fun netCreateAllowed(place: Place): Boolean =
+        netCreateAllowed(place, NetworkGate.liveAnswers(place))
+
+    /**
+     * [netCreateAllowed] for an explicit gate answer (the seam of
+     * `NetworkGate.answersFor`): published **and** writable, both from
+     * [answers].  A test asks it with all four combinations, so publication and
+     * the write answer are each seen to matter on their own.
+     */
+    internal fun netCreateAllowed(place: Place, answers: GateAnswers): Boolean {
+        if (netRootRow(place, answers) == null) return false
         if (DocIds.root(DocIds.netRootId(place.id)) == null) return false
-        return DocumentOps.netRootSupportsCreate(NetworkGate.allows(place))
+        return DocumentOps.netRootSupportsCreate(answers.allows)
     }
 
     /**

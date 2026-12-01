@@ -115,9 +115,10 @@ class ProviderWriteRulesTest {
             assertEquals("$kind dir", 0, dir and DocumentOps.FLAG_SUPPORTS_WRITE)
         }
 
-        // An unverified transport (SMB today) writes nowhere, so it promises
-        // nothing; a place whose round-trip passed (SFTP) serves every
-        // operation, and the gate is what decides (task 6).
+        // An unverified transport writes nowhere, so it promises nothing; a
+        // place whose round-trip passed serves every operation, and the gate is
+        // what decides (task 6).  Driven by the `netWrites` answer, not by which
+        // protocols happen to be verified today.
         assertEquals(
             0,
             DocumentOps.documentFlags(

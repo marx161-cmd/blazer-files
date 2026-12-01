@@ -286,8 +286,9 @@ class DocumentOpsTest {
 
     @Test
     fun aNetworkDocumentAdvertisesNothingUntilItsTransportWasVerified() {
-        // An unverified transport (SMB today) writes nowhere: the flag would be
-        // a promise broken on use.  The default is the closed answer.
+        // An unverified transport writes nowhere: the flag would be a promise
+        // broken on use.  The default is the closed answer, whatever the
+        // allowlists contain.
         for (isDir in listOf(false, true)) {
             for (isRoot in listOf(false, true)) {
                 assertEquals(

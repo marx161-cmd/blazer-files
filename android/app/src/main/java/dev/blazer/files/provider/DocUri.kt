@@ -147,6 +147,45 @@ object DocUri {
     fun netTreeDocumentIdAt(place: Place, path: ByteArray): String? = netDocumentIdAt(place, path)
 
     /**
+     * The place that owns [path] among [places], or `null` when none contains
+     * it — the pane's "which place is this folder in?".
+     *
+     * The longest provider root wins: an SMB share (`/ddrxt4`) beats an SFTP
+     * place rooted at `/`.  On an equal root every SFTP place is rooted at `/`,
+     * so the place whose [Place.panePath] is a prefix of [path] wins (a second
+     * place added for `/srv/media` owns its own folders), and a deeper start
+     * folder beats a shallower one.  Otherwise the first place in [places] stays,
+     * so adding a place can never take a folder another one already owned.
+     *
+     * Deliberately returns `null` rather than "some place": attaching a folder
+     * to the wrong place hands out a valid id for another server's file.
+     */
+    fun netPlaceContaining(places: List<Place>, path: ByteArray): Place? {
+        val canonical = PathRules.canonicalizeBytes(path) ?: return null
+        var best: Place? = null
+        var bestRoot = -1
+        var bestStart = -1
+        for (place in places) {
+            val root = netRootPathOf(place) ?: continue
+            if (!isPrefix(root, canonical)) continue
+            val startPath = PathRules.canonicalizeBytes(
+                place.panePath().toByteArray(Charsets.UTF_8)
+            )
+            val start = if (startPath != null && isPrefix(startPath, canonical)) {
+                startPath.size
+            } else {
+                -1
+            }
+            if (root.size > bestRoot || (root.size == bestRoot && start > bestStart)) {
+                best = place
+                bestRoot = root.size
+                bestStart = start
+            }
+        }
+        return best
+    }
+
+    /**
      * True when [path] is inside [place]'s provider root, segment-aware
      * (`/ddrxt4` does not contain `/ddrxt42`, and an SMB place's share is not
      * the server root).

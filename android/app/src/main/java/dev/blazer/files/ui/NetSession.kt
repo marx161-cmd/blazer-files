@@ -9,6 +9,7 @@ import dev.blazer.files.logic.NetStates
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceStore
+import dev.blazer.files.provider.ProviderIo
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -95,13 +96,18 @@ object NetSession {
 
     /**
      * Drop a place from the bridge: its own id and the fallback probe slot
-     * (`1000 + id`, see [probe]).  Without this the native table would hold a
-     * removed place's password until the process dies.  Task 5 calls this when
-     * the owner removes a place.
+     * (`1000 + id`, see [probe]), **and** from the provider's table.  Without
+     * this the native table would hold a removed place's password until the
+     * process dies, and a document another app already holds for the place
+     * would stay readable.  [load] calls this for every id that disappeared, and
+     * the pane calls it when the owner removes a place.
      */
     fun forget(id: Int) {
         NativeBridge.nativeNetPlaceClear(Core.ctx, id)
         NativeBridge.nativeNetPlaceClear(Core.ctx, 1000 + id)
+        // The provider has its own context (its own place table): a removal
+        // clears both, never just the one the pane happens to be using.
+        ProviderIo.forgetNet(id)
         statuses.remove(id)
         activeHost.remove(id)
         registered.remove(id)
@@ -205,11 +211,11 @@ object NetSession {
             return
         }
         // Probe answers "something listens"; the listing is the real test.
-        // (An SMB place's pane path is its share-relative folder; joining it to
-        // the backend root arrives with the transport work.)
+        // The folder is the place's pane path (`/share[/path]` for SMB), never
+        // the stored share-relative text, which no backend can list.
         val id = NativeBridge.nativeList(
             Core.ctx,
-            Core.netLocation(place.spec(hostIndex), PathBytes.of(place.relativePath)),
+            Core.netLocation(place.spec(hostIndex), PathBytes.of(place.panePath())),
             0,
             false,
             false,

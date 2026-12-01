@@ -2,6 +2,8 @@ package dev.blazer.files
 
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.PlaceError
+import dev.blazer.files.logic.PlaceField
 import dev.blazer.files.logic.PlaceStore
 import dev.blazer.files.logic.Proto
 import org.junit.Assert.assertEquals
@@ -284,6 +286,113 @@ class NetPlacesTest {
         // A user-added place has one host.
         assertEquals(1, sftp().hosts.size)
         assertEquals(1, NetPlaces.parseNewPlace("n", "u@h:22", "/", 100).getOrThrow().hosts.size)
+    }
+
+    @Test
+    fun aPlacesPanePathIsTheAbsolutePathItsRootRowOpens() {
+        // SFTP: the stored start folder is already absolute.
+        assertEquals("/home/comrade", NetPlaces.COMRADE.panePath())
+        assertEquals("/data", sftp().panePath())
+        // SMB: the stored folder is share-relative, so the pane's path joins the
+        // share to the server root — the row's own path must be one the backend
+        // can list, and a share-relative one cannot be opened at all.
+        assertEquals("/DDRXT4/media", smb().panePath())
+        assertEquals("/DDRXT4", smb().copy(relativePath = "DDRXT4").panePath())
+        // A stray leading or trailing slash is not doubled.
+        assertEquals("/DDRXT4/media", smb().copy(relativePath = "/DDRXT4/media/").panePath())
+        // The stored form is untouched: the codec keeps the share-relative text.
+        assertEquals("DDRXT4/media", smb().relativePath)
+        // A share the store let through without one still yields the root.
+        assertEquals("/", smb().copy(relativePath = "").panePath())
+    }
+
+    @Test
+    fun theDialogBuildsAnSmbPlaceWithItsShareAndDomain() {
+        val place = NetPlaces.parseNewPlace(
+            label = "archive",
+            address = "alice@nas.lan",
+            startPath = "DDRXT4/media",
+            id = 100,
+            proto = Proto.SMB,
+            domain = "WORKGROUP",
+        ).getOrThrow()
+        assertEquals(Proto.SMB, place.proto)
+        // SMB's default port is 445, not SFTP's 22.
+        assertEquals(445, place.port)
+        assertEquals("WORKGROUP", place.domain)
+        assertEquals("alice", place.user)
+        assertEquals("DDRXT4/media", place.relativePath)
+        assertEquals("/DDRXT4/media", place.panePath())
+        assertEquals("smb://WORKGROUP\\alice@nas.lan:445", place.spec())
+        // The dialog's answer is a place the store can hold and read back.
+        assertEquals(place, NetPlaces.decode(NetPlaces.encode(place), 999))
+
+        // The domain is optional, and a port may be typed.
+        val plain = NetPlaces.parseNewPlace(
+            "", "bob@nas.lan:1445", "/share/x", 101, Proto.SMB, " ",
+        ).getOrThrow()
+        assertNull(plain.domain)
+        assertEquals(1445, plain.port)
+        // The leading slash of a pasted folder is dropped: the store keeps the
+        // share-relative form, and `panePath()` puts the one slash back.
+        assertEquals("share/x", plain.relativePath)
+        assertEquals("/share/x", plain.panePath())
+        assertEquals("nas.lan", plain.label)
+
+        // A place with no share has no root to open, so it is refused — and the
+        // dialog points at the folder field, not at the address.
+        val noShare = NetPlaces.parseNewPlace("nas", "u@h", "/", 100, Proto.SMB, null)
+            .exceptionOrNull()
+        assertTrue("a share is required: $noShare", noShare is PlaceError)
+        assertEquals(PlaceField.PATH, (noShare as PlaceError).field)
+        assertTrue(noShare.message!!.contains("share"))
+        // A backslash cannot survive the store line's `/`-shaped folder.
+        val backslash = NetPlaces.parseNewPlace("nas", "u@h", "share\\x", 100, Proto.SMB, null)
+            .exceptionOrNull()
+        assertEquals(PlaceField.PATH, (backslash as PlaceError).field)
+        // A domain travels in front of the user as one backslash, so it may not
+        // carry one of its own.
+        val badDomain = NetPlaces.parseNewPlace("nas", "u@h", "share", 100, Proto.SMB, "a\\b")
+            .exceptionOrNull()
+        assertEquals(PlaceField.DOMAIN, (badDomain as PlaceError).field)
+    }
+
+    @Test
+    fun theDialogRefusesABackslashInAnSftpAddress() {
+        // SFTP has no domain: `a\b@host` would be stored, then silently dropped
+        // by the next read (the codec refuses it), so the dialog stops it first.
+        val refused = NetPlaces.parseNewPlace("nas", "WORKGROUP\\alice@nas.lan", "/data", 101)
+            .exceptionOrNull()
+        assertTrue("a backslash must not reach the store: $refused", refused is PlaceError)
+        assertEquals(PlaceField.ADDRESS, (refused as PlaceError).field)
+
+        // The same address is fine as SMB, where the domain is part of it.
+        val smb = NetPlaces.parseNewPlace(
+            "nas", "WORKGROUP\\alice@nas.lan", "DDRXT4", 101, Proto.SMB, null,
+        ).getOrThrow()
+        assertEquals("WORKGROUP", smb.domain)
+        assertEquals("alice", smb.user)
+        assertEquals("DDRXT4", smb.relativePath)
+
+        // Which field a refusal names, so the dialog can mark it.
+        assertEquals(
+            PlaceField.ADDRESS,
+            (NetPlaces.parseNewPlace("n", "no-at-sign", "/", 100).exceptionOrNull() as PlaceError).field,
+        )
+        assertEquals(
+            PlaceField.PATH,
+            (NetPlaces.parseNewPlace("n", "u@h", "relative", 100).exceptionOrNull() as PlaceError).field,
+        )
+        assertEquals(
+            PlaceField.NAME,
+            (NetPlaces.parseNewPlace("a|b", "u@h", "/", 100).exceptionOrNull() as PlaceError).field,
+        )
+        assertEquals(
+            PlaceField.PATH,
+            (NetPlaces.parseNewPlace("n", "u@h", "/a|b", 100).exceptionOrNull() as PlaceError).field,
+        )
+        // Still the SFTP default for the four-argument shape of the old dialog.
+        assertEquals(Proto.SFTP, NetPlaces.parseNewPlace("n", "u@h", "/", 100).getOrThrow().proto)
     }
 
     private fun illegalArgument(block: () -> Unit): IllegalArgumentException? = try {

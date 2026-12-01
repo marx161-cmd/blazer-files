@@ -2,6 +2,7 @@ package dev.blazer.files
 
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.Proto
 import dev.blazer.files.provider.DocIds
 import dev.blazer.files.provider.DocUri
 import org.junit.After
@@ -257,6 +258,61 @@ class DocUriTest {
         // we do not publish must not be handed out.
         assertNull(DocUri.netDocumentIdFor(place, ByteArray(0)))
         assertNull(DocUri.netDocumentIdFor(place.copy(id = 100), bytes("x")))
+    }
+
+    @Test
+    fun twoPlacesOnOneServerAreToldApartByTheirStartFolder() {
+        // Every SFTP place is provider-rooted at `/`, so the root alone cannot
+        // say which place owns a folder.  The place whose start folder is a
+        // prefix of the path wins; on an exact tie the store order does, so
+        // adding a place never takes a folder another one already owned.
+        val comrade = NetPlaces.COMRADE
+        val srv = comrade.copy(id = 100, label = "media", relativePath = "/srv/media")
+        val places = listOf(comrade, srv)
+        assertEquals(
+            NetPlaces.PLACE_COMRADE,
+            DocUri.netPlaceContaining(places, bytes("/home/comrade/notes/x.txt"))!!.id,
+        )
+        assertEquals(100, DocUri.netPlaceContaining(places, bytes("/srv/media"))!!.id)
+        assertEquals(100, DocUri.netPlaceContaining(places, bytes("/srv/media/film.mkv"))!!.id)
+        // A name that merely starts with the same letters is not the folder.
+        assertEquals(
+            NetPlaces.PLACE_COMRADE,
+            DocUri.netPlaceContaining(places, bytes("/srv/media-old/x"))!!.id,
+        )
+        // Neither start folder is a prefix: the first place in store order wins,
+        // and the answer is stable whichever place was looked at first.
+        assertEquals(
+            NetPlaces.PLACE_COMRADE,
+            DocUri.netPlaceContaining(places, bytes("/etc/passwd"))!!.id,
+        )
+        assertEquals(
+            100,
+            DocUri.netPlaceContaining(listOf(srv, comrade), bytes("/etc/passwd"))!!.id,
+        )
+
+        // A longer provider root still beats a start folder: an SMB share is a
+        // root of its own, so its folder is not comrade's.
+        val nas = Place(
+            id = 101,
+            label = "nas",
+            proto = Proto.SMB,
+            user = "alice",
+            hosts = listOf("nas.lan"),
+            port = 445,
+            domain = null,
+            relativePath = "DDRXT4",
+            subtitle = "SMB",
+        )
+        assertEquals(101, DocUri.netPlaceContaining(listOf(comrade, nas), bytes("/DDRXT4/x"))!!.id)
+        assertEquals(
+            NetPlaces.PLACE_COMRADE,
+            DocUri.netPlaceContaining(listOf(comrade, nas), bytes("/home/comrade"))!!.id,
+        )
+        // Nothing contains it: no place, never a guess at "some place".
+        assertNull(DocUri.netPlaceContaining(listOf(nas), bytes("/")))
+        assertNull(DocUri.netPlaceContaining(emptyList(), bytes("/home/comrade")))
+        assertNull("a relative path is not a place path", DocUri.netPlaceContaining(listOf(srv), bytes("srv/media")))
     }
 
     // ------------------------------------------------------------ primary volume

@@ -51,7 +51,39 @@ data class Place(
             if (share.isEmpty()) "/" else "/$share"
         }
     }
+
+    /**
+     * The folder the pane starts at, as a path **inside** [providerRootPath]:
+     * an SFTP place's start folder is already absolute; an SMB place's is
+     * share-relative, so the share is joined to the server root
+     * (`share[/path]` -> `/share[/path]`).
+     *
+     * Everything the pane treats as a place folder — the roots row's own path,
+     * the warm-up listing, a tap on an SMB row — uses this, never
+     * [relativePath]: a share-relative row cannot be listed, so an SMB place
+     * could not be opened at all.
+     */
+    fun panePath(): String = when (proto) {
+        Proto.SFTP -> relativePath
+        Proto.SMB -> {
+            val rel = relativePath.trim().trim('/')
+            if (rel.isEmpty()) providerRootPath() else "/$rel"
+        }
+    }
 }
+
+/**
+ * Which dialog field a refused place came from, so the dialog marks the field
+ * the owner has to change instead of guessing from the message text.
+ */
+enum class PlaceField { NAME, ADDRESS, DOMAIN, PATH }
+
+/**
+ * A place the "add / edit place" dialog collected that cannot be stored, and
+ * where it went wrong.  An [IllegalArgumentException], so a caller that only
+ * knows the old contract still catches it.
+ */
+class PlaceError(val field: PlaceField, message: String) : IllegalArgumentException(message)
 
 /** `[domain\]user@host:port` — the authority of a spec and of a store line. */
 private fun authority(domain: String?, user: String, host: String, port: Int): String {
@@ -99,63 +131,97 @@ object NetPlaces {
             ?: (FIRST_ADDED_ID - 1)) + 1
 
     /**
-     * Parse what the "add place" dialog collected: `user@host[:port]` and a
-     * start folder.  Returns null with a reason when the text cannot be a
-     * place, so the dialog can keep its input.
+     * Parse what the "add / edit place" dialog collected: the protocol, a
+     * `user@host[:port]` address, the SMB domain (optional) and the start
+     * folder (`/path` for SFTP, `share[/path]` for SMB).  Returns a failure
+     * with a reason when the text cannot be a place, so the dialog can keep the
+     * owner's input and mark the field the reason names.
      *
-     * The dialog has no protocol or SMB-domain field yet; it builds SFTP
-     * places, as before (the protocol picker arrives with the add/edit work).
+     * The result is always a place the store can hold and read back: the
+     * authority goes through the same [parseAuthority] the codec's decoder
+     * uses, so the dialog cannot create a place that silently vanishes on the
+     * next start.  An SFTP place has no domain, and a backslash in its address
+     * is refused here instead of being stored and then dropped.
      */
     fun parseNewPlace(
         label: String,
         address: String,
         startPath: String,
         id: Int,
+        proto: Proto = Proto.SFTP,
+        domain: String? = null,
     ): Result<Place> {
         // A store line is pipe-separated: a separator or a line break inside a
         // free-text field would silently lose the place on the next start.
-        if (listOf(label, address, startPath).any {
-                it.contains('|') || it.contains('\n') || it.contains('\r')
+        val dom = domain?.trim()?.takeIf { it.isNotEmpty() }
+        when {
+            breaks(label) -> return Result.failure(PlaceError(PlaceField.NAME, "No | in a name"))
+            breaks(address) -> return Result.failure(PlaceError(PlaceField.ADDRESS, "No | in an address"))
+            breaks(startPath) -> return Result.failure(PlaceError(PlaceField.PATH, "No | in a folder"))
+            dom != null && breaks(dom) ->
+                return Result.failure(PlaceError(PlaceField.DOMAIN, "No | in a domain"))
+        }
+        if (proto == Proto.SFTP && (dom != null || address.contains('\\'))) {
+            return Result.failure(
+                PlaceError(PlaceField.ADDRESS, "An SFTP address cannot contain a backslash")
+            )
+        }
+        if (dom != null && dom.contains('\\')) {
+            return Result.failure(PlaceError(PlaceField.DOMAIN, "A domain cannot contain a backslash"))
+        }
+        val raw = address.trim().removePrefix("sftp://").removePrefix("smb://")
+        if (raw.isEmpty()) {
+            return Result.failure(PlaceError(PlaceField.ADDRESS, "Enter user@host"))
+        }
+        // One host per place: a comma separates a store line's host list, and
+        // the dialog adds a single host, so it may not appear in the address.
+        if (raw.substringAfter('@').contains(',')) {
+            return Result.failure(PlaceError(PlaceField.ADDRESS, "One host per place"))
+        }
+        val defaultPort = if (proto == Proto.SMB) SMB_PORT else SFTP_PORT
+        val text = if (dom == null) raw else "$dom\\$raw"
+        val auth = parseAuthority(text, defaultPort, proto)
+            ?: return Result.failure(PlaceError(PlaceField.ADDRESS, "Use user@host[:port]"))
+        val path = startPath.trim()
+        val relativePath = when (proto) {
+            Proto.SFTP -> if (path.isEmpty()) "/" else path
+            // The place's root is the share, so the start folder is
+            // share-relative: a pasted `/share/x` would become `//share/x` once
+            // [panePath] joins it to the server root, so the slashes are dropped.
+            Proto.SMB -> path.trim('/').trim()
+        }
+        if (proto == Proto.SFTP) {
+            if (!relativePath.startsWith("/")) {
+                return Result.failure(
+                    PlaceError(PlaceField.PATH, "The start folder must be absolute")
+                )
             }
-        ) {
-            return Result.failure(IllegalArgumentException("No | or line breaks in a place"))
-        }
-        val trimmed = address.trim().removePrefix("sftp://")
-        if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("Enter user@host"))
-        val (user, hostPort) = trimmed.split('@').let {
-            if (it.size != 2) return Result.failure(IllegalArgumentException("Use user@host"))
-            it[0] to it[1]
-        }
-        if (user.isBlank()) {
-            return Result.failure(IllegalArgumentException("Enter a user name"))
-        }
-        val host = hostPort.substringBefore(':').trim()
-        // A comma separates the host list in a store line, so one host may not
-        // contain one; the dialog adds a single host per place.
-        if (host.isEmpty() || host.contains('/') || host.contains(',')) {
-            return Result.failure(IllegalArgumentException("Enter a host name"))
-        }
-        val port = hostPort.substringAfter(':', SFTP_PORT.toString()).trim().toIntOrNull()
-            ?: return Result.failure(IllegalArgumentException("The port is not a number"))
-        if (port !in 1..65535) return Result.failure(IllegalArgumentException("Bad port"))
-        val path = if (startPath.trim().isEmpty()) "/" else startPath.trim()
-        if (!path.startsWith("/")) {
-            return Result.failure(IllegalArgumentException("The start folder must be absolute"))
+        } else {
+            if (relativePath.isEmpty()) {
+                return Result.failure(PlaceError(PlaceField.PATH, "Enter a share"))
+            }
+            if (relativePath.contains('\\')) {
+                return Result.failure(PlaceError(PlaceField.PATH, "Use / between folders"))
+            }
         }
         return Result.success(
             Place(
                 id = id,
-                label = label.trim().ifEmpty { host },
-                proto = Proto.SFTP,
-                user = user,
-                hosts = listOf(host),
-                port = port,
-                domain = null,
-                relativePath = path,
-                subtitle = subtitleOf(Proto.SFTP),
+                label = label.trim().ifEmpty { auth.hosts.first() },
+                proto = proto,
+                user = auth.user,
+                hosts = auth.hosts,
+                port = auth.port,
+                domain = auth.domain,
+                relativePath = relativePath,
+                subtitle = subtitleOf(proto),
             )
         )
     }
+
+    /** True when [field] would break the pipe-separated store line. */
+    private fun breaks(field: String): Boolean =
+        field.contains('|') || field.contains('\n') || field.contains('\r')
 
     /**
      * `proto|label|user[@domain]@host1,host2:port|relativePath|id` — the store

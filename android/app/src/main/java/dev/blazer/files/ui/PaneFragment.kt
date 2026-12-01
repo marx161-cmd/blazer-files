@@ -27,6 +27,7 @@ import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.host.HostSource
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.JobSources
+import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.NetStates
 import dev.blazer.files.logic.PaneLocation
 import dev.blazer.files.logic.Place
@@ -64,6 +65,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         fun onSortRequested(source: PaneFragment)
         fun onHiddenToggled(source: PaneFragment)
         fun onSearchRequested(source: PaneFragment)
+        /** A place's own menu (edit / remove), asked by a long press on its row. */
+        fun onPlaceLongPress(place: Place)
     }
 
     /** Picker face hook: return true from onFile to consume the click. */
@@ -421,24 +424,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     /**
      * The place whose provider root contains [path], longest root first — an SMB
-     * share (`/ddrxt4`) beats an SFTP place rooted at `/`.  `null` when no
-     * offered place contains it, so a caller can never silently get "some
-     * place": the fallback used to be `places.firstOrNull()`, which attached an
-     * SMB folder to comrade.
+     * share (`/ddrxt4`) beats an SFTP place rooted at `/`.  On an equal root
+     * (every SFTP place is rooted at `/`) the place whose start folder is a
+     * prefix wins, so two SFTP places are told apart by where they open.
+     * `null` when no offered place contains it, so a caller can never silently
+     * get "some place": the fallback used to be `places.firstOrNull()`, which
+     * attached an SMB folder to comrade.
      */
-    private fun placeContaining(path: PathBytes): Place? {
-        var best: Place? = null
-        var bestLength = -1
-        for (place in offeredPlaces()) {
-            if (!netRootContains(place, path)) continue
-            val length = DocUri.netRootPathOf(place)?.size ?: 0
-            if (length > bestLength) {
-                best = place
-                bestLength = length
-            }
-        }
-        return best
-    }
+    private fun placeContaining(path: PathBytes): Place? =
+        DocUri.netPlaceContaining(offeredPlaces(), path.bytes)
 
     /** The places whose root row this pane offers (a picker offers fewer). */
     private fun offeredPlaces(): List<Place> = sources
@@ -524,7 +518,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             out.add(
                 RootItem(
                     place.label,
-                    place.relativePath,
+                    // The pane's path, not the stored folder: an SMB place's
+                    // start folder is share-relative and could not be listed.
+                    place.panePath(),
                     -1,
                     place.subtitle,
                     Core.KIND_NET,
@@ -784,6 +780,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                     finishLoad(node, then)
                 }
             } else {
+                if (kind == Core.KIND_NET) {
+                    // A place must be in the bridge's table before a listing of
+                    // it: the backend looks the credentials up by root, and the
+                    // warm-up probe may not have run yet (pane B opens on
+                    // comrade).  Idempotent and cheap for a registered place.
+                    NetSession.configure()
+                }
                 val location = runCatching { locationFor(kind, path) }.getOrNull()
                 if (location == null) {
                     Core.main {
@@ -985,7 +988,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     override fun onLongClick(row: Row, anchor: View): Boolean {
-        if (row.isRootRow) return false
+        if (row.isRootRow) {
+            // A place the owner added has its own menu (edit / remove).  The
+            // built-in comrade place is the app's own root, not the owner's, so
+            // its row keeps the plain expand/collapse tap.
+            val place = row.root?.placeId?.let { NetSession.place(it) } ?: return false
+            if (place.id < NetPlaces.FIRST_ADDED_ID) return false
+            host.onPlaceLongPress(place)
+            return true
+        }
         showRowMenu(row)
         return true
     }
@@ -1692,9 +1703,17 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (::adapter.isInitialized) adapter.notifyDataSetChanged()
     }
 
-    /** Rebuild the roots list (a place was added, or providers changed). */
+    /** Rebuild the roots list (a place was added or removed, or providers changed). */
     fun reloadSources() {
         if (!isAdded || destroyed) return
+        // A place the store no longer has must stop being this pane's context:
+        // otherwise every folder under it keeps being listed through a place
+        // whose native registration is gone.
+        val current = netPlace
+        if (current != null && NetSession.place(current.id) == null) {
+            netPlace = null
+            resetTree()
+        }
         sources = offered(localSources())
         rebuildRows()
     }

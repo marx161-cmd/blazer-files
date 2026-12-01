@@ -150,6 +150,24 @@ object ProviderIo {
     }
 
     /**
+     * Drop [id] from this provider's own native place table and from the
+     * registration memory, so a document another app already holds for a place
+     * the owner removed cannot go on using its password.
+     *
+     * Safe before the context exists (nothing was registered then) and cheap
+     * otherwise: two table removals, like the pane's `NetSession.forget`.  Both
+     * slots the pane uses are cleared — the place's own id and the fallback
+     * probe slot (`1000 + id`).
+     */
+    fun forgetNet(id: Int) {
+        netRegistrations.remove(id)
+        val ctx = handle
+        if (ctx == 0L) return
+        NativeBridge.nativeNetPlaceClear(ctx, id)
+        NativeBridge.nativeNetPlaceClear(ctx, 1000 + id)
+    }
+
+    /**
      * Termux's `~/.ssh/config`, the file the pane resolves identities from, or
      * `null` when this uid cannot read it (the resolve then falls back to the
      * default key path, as the pane does).

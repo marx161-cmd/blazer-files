@@ -13,12 +13,17 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.view.LayoutInflater
+import android.view.Menu
+import android.view.MenuItem
 import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -32,9 +37,13 @@ import dev.blazer.files.logic.FileClipboard
 import dev.blazer.files.logic.GlassPalette
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.NetStates
+import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.PlaceError
+import dev.blazer.files.logic.PlaceField
 import dev.blazer.files.logic.PlaceStore
+import dev.blazer.files.logic.Proto
 import dev.blazer.files.logic.SelectionEntry
 import dev.blazer.files.provider.DocUri
 import dev.blazer.files.ui.holo.HoloMode
@@ -91,23 +100,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         toolbar = findViewById(R.id.toolbar)
         setSupportActionBar(toolbar)
         toolbar.title = getString(if (isPicker()) R.string.picker_title_open else R.string.app_name)
-        toolbar.inflateMenu(R.menu.pane)
-        if (isPicker()) {
-            // A picker shows the places but does not edit them: adding a place
-            // is the browser's job (task 5), so its menu item stays out here.
-            toolbar.menu.removeItem(R.id.menu_add_place)
-        }
-        toolbar.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                R.id.menu_display -> { showDisplayDialog(); true }
-                R.id.menu_theme -> { showThemeDialog(); true }
-                R.id.menu_sort -> { showSortDialog(); true }
-                R.id.menu_panes -> { togglePaneLayout(); true }
-                R.id.menu_holo -> { showHoloDialog(); true }
-                R.id.menu_add_place -> { showAddPlaceDialog(); true }
-                else -> false
-            }
-        }
+        // The menu is the support action bar's own (`onCreateOptionsMenu`): a
+        // direct `toolbar.inflateMenu` here was replaced by the AppCompat
+        // delegate when the options panel was created, so on a device the
+        // toolbar showed no overflow button at all — no way to add a place.
 
         panes = findViewById(R.id.panes)
         destinationBar = findViewById(R.id.destination_bar)
@@ -121,10 +117,19 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             ?: PaneFragment.newInstance(0, initialPath()).also {
                 fm.beginTransaction().add(R.id.pane_a, it, TAG_A).commitNow()
             }
-        paneB = fm.findFragmentByTag(TAG_B) as? PaneFragment
-            ?: PaneFragment.newInstance(1, initialPath()).also {
-                fm.beginTransaction().add(R.id.pane_b, it, TAG_B).commitNow()
-            }
+        val restoredB = fm.findFragmentByTag(TAG_B) as? PaneFragment
+        paneB = restoredB ?: PaneFragment.newInstance(1, initialPath()).also {
+            fm.beginTransaction().add(R.id.pane_b, it, TAG_B).commitNow()
+        }
+        // Pane B opens on the desktop's home (plan 2026-11-30-network-places):
+        // the phone on the left, comrade on the right.  A picker keeps its own
+        // initial folder, and a restored pane keeps where it was.  There is no
+        // fallback folder — an unreachable comrade says so in the pane and shows
+        // its reason, instead of silently opening a local path that looks the
+        // same as the remote one.
+        if (!isPicker() && restoredB == null) {
+            paneB.startAt(PathBytes.of(NetPlaces.COMRADE.panePath()), Core.KIND_NET)
+        }
 
         val dual = prefs.paneMode == 2 ||
             (prefs.paneMode == 0 && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
@@ -153,6 +158,26 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             ensureStorageAccess()
             ensureNotificationPermission()
         }
+    }
+
+    override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        menuInflater.inflate(R.menu.pane, menu)
+        if (isPicker()) {
+            // A picker shows the places but does not edit them: adding a place
+            // is the browser's job, so its menu item stays out here.
+            menu.removeItem(R.id.menu_add_place)
+        }
+        return true
+    }
+
+    override fun onOptionsItemSelected(item: MenuItem): Boolean = when (item.itemId) {
+        R.id.menu_display -> { showDisplayDialog(); true }
+        R.id.menu_theme -> { showThemeDialog(); true }
+        R.id.menu_sort -> { showSortDialog(); true }
+        R.id.menu_panes -> { togglePaneLayout(); true }
+        R.id.menu_holo -> { showHoloDialog(); true }
+        R.id.menu_add_place -> { showPlaceDialog(); true }
+        else -> super.onOptionsItemSelected(item)
     }
 
     override fun onStart() {
@@ -925,56 +950,180 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     // ------------------------------------------------------------------
     // network places
 
-    private fun showAddPlaceDialog() {
-        // The picker has no network place (see the menu guard in onCreate).
+    /**
+     * The add / edit dialog, after MaterialFiles' place editor: protocol, name,
+     * `user@host[:port]`, the SMB domain, the password and the start folder
+     * (`/path` for SFTP, `share[/path]` for SMB).
+     *
+     * The password is written through [PlaceStore.setSecret] and nowhere else:
+     * it is never part of a place, a spec, a docId, a log line or a dialog
+     * title, and the field hides what is typed.  An edit keeps the place's id,
+     * so its secret is rewritten in place; an empty field on an edit keeps the
+     * stored one.
+     *
+     * SFTP offers a password only — no key field: the app cannot read Termux's
+     * key paths and the place model carries no identity path.
+     */
+    private fun showPlaceDialog(existing: Place? = null) {
+        // The picker has no network place editor (see the menu guard in onCreate).
         if (isPicker()) return
+        val protos = arrayOf(Proto.SFTP, Proto.SMB)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(12), dp(24), dp(4))
         }
-        val label = EditText(this).apply { hint = getString(R.string.net_place_label) }
+        val protoSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@PaneActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf(getString(R.string.net_proto_sftp), getString(R.string.net_proto_smb)),
+            )
+            setSelection(protos.indexOf(existing?.proto ?: Proto.SFTP).coerceAtLeast(0))
+        }
+        val label = EditText(this).apply {
+            hint = getString(R.string.net_place_label)
+            existing?.let { setText(it.label) }
+        }
         val address = EditText(this).apply {
             hint = getString(R.string.net_place_address)
             inputType = InputType.TYPE_CLASS_TEXT
+            existing?.let { setText(authorityText(it)) }
+        }
+        val domain = EditText(this).apply {
+            hint = getString(R.string.net_place_domain)
+            inputType = InputType.TYPE_CLASS_TEXT
+            existing?.domain?.let { setText(it) }
+        }
+        val password = EditText(this).apply {
+            hint = getString(
+                if (existing == null) R.string.net_place_password else R.string.net_place_password_keep
+            )
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         val start = EditText(this).apply {
-            hint = getString(R.string.net_place_start)
-            setText("/")
+            // Empty on a new place: the hint then says which folder is wanted
+            // (`parseNewPlace` reads an empty SFTP folder as `/`).
+            existing?.let { setText(it.relativePath) }
         }
-        box.addView(label)
-        box.addView(address)
-        box.addView(start)
+        box.addView(TextView(this).apply { text = getString(R.string.net_place_protocol) })
+        box.addView(protoSpinner)
+        for (view in listOf<View>(label, address, domain, password, start)) box.addView(view)
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.net_add_place)
+            .setTitle(if (existing == null) R.string.net_add_place else R.string.net_place_edit)
             .setView(box)
             .setPositiveButton(R.string.action_ok, null)
             .setNegativeButton(R.string.action_cancel, null)
             .create()
+
+        /** Only the fields the chosen protocol has: SFTP has no domain. */
+        fun syncFields() {
+            val smb = protos[protoSpinner.selectedItemPosition] == Proto.SMB
+            domain.visibility = if (smb) View.VISIBLE else View.GONE
+            start.hint = getString(if (smb) R.string.net_place_share else R.string.net_place_start)
+        }
+        protoSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) =
+                syncFields()
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = syncFields()
+        }
+        syncFields()
+
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val existing = NetSession.places
-                val id = dev.blazer.files.logic.NetPlaces.nextId(existing)
-                val parsed = dev.blazer.files.logic.NetPlaces.parseNewPlace(
+                val proto = protos[protoSpinner.selectedItemPosition]
+                val id = existing?.id ?: NetPlaces.nextId(NetSession.places)
+                val parsed = NetPlaces.parseNewPlace(
                     label.text.toString(),
                     address.text.toString(),
                     start.text.toString(),
                     id,
+                    proto,
+                    domain.text.toString(),
                 )
-                parsed.onFailure { e ->
-                    address.error = e.message ?: getString(R.string.error_generic)
+                val place = parsed.getOrElse { e ->
+                    // The parse says which field is wrong, so the owner is not
+                    // left guessing (an SFTP `\` names the address, not the path).
+                    val target = when ((e as? PlaceError)?.field) {
+                        PlaceField.NAME -> label
+                        PlaceField.DOMAIN -> domain
+                        PlaceField.PATH -> start
+                        else -> address
+                    }
+                    target.error = e.message ?: getString(R.string.error_generic)
+                    return@setOnClickListener
                 }
-                val place = parsed.getOrNull() ?: return@setOnClickListener
-                PlaceStore.save(this@PaneActivity, place)
+                try {
+                    PlaceStore.save(this@PaneActivity, place)
+                } catch (e: IllegalArgumentException) {
+                    // A field the store cannot hold (Task 1's `save` requires it):
+                    // keep the dialog open instead of crashing the browser.
+                    address.error = e.message ?: getString(R.string.error_generic)
+                    return@setOnClickListener
+                }
+                // By id only, through its own store: never into a place or a log.
+                password.text?.toString()?.takeIf { it.isNotEmpty() }?.let {
+                    PlaceStore.setSecret(this@PaneActivity, place.id, it)
+                }
                 NetSession.load(this@PaneActivity)
                 NetSession.warmPlace(place)
                 paneA.reloadSources()
                 paneB.reloadSources()
-                toast(getString(R.string.net_place_added, place.label))
+                toast(
+                    getString(
+                        if (existing == null) R.string.net_place_added else R.string.net_place_saved,
+                        place.label,
+                    )
+                )
                 dialog.dismiss()
             }
         }
         dialog.show()
+    }
+
+    /** A place's address as the dialog edits it: `user@host:port`, no domain. */
+    private fun authorityText(place: Place): String =
+        place.user + "@" + place.hosts.first() + ":" + place.port
+
+    /**
+     * A place row's long press: edit its authority or remove it.  Only a place
+     * the owner added has this menu (comrade is the app's own root) and a picker
+     * never edits one.
+     */
+    override fun onPlaceLongPress(place: Place) {
+        if (isPicker()) return
+        val items = arrayOf(getString(R.string.net_place_edit), getString(R.string.net_place_remove))
+        AlertDialog.Builder(this)
+            .setTitle(place.label)
+            .setItems(items) { _, which ->
+                if (which == 0) showPlaceDialog(place) else confirmRemovePlace(place)
+            }
+            .show()
+    }
+
+    /** Removing a place deletes its password with it, so it always asks first. */
+    private fun confirmRemovePlace(place: Place) {
+        dangerConfirm(
+            R.string.net_place_remove,
+            getString(R.string.net_place_remove_message, place.label),
+            R.string.net_place_remove,
+        ) { removePlace(place) }
+    }
+
+    /**
+     * Remove a place from the store and from **both** native tables, then rebuild
+     * the roots list.  [PlaceStore.remove] forgets the secret first, and
+     * [NetSession.forget] clears the pane's table and the provider's, so a
+     * document another app already holds for the place cannot go on reading it.
+     */
+    private fun removePlace(place: Place) {
+        PlaceStore.remove(this, place.id)
+        NetSession.forget(place.id)
+        NetSession.load(this)
+        paneA.reloadSources()
+        paneB.reloadSources()
+        toast(getString(R.string.net_place_removed, place.label))
     }
 
     override fun onNetChanged(placeId: Int) {

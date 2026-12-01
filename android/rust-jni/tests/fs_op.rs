@@ -72,6 +72,40 @@ fn negative(code: FsErrorKind) -> i32 {
     -code.code()
 }
 
+/// True when the last error is the **transport's** own failure rather than a
+/// typed refusal from this layer: `io` (a connection error, ECONNREFUSED
+/// included), `timeout` or `disconnected`.  The text starts with the class name
+/// (`FsErrorKind::name()` + ": "), so no particular errno is pinned — only the
+/// class a failed connect must land in.
+fn is_transport_failure(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.starts_with("io:") || text.starts_with("timeout:") || text.starts_with("disconnected:")
+}
+
+/// Register an SFTP place the way the provider does, so a location for it can
+/// resolve credentials and actually reach its transport.  Without this the
+/// registry refuses the location itself ("no network place is configured"),
+/// which would make a "reaches the transport" test green for the wrong reason.
+fn register_sftp(ctx: *mut Ctx, id: u32, spec: &str) {
+    // `credentials()` requires an identity path even for `none` auth (an SMB
+    // place ignores it); the file is only read at the key step, after the
+    // connect, so /dev/null is enough for a test that never gets that far.
+    let identity = b"/dev/null";
+    let rc = blazer_net_place_set(
+        ctx,
+        id,
+        spec.as_ptr(),
+        spec.len(),
+        identity.as_ptr(),
+        identity.len(),
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        0,
+    );
+    assert_eq!(rc, 0, "registering {spec} failed: {}", error_text());
+}
+
 fn ctx_with_rootd() -> *mut Ctx {
     std::env::set_var("BLAZER_ROOTD_NO_SU", "1");
     let ctx = blazer_ctx_new(1);
@@ -380,25 +414,28 @@ fn every_op_reaches_a_network_place_now() {
     // Task 6: create, delete and rename on a place are served by this core; the
     // per-transport gate lives in the app (`NetworkWrites`) and the provider
     // asks it before every change.  Loopback port 1 refuses at once, so each op
-    // comes back as a connection failure instead of the typed pre-connect
-    // `NotSupported` — which is the proof this layer no longer decides.
+    // comes back as a **connection-class** failure instead of the typed
+    // pre-connect `NotSupported`.  The class is asserted (not just "not
+    // NotSupported") so an unrelated typed error cannot keep this green.
     let ctx = blazer_ctx_new(1);
-    let loc = net("sftp://comrade@127.0.0.1:1", b"/home/comrade/x.txt");
-    let other = net("sftp://comrade@127.0.0.1:1", b"/home/comrade/y.txt");
+    let spec = "sftp://comrade@127.0.0.1:1";
+    register_sftp(ctx, 710, spec);
+    let loc = net(spec, b"/home/comrade/x.txt");
+    let other = net(spec, b"/home/comrade/y.txt");
     for kind in [FS_OP_MKDIR, FS_OP_CREATE_FILE, FS_OP_REMOVE] {
         let rc = op(ctx, kind, &loc, None, 0);
         assert!(rc < 0, "op {kind} must fail on a refused connection");
-        assert_ne!(
-            rc,
-            negative(FsErrorKind::NotSupported),
-            "op {kind}: the core no longer decides: {}",
-            error_text()
+        let text = error_text().to_lowercase();
+        assert!(is_transport_failure(&text), "op {kind}: expected a transport failure, got: {text}");
+        assert!(
+            text.contains("refused") || text.contains("connect"),
+            "op {kind}: the message should name the connect failure: {text}"
         );
     }
     let rc = op(ctx, FS_OP_RENAME, &loc, Some(&other), 0);
     assert!(rc < 0);
-    assert_ne!(rc, negative(FsErrorKind::NotSupported), "{}", error_text());
     let text = error_text().to_lowercase();
+    assert!(is_transport_failure(&text), "rename: expected a transport failure, got: {text}");
     assert!(
         !text.contains("never run against a server"),
         "the old refusal must be gone: {text}"

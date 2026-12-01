@@ -50,18 +50,28 @@ internal object DocumentOps {
     fun createOp(directory: Boolean): Int = if (directory) FS_OP_MKDIR else FS_OP_CREATE_FILE
 
     // `DocumentsContract.Document` / `Root` capability bits, restated as values
-    // (the unit-test android.jar zeroes every constant field, so a test that
-    // read them from the framework would assert 0 == 0).
-    /** `Document.FLAG_SUPPORTS_WRITE`. */
-    const val FLAG_SUPPORTS_WRITE = 0x00000200
-    /** `Document.FLAG_SUPPORTS_DELETE`. */
+    // so this file has no Android import (the provider and the picker both use
+    // them, and `DocumentOps` is host-tested).
+    //
+    // The numbers are the platform's, and `DocumentOpsTest`/`ProviderWriteRulesTest`
+    // now **anchor every one of them on the framework constant**
+    // (`Document.FLAG_SUPPORTS_WRITE`, ...), which the host test can read because
+    // a `static final int` is inlined at compile time.  The previous pair here
+    // (0x200/0x2/0x40 for write/rename/move) were `FLAG_VIRTUAL_DOCUMENT`,
+    // `FLAG_SUPPORTS_WRITE` and `FLAG_SUPPORTS_RENAME`: our rows claimed to be
+    // virtual documents (a typed open throws for one), advertised rename with
+    // the *write* bit and write with the *virtual* bit, and never advertised
+    // rename at all.  Anchoring is what stops that kind of shift.
+    /** `Document.FLAG_SUPPORTS_WRITE` (2). */
+    const val FLAG_SUPPORTS_WRITE = 0x00000002
+    /** `Document.FLAG_SUPPORTS_DELETE` (4). */
     const val FLAG_SUPPORTS_DELETE = 0x00000004
-    /** `Document.FLAG_SUPPORTS_RENAME`. */
-    const val FLAG_SUPPORTS_RENAME = 0x00000002
-    /** `Document.FLAG_DIR_SUPPORTS_CREATE` (a directory that takes new children). */
+    /** `Document.FLAG_SUPPORTS_RENAME` (64). */
+    const val FLAG_SUPPORTS_RENAME = 0x00000040
+    /** `Document.FLAG_DIR_SUPPORTS_CREATE` (8; a directory that takes new children). */
     const val FLAG_DIR_SUPPORTS_CREATE = 0x00000008
     /**
-     * `Root.FLAG_SUPPORTS_CREATE` (1 << 0).
+     * `Root.FLAG_SUPPORTS_CREATE` (1).
      *
      * `DocumentsContract.Root` numbers its flags from **1 << 0**, unlike
      * `Document`'s 1 << 1 up, so this is 1, not the 8 it used to be — that value
@@ -70,11 +80,11 @@ internal object DocumentOps {
      * root used to advertise two operations it cannot serve and no create.
      */
     const val ROOT_FLAG_SUPPORTS_CREATE = 0x00000001
-    /** `Root.FLAG_LOCAL_ONLY` (1 << 1). */
+    /** `Root.FLAG_LOCAL_ONLY` (2). */
     const val ROOT_FLAG_LOCAL_ONLY = 0x00000002
 
     /**
-     * `Document.FLAG_SUPPORTS_MOVE` (1 << 6).
+     * `Document.FLAG_SUPPORTS_MOVE` (256).
      *
      * **Deliberately not advertised.**  `moveDocument` is implemented only inside
      * one root; a move to another root is a copy plus a delete, which does not
@@ -83,7 +93,16 @@ internal object DocumentOps {
      * so the bit is never set.  The value is kept here for the test that pins
      * that, and so the next round finds it by name.
      */
-    const val FLAG_SUPPORTS_MOVE_NOT_ADVERTISED = 0x00000040
+    const val FLAG_SUPPORTS_MOVE_NOT_ADVERTISED = 0x00000100
+
+    /**
+     * `Document.FLAG_VIRTUAL_DOCUMENT` (512).
+     *
+     * Never set by this provider: a virtual document has no bytes to open, and
+     * every row here names a real file or folder (a typed open on a virtual
+     * document throws).  Kept by name for the test that pins "no row claims it".
+     */
+    const val FLAG_VIRTUAL_DOCUMENT_NEVER_SET = 0x00000200
 
     // ------------------------------------------------------------------ names
 
@@ -317,6 +336,29 @@ internal object DocumentOps {
      */
     fun netRootSupportsCreate(netWrites: Boolean): Boolean =
         rootSupportsCreate(rootFlags(DocIds.Kind.NETWORK, netWrites))
+
+    // --------------------------------------------------------------- open modes
+
+    /**
+     * Why an **append** open (`wa`) of a document of [kind] must be refused, or
+     * `null` when it may be served.
+     *
+     * Append is honoured by `fs-local` and by the root daemon, but not by
+     * `fs-net`: its `open_write` ignores `WriteOpts::append`, and the SFTP/SMB
+     * file handle starts at offset 0, so a `wa` on a place would write over the
+     * first bytes of the existing file instead of the end — a silent overwrite
+     * the caller never asked for.  Refused here, before any connection, and
+     * again in `rust-jni`'s `DocHandle::open` for any other caller of the ABI.
+     *
+     * Implementing append in `fs-net` (re-open at the file's size, or seek to
+     * the end and keep it there) is the follow-up that lets this rule go.
+     */
+    fun appendProblem(kind: DocIds.Kind): String? =
+        if (kind == DocIds.Kind.NETWORK) {
+            "append (\"wa\") is not supported on a network place: the transport would write from the start of the file"
+        } else {
+            null
+        }
 
     private const val SLASH: Byte = '/'.code.toByte()
 }

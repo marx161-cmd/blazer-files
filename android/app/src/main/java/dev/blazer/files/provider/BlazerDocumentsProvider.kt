@@ -328,7 +328,15 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         // appends, "rwt" truncates and reads.
         val open = OpenMode.parse(mode)
             ?: throw FileNotFoundException("unsupported mode: $mode")
-        return when (kindOf(doc)) {
+        val kind = kindOf(doc)
+        // Append lands at the end for local storage and the root daemon, but a
+        // transport has no append: `fs-net` would write from byte 0 and the
+        // caller would silently lose the start of its file.  Refused before the
+        // fd (and before any connection), like the core's own refusal.
+        if (open.append) {
+            DocumentOps.appendProblem(kind)?.let { throw UnsupportedOperationException(it) }
+        }
+        return when (kind) {
             DocIds.Kind.LOCAL -> openLocal(doc, documentId, open)
             DocIds.Kind.SYNTHETIC -> {
                 if (doc.pkg == null) throw FileNotFoundException("not a file: $documentId")

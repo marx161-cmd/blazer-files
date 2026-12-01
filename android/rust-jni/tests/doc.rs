@@ -92,6 +92,16 @@ fn negative(code: FsErrorKind) -> i64 {
     -(code.code() as i64)
 }
 
+/// True when the last error is the **transport's** own failure rather than a
+/// typed refusal from this layer: `io` (a connection error, ECONNREFUSED
+/// included), `timeout` or `disconnected`.  The error text starts with the
+/// class name (`FsErrorKind::name()` + ": "), so this does not have to pin a
+/// particular errno — only the class a failed connect must land in.
+fn is_transport_failure(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.starts_with("io:") || text.starts_with("timeout:") || text.starts_with("disconnected:")
+}
+
 // ---------------------------------------------------------------------------
 // Local backend
 
@@ -485,27 +495,91 @@ fn closing_a_write_handle_twice_is_a_typed_error() {
     blazer_ctx_free(ctx);
 }
 
+/// Register an SFTP place the way the provider does, so a location for it can
+/// resolve credentials and actually reach its transport.  Without this the
+/// registry refuses the location itself ("no network place is configured"),
+/// which would make a "reaches the transport" test green for the wrong reason.
+fn register_sftp(ctx: *mut Ctx, id: u32, spec: &str) {
+    // `credentials()` requires an identity path even for `none` auth (an SMB
+    // place ignores it); the file is only read at the key step, after the
+    // connect, so /dev/null is enough for a test that never gets that far.
+    let identity = b"/dev/null";
+    let rc = blazer_net_place_set(
+        ctx,
+        id,
+        spec.as_ptr(),
+        spec.len(),
+        identity.as_ptr(),
+        identity.len(),
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        0,
+    );
+    assert_eq!(rc, 0, "registering {spec} failed: {}", error_text());
+}
+
 #[test]
 fn a_write_open_on_a_network_place_reaches_the_transport_now() {
     // Task 6: the per-transport write gate lives in the app (`NetworkWrites`),
     // not here, so this layer must *try* the place.  The loopback port 1 refuses
-    // at once, so the outcome is a connection failure — the proof that the old
-    // blanket `NotSupported` ("the positional write path has never run against a
-    // server") is gone — and never a timeout.
+    // at once, so the outcome is a **connection failure** — which is the proof
+    // the old blanket `NotSupported` is gone.  Asserting the error *class* (not
+    // just "not the old code") means a later unrelated typed error cannot keep
+    // this test green: only `io` / `timeout` / `disconnected` report a failed
+    // transport, and the message must name the connect failure.
     let ctx = blazer_ctx_new(1);
-    let loc = net("sftp://comrade@127.0.0.1:1", b"/home/comrade/x.txt");
+    let spec = "sftp://comrade@127.0.0.1:1";
+    register_sftp(ctx, 700, spec);
+    let loc = net(spec, b"/home/comrade/x.txt");
     let handle = open(ctx, &loc, DOC_MODE_WRITE);
     assert!(handle < 0, "a refused connection is an error");
-    assert_ne!(
-        handle,
-        negative(FsErrorKind::NotSupported),
-        "the core no longer decides: {}",
-        error_text()
-    );
     let text = error_text().to_lowercase();
+    assert!(
+        is_transport_failure(&text),
+        "expected a connection-class failure, got: {text}"
+    );
+    assert!(
+        text.contains("refused") || text.contains("connect"),
+        "the message should name the connect failure: {text}"
+    );
     assert!(
         !text.contains("never run against a server"),
         "the old pre-connect refusal must be gone: {text}"
+    );
+    blazer_ctx_free(ctx);
+}
+
+#[test]
+fn an_append_open_on_a_network_place_is_refused_before_connecting() {
+    // Task 6 fix round 1: `fs-net` has no append (its `open_write` ignores
+    // `WriteOpts::append` and starts at offset 0), so a `wa` handle on a place
+    // would overwrite the start of the file.  Typed `NotSupported`, raised before
+    // the registry resolves the place — the `.invalid` address proves no
+    // connection was attempted (it would be a timeout, not this message).
+    let ctx = blazer_ctx_new(1);
+    let spec = "sftp://comrade@example.invalid:22";
+    register_sftp(ctx, 701, spec);
+    let loc = net(spec, b"/home/comrade/x.txt");
+    let handle = open(ctx, &loc, DOC_MODE_APPEND);
+    assert_eq!(handle, negative(FsErrorKind::NotSupported), "{}", error_text());
+    let text = error_text().to_lowercase();
+    assert!(text.contains("append"), "the message should name append: {text}");
+    assert!(
+        text.contains("network"),
+        "the message should say where append is missing: {text}"
+    );
+
+    // The other write modes still reach the transport: only append is refused.
+    let refused = "sftp://comrade@127.0.0.1:1";
+    register_sftp(ctx, 702, refused);
+    let other = net(refused, b"/home/comrade/x.txt");
+    let handle = open(ctx, &other, DOC_MODE_READ_WRITE);
+    assert!(handle < 0);
+    assert!(
+        is_transport_failure(&error_text().to_lowercase()),
+        "read+write must still try the transport: {}",
+        error_text()
     );
     blazer_ctx_free(ctx);
 }

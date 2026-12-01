@@ -1,5 +1,6 @@
 package dev.blazer.files.provider
 
+import android.provider.DocumentsContract.Document
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -63,11 +64,31 @@ class ProviderWriteRulesTest {
     }
 
     @Test
+    fun appendIsServedEverywhereButOnANetworkPlace() {
+        // Task 6 fix round 1: `fs-net` ignores `WriteOpts::append` and starts its
+        // file at offset 0, so a `wa` handle on a place would overwrite the start
+        // of the file.  Local storage and the root daemon honour append, so the
+        // refusal is a place rule only.
+        assertEquals(DocumentOps.appendProblem(DocIds.Kind.NETWORK)?.contains("append"), true)
+        for (kind in listOf(DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC)) {
+            assertNull("$kind serves append", DocumentOps.appendProblem(kind))
+        }
+        // And the mode table itself still says which request is an append, so the
+        // provider's guard can only ever fire for "wa".
+        assertTrue(OpenMode.parse("wa")!!.append)
+        for (text in listOf("r", "w", "wt", "rw", "rwt")) {
+            assertFalse("'$text' is not an append", OpenMode.parse(text)!!.append)
+        }
+    }
+
+    @Test
     fun onlyKindThatCanServeAWriteAdvertisesTheFlag() {
-        // Document.FLAG_SUPPORTS_WRITE = 1 << 9.  Restated rather than read from
-        // the framework: the unit-test android.jar zeroes every constant field,
-        // so comparing against it would assert 0 == 0.
-        assertEquals("Document.FLAG_SUPPORTS_WRITE", 512, DocumentOps.FLAG_SUPPORTS_WRITE)
+        // Anchored on the framework constant (a `static final int` is inlined at
+        // compile time, so this reads the SDK's own value), not on a restated
+        // number — the old 512 here was `FLAG_VIRTUAL_DOCUMENT`, and it hid the
+        // fact that write/rename were swapped in `DocumentOps`.
+        assertEquals(Document.FLAG_SUPPORTS_WRITE, DocumentOps.FLAG_SUPPORTS_WRITE)
+        assertEquals(2, Document.FLAG_SUPPORTS_WRITE)
 
         for (kind in listOf(
             DocIds.Kind.LOCAL,

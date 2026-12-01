@@ -160,17 +160,32 @@ the controller merges after the whole-branch verification.
   single source for the provider's root create flag, its document flags, the
   picker's create guard and the provider's own refusal, so an unverified place is
   read-only even through an old grant.
-- **SFTP is verified** (2026-12-01 01:55-02:02, comrade): a third-party caller with
+- **SFTP is verified** (2026-12-01 01:55-02:02 and again 02:22 after the flag fix,
+  comrade): a third-party caller with
   a tree grant created a file, wrote 17 B, read them back byte-exact, renamed,
   created a folder, moved the file into it, read it again and deleted both — plus
   the picker's own Save flow created a file on comrade. Server-side listing on
-  comrade matched every step. **SMB stays read-only**: its share needs the
+  comrade matched every step. A created file's row now reads
+  `flags=70` = write|delete|rename. **SMB stays read-only**: its share needs the
   operator's `blazer` password, which must be entered on the phone; the gate flag
   is `false` and will stay so until that round-trip runs.
 - Found and fixed on the way: `DocumentsContract.Root` numbers its flags from
   1<<0, so the old `ROOT_FLAG_LOCAL_ONLY = 4` / `ROOT_FLAG_SUPPORTS_CREATE = 8`
   were *SupportsRecents* / *SupportsSearch* — every root advertised two
-  unimplemented operations and no create. Now 2 / 1. Also: a place's first
+  unimplemented operations and no create. Now 2 / 1. **Fix round 1 also corrected
+  the `Document` bits**, which were shifted the same way: write was 0x200
+  (`FLAG_VIRTUAL_DOCUMENT`), rename was 0x2 (`FLAG_SUPPORTS_WRITE`) and
+  "move-not-advertised" was 0x40 (`FLAG_SUPPORTS_RENAME`), so rows claimed to be
+  virtual documents and never offered rename. Now write 2, delete 4, rename 64,
+  create 8, move 256, virtual 512 — and both flag tests are anchored on
+  `DocumentsContract.Document.FLAG_*` instead of restating numbers.
+- **A place refuses append (`wa`)**: `fs-net` has no append (its `open_write`
+  ignores `WriteOpts::append` and starts at offset 0, so `wa` would write over the
+  start of the file). Typed `NotSupported`, refused by the provider before the fd
+  and by `rust-jni`'s `DocHandle::open` before it resolves the place; local
+  storage and the root daemon keep append. Implementing append in `fs-net` is the
+  follow-up that lets the rule go.
+- A place's first
   change after an idle period failed once with "session closed" (fs-net does not
   retry non-idempotent calls); the provider revives the session with one stat
   before a change (`ProviderIo.warm`).
@@ -179,10 +194,14 @@ the controller merges after the whole-branch verification.
   without it netd refuses the DNS lookup of a place host, so a network place
   cannot even be listed. The provider serves the place in its own process, so the
   permission must stay in both flavours.
-- Installed after task 6: `0.2-system`, versionCode 3600, lastUpdateTime
-  2026-12-01 01:55:11, md5 `249fe1988ae9655d2e3a35871e6145e1`, 19,247,901 B.
-  Suites at that commit: rust workspace 367/42 bins, rust-jni 57, gradle
-  271/flavour.
+- Installed after task 6 (fix round 1): `0.2-system`, versionCode 3600,
+  lastUpdateTime **2026-12-01 02:21:32**, md5
+  `9599e36c50ba5a333a676c78d1767d61`, 19,247,901 B — the same size as the task-5
+  build, i.e. unchanged by the write path. The ~4.2 MB this APK is bigger than
+  the 11-30 build is the network transports (russh/russh-sftp + the SMB client)
+  linked into `libblazer_fs_core.so`, not a regression.
+  Suites at that commit: rust workspace 367/42 bins, rust-jni 58, gradle
+  273/flavour.
 
 ## Next steps
 

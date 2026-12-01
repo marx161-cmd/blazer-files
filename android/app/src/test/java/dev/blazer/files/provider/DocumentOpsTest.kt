@@ -1,5 +1,7 @@
 package dev.blazer.files.provider
 
+import android.provider.DocumentsContract.Document
+import android.provider.DocumentsContract.Root
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
@@ -141,6 +143,34 @@ class DocumentOpsTest {
     // ------------------------------------------------------------------ flags
 
     @Test
+    fun everyCapabilityBitIsThePlatformsBit() {
+        // Anchored on `DocumentsContract.Document.FLAG_*` / `Root.FLAG_*`, not on
+        // restated numbers: a `static final int` is inlined at compile time, so
+        // the host test reads the SDK's own value, and a shift in our literals
+        // fails here on the next build.  This is the check that was missing when
+        // write/rename/move were 0x200/0x2/0x40 (VIRTUAL_DOCUMENT/WRITE/RENAME):
+        // our rows claimed to be virtual documents and never offered rename.
+        assertEquals(Document.FLAG_SUPPORTS_WRITE, DocumentOps.FLAG_SUPPORTS_WRITE)
+        assertEquals(Document.FLAG_SUPPORTS_DELETE, DocumentOps.FLAG_SUPPORTS_DELETE)
+        assertEquals(Document.FLAG_SUPPORTS_RENAME, DocumentOps.FLAG_SUPPORTS_RENAME)
+        assertEquals(Document.FLAG_DIR_SUPPORTS_CREATE, DocumentOps.FLAG_DIR_SUPPORTS_CREATE)
+        assertEquals(Document.FLAG_SUPPORTS_MOVE, DocumentOps.FLAG_SUPPORTS_MOVE_NOT_ADVERTISED)
+        assertEquals(Document.FLAG_VIRTUAL_DOCUMENT, DocumentOps.FLAG_VIRTUAL_DOCUMENT_NEVER_SET)
+        assertEquals(Root.FLAG_SUPPORTS_CREATE, DocumentOps.ROOT_FLAG_SUPPORTS_CREATE)
+        assertEquals(Root.FLAG_LOCAL_ONLY, DocumentOps.ROOT_FLAG_LOCAL_ONLY)
+        // And the platform's numbers as the phone has them (compileSdk 36), so a
+        // build whose framework jar disagrees with the device is visible too.
+        assertEquals(2, Document.FLAG_SUPPORTS_WRITE)
+        assertEquals(4, Document.FLAG_SUPPORTS_DELETE)
+        assertEquals(64, Document.FLAG_SUPPORTS_RENAME)
+        assertEquals(8, Document.FLAG_DIR_SUPPORTS_CREATE)
+        assertEquals(256, Document.FLAG_SUPPORTS_MOVE)
+        assertEquals(512, Document.FLAG_VIRTUAL_DOCUMENT)
+        assertEquals(1, Root.FLAG_SUPPORTS_CREATE)
+        assertEquals(2, Root.FLAG_LOCAL_ONLY)
+    }
+
+    @Test
     fun aFileAdvertisesEveryOperationTheProviderImplements() {
         val file = DocumentOps.documentFlags(
             kind = DocIds.Kind.LOCAL,
@@ -148,25 +178,25 @@ class DocumentOpsTest {
             isRoot = false,
             canCreate = true,
         )
-        // Write 1<<9, delete 1<<2, rename 1<<1.
-        assertEquals(0x00000200, DocumentOps.FLAG_SUPPORTS_WRITE)
-        assertEquals(0x00000004, DocumentOps.FLAG_SUPPORTS_DELETE)
-        assertEquals(0x00000002, DocumentOps.FLAG_SUPPORTS_RENAME)
         assertEquals(
-            DocumentOps.FLAG_SUPPORTS_WRITE or DocumentOps.FLAG_SUPPORTS_DELETE or
-                DocumentOps.FLAG_SUPPORTS_RENAME,
+            Document.FLAG_SUPPORTS_WRITE or Document.FLAG_SUPPORTS_DELETE or
+                Document.FLAG_SUPPORTS_RENAME,
             file,
         )
-        // A file is not a create target, whatever canCreate says.
+        // A file is not a create target, whatever canCreate says, and it is not
+        // a virtual document (a typed open on one throws).
         assertTrue(
             "a file never gets the directory flag",
-            file and DocumentOps.FLAG_DIR_SUPPORTS_CREATE == 0,
+            file and Document.FLAG_DIR_SUPPORTS_CREATE == 0,
+        )
+        assertTrue(
+            "a real file is not a virtual document",
+            file and Document.FLAG_VIRTUAL_DOCUMENT == 0,
         )
     }
 
     @Test
     fun aDirectoryAdvertisesCreateOnlyWhereCreateIsImplemented() {
-        assertEquals("Document.FLAG_DIR_SUPPORTS_CREATE", 0x00000008, DocumentOps.FLAG_DIR_SUPPORTS_CREATE)
         val withCreate = DocumentOps.documentFlags(
             kind = DocIds.Kind.SYSTEM_ROOT,
             isDirectory = true,
@@ -174,8 +204,8 @@ class DocumentOpsTest {
             canCreate = true,
         )
         assertEquals(
-            DocumentOps.FLAG_DIR_SUPPORTS_CREATE or DocumentOps.FLAG_SUPPORTS_DELETE or
-                DocumentOps.FLAG_SUPPORTS_RENAME,
+            Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_SUPPORTS_DELETE or
+                Document.FLAG_SUPPORTS_RENAME,
             withCreate,
         )
         val withoutCreate = DocumentOps.documentFlags(
@@ -186,23 +216,25 @@ class DocumentOpsTest {
         )
         assertEquals(
             "a folder that cannot take children promises no create",
-            DocumentOps.FLAG_SUPPORTS_DELETE or DocumentOps.FLAG_SUPPORTS_RENAME,
+            Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME,
             withoutCreate,
         )
-        assertTrue(withoutCreate and DocumentOps.FLAG_DIR_SUPPORTS_CREATE == 0)
+        assertTrue(withoutCreate and Document.FLAG_DIR_SUPPORTS_CREATE == 0)
         assertTrue(
             "a directory is not a writable file",
-            withCreate and DocumentOps.FLAG_SUPPORTS_WRITE == 0,
+            withCreate and Document.FLAG_SUPPORTS_WRITE == 0,
         )
     }
 
     @Test
-    fun noRowAdvertisesMove() {
+    fun noRowAdvertisesMoveOrClaimsToBeVirtual() {
         // Fix round 1 of 3c: `moveDocument` works only *inside* one root, and a
         // cross-root move is a copy plus a delete that does not exist yet.  A
-        // flag cannot express "same root only", so the bit (1 << 6) is never set
-        // for any row — DocumentsUI must not offer a "Move to" that fails on use.
-        assertEquals(0x00000040, DocumentOps.FLAG_SUPPORTS_MOVE_NOT_ADVERTISED)
+        // flag cannot express "same root only", so the bit is never set for any
+        // row — DocumentsUI must not offer a "Move to" that fails on use.
+        //
+        // Fix round 1 of task 6 adds the second promise a row must never make:
+        // `FLAG_VIRTUAL_DOCUMENT`.  Every row here names a real file or folder.
         for (kind in DocIds.Kind.values()) {
             for (isDirectory in listOf(false, true)) {
                 for (isRoot in listOf(false, true)) {
@@ -215,10 +247,17 @@ class DocumentOpsTest {
                                 canCreate,
                                 netWrites = netWrites,
                             )
+                            val where = "$kind dir=$isDirectory root=$isRoot " +
+                                "create=$canCreate net=$netWrites"
                             assertEquals(
-                                "$kind dir=$isDirectory root=$isRoot create=$canCreate net=$netWrites",
+                                "$where: no MOVE",
                                 0,
-                                flags and DocumentOps.FLAG_SUPPORTS_MOVE_NOT_ADVERTISED,
+                                flags and Document.FLAG_SUPPORTS_MOVE,
+                            )
+                            assertEquals(
+                                "$where: not virtual",
+                                0,
+                                flags and Document.FLAG_VIRTUAL_DOCUMENT,
                             )
                         }
                     }
@@ -319,14 +358,14 @@ class DocumentOpsTest {
 
     @Test
     fun aRootRowKeepsLocalOnlyAndAdvertisesCreate() {
-        // `DocumentsContract.Root` numbers its flags from 1<<0 (unlike
-        // `Document`'s 1<<1..): Root.FLAG_SUPPORTS_CREATE = 1, and
-        // Root.FLAG_LOCAL_ONLY = 2.  The previous pair here (4, 8) are
-        // Root.FLAG_SUPPORTS_RECENTS and Root.FLAG_SUPPORTS_SEARCH, operations
-        // this provider does not implement, so every root advertised two things
-        // it cannot serve and no create at all.
-        assertEquals(0x00000001, DocumentOps.ROOT_FLAG_SUPPORTS_CREATE)
-        assertEquals(0x00000002, DocumentOps.ROOT_FLAG_LOCAL_ONLY)
+        // Anchored on the framework constants (see everyCapabilityBitIsThePlatformsBit
+        // for the numeric cross-check): `DocumentsContract.Root` numbers its
+        // flags from 1<<0, unlike `Document`'s 1<<1 up.  The previous pair here
+        // (4, 8) are Root.FLAG_SUPPORTS_RECENTS and Root.FLAG_SUPPORTS_SEARCH,
+        // operations this provider does not implement, so every root advertised
+        // two things it cannot serve and no create at all.
+        assertEquals(Root.FLAG_SUPPORTS_CREATE, DocumentOps.ROOT_FLAG_SUPPORTS_CREATE)
+        assertEquals(Root.FLAG_LOCAL_ONLY, DocumentOps.ROOT_FLAG_LOCAL_ONLY)
         for (kind in listOf(DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT)) {
             assertEquals(
                 "$kind root",

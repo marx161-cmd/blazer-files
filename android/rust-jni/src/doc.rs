@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fs_backend::{Backend, CancelToken, Create, OpCtx, ReadHandle, WriteHandle, WriteOpts};
-use fs_types::{BPath, FsError, FsErrorKind, Location};
+use fs_types::{BPath, FsError, FsErrorKind, Location, RootSpec};
 
 use crate::ctx::Ctx;
 
@@ -163,6 +163,29 @@ impl DocHandle {
         // source of truth, and a transport enabled in the app but not here would
         // fail on first use; the core simply serves the backend the location
         // names.
+        //
+        // **Append is different** (task 6 fix round 1): it is not a per-place
+        // gate but a capability `fs-net` does not have.  Its `open_write`
+        // ignores `WriteOpts::append` and the file handle starts at offset 0, so
+        // a `wa` handle on a place would write over the first bytes of the file
+        // instead of appending to it — silent data loss for every caller of this
+        // ABI, not just the provider.  Refused here, before the registry
+        // resolves (and connects to) the place; `fs-local` and the root daemon
+        // keep append, they honour it.  The provider refuses it too, so a caller
+        // never sees a connection it did not need.
+        if mode.append {
+            match location.root {
+                RootSpec::Sftp { .. } | RootSpec::Smb { .. } => {
+                    return Err(FsError::with_message(
+                        FsErrorKind::NotSupported,
+                        "append (\"wa\") is not supported on a network place: the transport would write from the start of the file",
+                    )
+                    .path(location.path.clone()))
+                }
+                _ => {}
+            }
+        }
+
         let (backend, path) = ctx.registry.resolve(location)?;
         let path = path.clone();
         let cancel = CancelToken::new();

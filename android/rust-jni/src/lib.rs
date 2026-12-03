@@ -14,6 +14,7 @@
 //! If the core's API drifts, this is the only crate that has to follow.
 
 pub mod abi;
+pub mod archive;
 pub mod ctx;
 pub mod doc;
 pub mod fsop;

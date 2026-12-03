@@ -20,6 +20,7 @@ use fs_types::{BPath, FsError, FsErrorKind, Location, RootSpec};
 use fs_local::LocalBackend;
 use fs_root::RootBackend;
 
+use crate::archive::{self, ArchiveTable};
 use crate::net::{self, NetPlaces};
 
 /// How many listings the resort cache keeps.  A pane needs one per expanded
@@ -45,6 +46,8 @@ pub struct Ctx {
     rootd: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// Network places: SFTP roots the app configured (see `net.rs`).
     pub net: Arc<NetPlaces>,
+    /// Archives opened as folders (location tag 4), by outer location.
+    pub archives: Arc<ArchiveTable>,
     listings: Mutex<ListingCache>,
     next_listing: AtomicU64,
 }
@@ -77,6 +80,8 @@ impl Ctx {
         });
         let net = Arc::new(NetPlaces::new());
         net::register(&registry, Arc::clone(&net));
+        let archives = Arc::new(ArchiveTable::default());
+        archive::register(&registry, Arc::clone(&archives));
         let engine = JobEngine::new(Arc::clone(&registry), workers.max(1));
         Ctx {
             registry,
@@ -84,6 +89,7 @@ impl Ctx {
             mime: MimeTable::standard(),
             rootd,
             net,
+            archives,
             listings: Mutex::new(ListingCache::default()),
             next_listing: AtomicU64::new(1),
         }
@@ -133,6 +139,8 @@ impl Ctx {
 ///   1 = host (SAF/provider tree): `tree_id u32 LE` then the absolute path bytes.
 ///   2 = root (uid 0): payload is the absolute path bytes.
 ///   3 = network place: `spec_len u16 LE`, the SFTP spec, then the path bytes.
+///   4 = inside an archive: `outer_len u16 LE`, the archive file's own
+///       location (any other tag), then the absolute path inside the archive.
 /// Unknown tags are rejected instead of guessed.
 pub fn decode_location(bytes: &[u8]) -> Result<Location, FsError> {
     let tag = *bytes
@@ -153,6 +161,7 @@ pub fn decode_location(bytes: &[u8]) -> Result<Location, FsError> {
         // A network place: the SFTP spec travels with the location, so the
         // decode is pure and the place table is only needed for credentials.
         3 => net::decode_net_location(&bytes[1..]),
+        archive::ARCHIVE_TAG => archive::decode_archive_location(&bytes[1..]),
         other => Err(FsError::with_message(
             FsErrorKind::NotSupported,
             format!("unknown location tag {other}"),

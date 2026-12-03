@@ -883,3 +883,39 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeLastErrorCode(
 ) -> jint {
     jguard(0, || blazer_last_error_code())
 }
+
+// ---------------------------------------------------------------------------
+// Archives as folders (additive)
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeArchivePassword(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    ctx: jlong,
+    location: jbyteArray,
+    password: jbyteArray,
+) -> jint {
+    jguard(-22, || {
+        let Some(loc) = read_byte_array(&env, location) else {
+            return glue_error(-22, "could not read the archive location");
+        };
+        // A missing password is an empty array: "clear it".
+        let pw = read_byte_array(&env, password).unwrap_or_default();
+        blazer_archive_password(ctx as *mut Ctx, loc.as_ptr(), loc.len(), pw.as_ptr(), pw.len())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeArchiveForget(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    ctx: jlong,
+    location: jbyteArray,
+) -> jint {
+    jguard(-22, || {
+        let Some(loc) = read_byte_array(&env, location) else {
+            return glue_error(-22, "could not read the archive location");
+        };
+        blazer_archive_forget(ctx as *mut Ctx, loc.as_ptr(), loc.len())
+    })
+}

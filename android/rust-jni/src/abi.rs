@@ -674,10 +674,68 @@ fn spec_from(
         }
         k if k == JOB_MKDIR => Ok(JobSpec::Mkdir { path: target }),
         k if k == JOB_CREATE_FILE => Ok(JobSpec::CreateFile { path: target }),
+        // Pack: `target` is the new archive file, `extra` is one format byte
+        // (see `pack_format`) followed by an optional UTF-8 password.
+        k if k == JOB_PACK => {
+            if locations.is_empty() {
+                return Err(FsError::invalid_name("pack with no sources"));
+            }
+            let (&code, pw) = extra
+                .split_first()
+                .ok_or_else(|| FsError::invalid_name("pack without a format"))?;
+            let format = pack_format(code)?;
+            Ok(JobSpec::Pack {
+                sources: locations,
+                output: target,
+                format,
+                password: password_of(pw)?,
+            })
+        }
+        // Extract: `target` is the folder, the sources are archive files and
+        // `extra` is an optional UTF-8 password (empty = none).
+        k if k == JOB_EXTRACT => {
+            if locations.is_empty() {
+                return Err(FsError::invalid_name("extract with no archives"));
+            }
+            Ok(JobSpec::Extract {
+                archives: locations,
+                target_dir: target,
+                password: password_of(extra)?,
+            })
+        }
         other => Err(FsError::with_message(
             FsErrorKind::NotSupported,
             format!("job kind {other} is not exposed yet"),
         )),
+    }
+}
+
+/// The bridge's pack format byte.  Only the formats the core can **write**:
+/// 1 zip, 2 tar, 3 tar.gz, 4 tar.zst.  A stable part of the Kotlin contract
+/// (`logic/ArchiveFormats.kt`).
+pub fn pack_format(code: u8) -> Result<fs_archive::ArchiveFormat, FsError> {
+    use fs_archive::ArchiveFormat;
+    match code {
+        1 => Ok(ArchiveFormat::Zip),
+        2 => Ok(ArchiveFormat::Tar),
+        3 => Ok(ArchiveFormat::TarGz),
+        4 => Ok(ArchiveFormat::TarZst),
+        other => Err(FsError::with_message(
+            FsErrorKind::NotSupported,
+            format!("archive format {other} cannot be written"),
+        )),
+    }
+}
+
+/// An optional password from the bridge: empty = none; bytes that are not
+/// UTF-8 cannot be a password (never echoed into the error).
+fn password_of(bytes: &[u8]) -> Result<Option<String>, FsError> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(Some(s.to_string())),
+        Err(_) => Err(FsError::invalid_name("the password is not UTF-8")),
     }
 }
 
@@ -1397,5 +1455,74 @@ pub extern "C" fn blazer_net_disconnect(ctx: *mut Ctx, id: u32) -> i32 {
                 -e.kind.code()
             }
         }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Archives as folders (location tag 4).  Additive.
+
+/// The archive a tag-4 location points into, created if needed.
+fn archive_outer(ctx: &Ctx, loc: &[u8]) -> Result<Location, FsError> {
+    let loc = decode_location(loc)?;
+    let fs_types::RootSpec::Archive { outer } = &loc.root else {
+        return Err(FsError::invalid_name("not an archive location"));
+    };
+    // Make sure the backend exists (the factory records it in the table).
+    ctx.registry.require(&loc.root)?;
+    Ok((**outer).clone())
+}
+
+/// Give an open archive a password (empty = clear it).  `loc` is any tag-4
+/// location inside it.  0, or a negative typed code.
+#[no_mangle]
+pub extern "C" fn blazer_archive_password(
+    ctx: *mut Ctx,
+    loc: *const u8,
+    loc_len: usize,
+    password: *const u8,
+    password_len: usize,
+) -> i32 {
+    guarded!(-FsErrorKind::Internal.code(), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            set_last_error(FsErrorKind::NotFound.code(), "context is closed");
+            return -FsErrorKind::NotFound.code();
+        };
+        let result = archive_outer(&ctx, bytes_in(loc, loc_len)).and_then(|outer| {
+            let pw = password_of(bytes_in(password, password_len))?;
+            ctx.archives.set_password(&outer, pw)
+        });
+        match result {
+            Ok(()) => 0,
+            Err(e) => {
+                set_fs_error(&e);
+                -e.kind.code()
+            }
+        }
+    })
+}
+
+/// Close an archive the pane no longer shows (index + password dropped).
+/// 1 when it was open, 0 when not, negative on a bad location.
+#[no_mangle]
+pub extern "C" fn blazer_archive_forget(ctx: *mut Ctx, loc: *const u8, loc_len: usize) -> i32 {
+    guarded!(-FsErrorKind::Internal.code(), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            set_last_error(FsErrorKind::NotFound.code(), "context is closed");
+            return -FsErrorKind::NotFound.code();
+        };
+        let loc = match decode_location(bytes_in(loc, loc_len)) {
+            Ok(l) => l,
+            Err(e) => {
+                set_fs_error(&e);
+                return -e.kind.code();
+            }
+        };
+        let fs_types::RootSpec::Archive { outer } = &loc.root else {
+            set_last_error(FsErrorKind::InvalidName.code(), "not an archive location");
+            return -FsErrorKind::InvalidName.code();
+        };
+        i32::from(ctx.archives.forget(&ctx.registry, outer))
     })
 }

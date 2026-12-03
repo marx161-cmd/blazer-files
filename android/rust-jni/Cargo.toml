@@ -20,6 +20,7 @@ fs-jobs = { path = "../../rust/crates/fs-jobs" }
 fs-query = { path = "../../rust/crates/fs-query" }
 fs-root = { path = "../../rust/crates/fs-root" }
 fs-net = { path = "../../rust/crates/fs-net" }
+fs-archive = { path = "../../rust/crates/fs-archive" }
 jni = "0.21"
 # The shipped root daemon enters init's mount namespace at startup (Android
 # only, uid 0 only); see src/bin/blazer_rootd.rs.

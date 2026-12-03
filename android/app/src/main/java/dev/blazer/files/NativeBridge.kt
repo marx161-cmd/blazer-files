@@ -172,4 +172,17 @@ object NativeBridge {
 
     /** Closes an archive the pane no longer shows: 1 was open, 0 was not, negative on error. */
     external fun nativeArchiveForget(ctx: Long, location: ByteArray): Int
+
+    // the sorter (a rule is fs_sort::SortRule's serde JSON, see logic/SortRules)
+    /** Dry run: JSON with `errors`, counts and up to 400 items; lists files (off main). */
+    external fun nativeSortPlan(ctx: Long, rule: ByteArray): ByteArray?
+
+    /** Plans afresh and starts the run as one job: job id, or a negative typed code. */
+    external fun nativeSortRun(ctx: Long, rule: ByteArray, journal: ByteArray): Long
+
+    /** The journal's runs, newest first (JSON array). */
+    external fun nativeSortHistory(journal: ByteArray): ByteArray?
+
+    /** Undoes one run; a JSON report.  Synchronous (off main). */
+    external fun nativeSortUndo(ctx: Long, journal: ByteArray, runId: Long): ByteArray?
 }

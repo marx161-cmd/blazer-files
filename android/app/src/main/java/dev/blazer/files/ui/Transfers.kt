@@ -72,6 +72,7 @@ object Transfers {
             JobSnapshot.JOB_CREATE_FILE -> "New file"
             JobSnapshot.JOB_PACK -> "Compress"
             JobSnapshot.JOB_EXTRACT -> "Extract"
+            JobSnapshot.JOB_RUN_PLAN -> "Sort"
             else -> "Operation"
         }
     }
@@ -174,6 +175,24 @@ object Transfers {
         password?.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8),
         targetPath,
     )
+
+    /**
+     * Tracks a job the core started itself (a sorter run is submitted by
+     * `fs_sort::execute` inside the bridge), exactly like one started here.
+     */
+    fun adopt(context: Context, id: Long, kind: Int, destination: PathBytes?) {
+        if (id <= 0) return
+        synchronized(jobs) {
+            val job = jobs.getOrPut(id) { Job() }
+            job.id = id
+            job.kind = kind
+            if (job.state == 0) job.state = JobSnapshot.STATE_QUEUED
+            job.destination = destination
+        }
+        TransferService.ensureRunning(context)
+        startPolling()
+        notifyChanged()
+    }
 
     /** Marks [id] as reading from the archive at [location] (see [Job.archiveLocation]). */
     fun noteArchive(id: Long, location: ByteArray?, retry: ((String) -> Long)? = null) {

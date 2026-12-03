@@ -184,4 +184,36 @@
     <string name="archive_password_local_only">A password-protected zip can only be written to phone storage</string>
     <string name="archive_extract_to">Extract %1$s\nto %2$s</string>
     <string name="archive_compress_to">%1$s\ninto %2$s</string>
+    <!-- sorter (step 4) -->
+    <string name="sorter_title">Sorter</string>
+    <string name="sorter_empty">No rules yet. A rule moves or copies matching files from one folder into another, when you run it.</string>
+    <string name="sorter_new">New rule</string>
+    <string name="sorter_history">History</string>
+    <string name="sorter_preview">Preview</string>
+    <string name="sorter_run">Run</string>
+    <string name="sorter_edit">Edit</string>
+    <string name="sorter_delete">Delete rule</string>
+    <string name="sorter_delete_message">Delete the rule “%1$s”? Files it already sorted stay where they are.</string>
+    <string name="sorter_save">Save</string>
+    <string name="sorter_name">Rule name</string>
+    <string name="sorter_source">From folder</string>
+    <string name="sorter_recursive">Include subfolders</string>
+    <string name="sorter_action">Action</string>
+    <string name="sorter_dest">To folder</string>
+    <string name="sorter_layout">Sort into</string>
+    <string name="sorter_flat">the folder itself</string>
+    <string name="sorter_types">Which files</string>
+    <string name="sorter_any_type">Any type</string>
+    <string name="sorter_extensions">Extensions, e.g. jpg, png (empty = all)</string>
+    <string name="sorter_bad_extensions">Extensions only, separated by commas</string>
+    <string name="sorter_conflict">If the name exists</string>
+    <string name="sorter_min_age">Only files older than … days (optional)</string>
+    <string name="sorter_planning">Checking the files…</string>
+    <string name="sorter_preview_title">Preview · %1$s</string>
+    <string name="sorter_plan_counts">%1$d to %2$s · %3$d replace · %4$d skip · %5$d not matching</string>
+    <string name="sorter_history_empty">No runs yet.</string>
+    <string name="sorter_nothing_to_undo">Nothing left to undo in this run</string>
+    <string name="sorter_undo">Undo run</string>
+    <string name="sorter_undo_message">Put back the %1$d files of “%2$s”?</string>
+    <string name="sorter_undo_report">Restored %1$d · removed copies %2$d · changed since (kept) %3$d · failed %4$d</string>
 </resources>

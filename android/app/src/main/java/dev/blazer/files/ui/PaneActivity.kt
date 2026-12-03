@@ -167,6 +167,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             // A picker shows the places but does not edit them: adding a place
             // is the browser's job, so its menu item stays out here.
             menu.removeItem(R.id.menu_add_place)
+            menu.removeItem(R.id.menu_sorter)
         }
         return true
     }
@@ -178,6 +179,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         R.id.menu_panes -> { togglePaneLayout(); true }
         R.id.menu_holo -> { showHoloDialog(); true }
         R.id.menu_add_place -> { showPlaceDialog(); true }
+        R.id.menu_sorter -> { sorter().showRules(); true }
         else -> super.onOptionsItemSelected(item)
     }
 
@@ -820,6 +822,27 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private fun updatePasteVisibility() {
         findViewById<View>(R.id.strip_paste).visibility =
             if (!isPicker() && !FileClipboard.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    // ------------------------------------------------------------------
+    // sorter (step 4)
+
+    private fun localFolderOf(pane: PaneFragment): String? {
+        val loc = pane.currentLocation()
+        return if (loc.kind == Core.KIND_LOCAL) loc.path.display else null
+    }
+
+    private fun sorter(): SorterUi = SorterUi(
+        this,
+        activeFolder = { localFolderOf(activeFragment()) },
+        otherFolder = { panes().firstOrNull { it !== activeFragment() }?.let { localFolderOf(it) } },
+        showProgress = { showProgress() },
+    )
+
+    /** Both panes list again (after an undo moved files back). */
+    fun refreshPanes() {
+        paneA.refresh()
+        paneB.refresh()
     }
 
     // ------------------------------------------------------------------

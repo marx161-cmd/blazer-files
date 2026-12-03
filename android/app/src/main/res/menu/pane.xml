@@ -22,6 +22,10 @@
         android:title="@string/theme_holo"
         app:showAsAction="never" />
     <item
+        android:id="@+id/menu_sorter"
+        android:title="@string/sorter_title"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/menu_add_place"
         android:title="@string/net_add_place"
         app:showAsAction="never" />

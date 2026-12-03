@@ -1799,8 +1799,38 @@ fn ensure_parent(
 /// Write one regular entry, resolving conflicts without ever truncating the
 /// existing target.  `reader` is untouched when `Exists` is returned, so a
 /// single-pass stream can be retried with a different name.
+/// Writes one file entry, then gives it the entry's own mtime (best effort:
+/// a destination that cannot set times keeps "now").
 #[allow(clippy::too_many_arguments)]
 fn write_data(
+    dest: &dyn Backend,
+    dest_dir: &BPath,
+    e: &ArchiveEntry,
+    segments: &[Vec<u8>],
+    reader: &mut dyn Read,
+    state: &mut ExtractState,
+    cx: &OpCtx<'_>,
+    ctx: &mut ExtractCtx<'_>,
+    stats: &mut ExtractStats,
+) -> Result<Option<Vec<Vec<u8>>>, FsError> {
+    let r = write_data_inner(dest, dest_dir, e, segments, reader, state, cx, ctx, stats)?;
+    if let (Some(seg), Some(ns)) = (r.as_ref(), e.mtime_ns) {
+        if let Ok(p) = target_path(dest_dir, seg) {
+            let attrs = fs_backend::SetAttrs {
+                mtime: Some(fs_types::TimeSpec::new(
+                    ns.div_euclid(1_000_000_000),
+                    ns.rem_euclid(1_000_000_000) as u32,
+                )),
+                ..Default::default()
+            };
+            let _ = dest.set_attrs(&p, &attrs, false, cx);
+        }
+    }
+    Ok(r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_data_inner(
     dest: &dyn Backend,
     dest_dir: &BPath,
     e: &ArchiveEntry,

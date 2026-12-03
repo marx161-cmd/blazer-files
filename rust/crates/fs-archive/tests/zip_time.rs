@@ -88,3 +88,36 @@ fn zip_times_are_local_wall_time_and_ut_wins() {
     drop(z);
     assert_eq!(mtime_of(&out_path, "src/c.txt"), Some(JUNE_1430_CEST * 1_000_000_000));
 }
+
+/// Extracted files get the entry's own mtime (2026-12-03 phone check: they
+/// all got "now").
+#[test]
+fn extracted_files_keep_the_entry_mtime() {
+    std::env::set_var("TZ", "Europe/Berlin");
+    let t = tempfile::tempdir().unwrap();
+    let zip_path = t.path().join("dos.zip");
+    {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let o = zip::write::SimpleFileOptions::default()
+            .last_modified_time(zip::DateTime::from_date_and_time(2026, 6, 15, 14, 30, 0).unwrap());
+        z.start_file("d/a.txt", o).unwrap();
+        z.write_all(b"a").unwrap();
+        z.finish().unwrap();
+    }
+    let b = ArchiveBackend::new(Location::local(bp(&zip_path)), Arc::new(LocalBackend::new()));
+    let dest = t.path().join("out");
+    std::fs::create_dir_all(&dest).unwrap();
+    let local = LocalBackend::new();
+    let token = CancelToken::new();
+    let cx = OpCtx::new(&token);
+    let mut ask = |_: &fs_archive::ArchiveEntry| Ok(fs_archive::ExtractConflict::Skip);
+    let mut ctl = || Ok(());
+    let mut prog = |_: u64| {};
+    let mut ectx = fs_archive::ExtractCtx { ask: &mut ask, control: &mut ctl, progress: &mut prog };
+    b.extract(&local, &bp(&dest), &cx, &mut ectx).unwrap();
+    let m = std::fs::metadata(dest.join("d/a.txt")).unwrap().modified().unwrap();
+    assert_eq!(
+        m.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64,
+        JUNE_1430_CEST
+    );
+}

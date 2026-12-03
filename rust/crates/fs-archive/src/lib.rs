@@ -2211,7 +2211,7 @@ pub fn pack_to_report(
             let w = ZipSink { inner: out };
             let mut zip = zip::ZipWriter::new_stream(w);
             for (backend, root) in sources {
-                pack_zip_tree(backend.as_ref(), root, b"", cx, ctx, &mut zip, password)?;
+                pack_zip_tree(backend.as_ref(), root, b"", cx, ctx, &mut zip, password, report)?;
             }
             zip.finish()
                 .map_err(|e| FsError::with_message(FsErrorKind::Protocol(e.to_string()), "zip"))?;
@@ -2249,9 +2249,22 @@ pub fn pack_zip_seekable<W: Write + Seek>(
     cx: &OpCtx<'_>,
     ctx: &mut PackCtx<'_>,
 ) -> Result<(), FsError> {
+    let mut report = PackReport::default();
+    pack_zip_seekable_report(sources, out, password, cx, ctx, &mut report)
+}
+
+/// `pack_zip_seekable` that also returns the warnings (R19-9: names left out).
+pub fn pack_zip_seekable_report<W: Write + Seek>(
+    sources: &[(Arc<dyn Backend>, BPath)],
+    out: &mut W,
+    password: Option<&str>,
+    cx: &OpCtx<'_>,
+    ctx: &mut PackCtx<'_>,
+    report: &mut PackReport,
+) -> Result<(), FsError> {
     let mut zip = zip::ZipWriter::new(&mut *out);
     for (backend, root) in sources {
-        pack_zip_tree(backend.as_ref(), root, b"", cx, ctx, &mut zip, password)?;
+        pack_zip_tree(backend.as_ref(), root, b"", cx, ctx, &mut zip, password, report)?;
     }
     zip.finish()
         .map_err(|e| FsError::with_message(FsErrorKind::Protocol(e.to_string()), "zip"))?;
@@ -2353,8 +2366,20 @@ fn pack_zip_tree<W: Write + Seek>(
     ctx: &mut PackCtx<'_>,
     zip: &mut zip::ZipWriter<W>,
     password: Option<&str>,
+    report: &mut PackReport,
 ) -> Result<(), FsError> {
     (ctx.control)()?;
+    let name = child_name(path, prefix);
+    // R19-9: zip names are UTF-8 strings in this writer; a name that is not
+    // valid UTF-8 would be stored lossily (two names could collide on U+FFFD).
+    // Leave it (and anything below it) out and say so.
+    if std::str::from_utf8(&name).is_err() {
+        report.warnings.push(format!(
+            "{}: name is not valid UTF-8, left out of the zip",
+            String::from_utf8_lossy(&name)
+        ));
+        return Ok(());
+    }
     let st = backend.stat(path, false, cx)?;
     let mut options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
@@ -2365,7 +2390,6 @@ fn pack_zip_tree<W: Write + Seek>(
     if let Some(t) = st.mtime_ns.and_then(unix_ns_to_dos_local) {
         options = options.last_modified_time(t);
     }
-    let name = child_name(path, prefix);
     match st.kind {
         FileKind::Dir => {
             let dir = String::from_utf8_lossy(&name).replace('\\', "/") + "/";
@@ -2378,7 +2402,7 @@ fn pack_zip_tree<W: Write + Seek>(
             })?;
             for n in names {
                 let child = path.join(&n)?;
-                pack_zip_tree(backend, &child, &name, cx, ctx, zip, password)?;
+                pack_zip_tree(backend, &child, &name, cx, ctx, zip, password, report)?;
             }
         }
         FileKind::Symlink => {

@@ -258,3 +258,34 @@ fn b6_one_refused_entry_does_not_abort_the_extract() {
     let w = engine.warnings(id);
     assert!(w.len() == 1 && w[0].starts_with("locked/one.txt"), "{w:?}");
 }
+
+/// R19-9: a name that is not valid UTF-8 is left out of a zip with a warning
+/// instead of being stored as a lossy (possibly colliding) U+FFFD name.
+#[test]
+fn r19_9_non_utf8_names_are_left_out_of_a_zip_with_a_warning() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("album");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"bad\xff1.jpg")), b"one").unwrap();
+    std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"bad\xfe1.jpg")), b"two").unwrap();
+    std::fs::write(dir.join("good.jpg"), b"good").unwrap();
+    for password in [None, Some("pw".to_string())] {
+        let out = t.path().join(if password.is_some() { "enc.zip" } else { "plain.zip" });
+        let engine = engine();
+        let id = engine.submit(JobSpec::Pack {
+            sources: vec![loc(&dir)],
+            output: loc(&out),
+            format: ArchiveFormat::Zip,
+            password: password.clone(),
+        });
+        assert_eq!(wait(&engine, id), STATE_DONE);
+        let w = engine.warnings(id);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w.iter().all(|t| t.contains("not valid UTF-8")));
+        let zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let mut names: Vec<&str> = zip.file_names().collect();
+        names.sort();
+        assert_eq!(names, vec!["album/", "album/good.jpg"]);
+    }
+}

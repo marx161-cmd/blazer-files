@@ -1323,7 +1323,7 @@ impl Runner {
         let mut report = fs_archive::PackReport::default();
         let packed = match &mut w {
             PackOut::File(f) => {
-                fs_archive::pack_zip_seekable(&resolved, f, password.as_deref(), &cx, &mut pctx)
+                fs_archive::pack_zip_seekable_report(&resolved, f, password.as_deref(), &cx, &mut pctx, &mut report)
             }
             PackOut::Stream(s) => fs_archive::pack_to_report(
                 &resolved,

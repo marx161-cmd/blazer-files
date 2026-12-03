@@ -1159,6 +1159,7 @@ dependencies = [
 name = "fs-archive"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "flate2",
  "fs-backend",
  "fs-types",

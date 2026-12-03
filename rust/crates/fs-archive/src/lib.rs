@@ -1128,12 +1128,56 @@ fn take_rename_override(scope: u64) -> Option<Vec<u8>> {
     slot.take()
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct ExtractStats {
     pub written: usize,
     pub skipped: usize,
     pub bytes: u64,
     pub replaced: usize,
+    /// B6: entries that could not be written (a name the destination refuses,
+    /// a permission error, ...).  They are reported here and the extraction
+    /// goes on; `failures` holds up to 100 "path: error" lines.
+    pub failed: usize,
+    pub failures: Vec<String>,
+}
+
+/// B6: errors that belong to ONE entry (its name, its place, its type) and
+/// must not end the whole extraction.  Cancel, no space, a wrong password, a
+/// dropped connection or a broken archive stream still end it.
+fn entry_local_error(e: &FsError) -> bool {
+    matches!(
+        e.kind,
+        FsErrorKind::InvalidName
+            | FsErrorKind::AccessDenied
+            | FsErrorKind::NotDir
+            | FsErrorKind::IsDir
+            | FsErrorKind::Exists
+            | FsErrorKind::NotEmpty
+            | FsErrorKind::Loop
+            | FsErrorKind::NotSupported
+            | FsErrorKind::EntryUnreadable
+    )
+}
+
+/// B6: `Ok(Some(v))` on success, `Ok(None)` after recording a per-entry
+/// failure, `Err` for anything that must end the extraction.
+fn per_entry<T>(
+    r: Result<T, FsError>,
+    e: &ArchiveEntry,
+    stats: &mut ExtractStats,
+) -> Result<Option<T>, FsError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(err) if entry_local_error(&err) => {
+            stats.failed += 1;
+            if stats.failures.len() < 100 {
+                let name = String::from_utf8_lossy(&e.raw_name).into_owned();
+                stats.failures.push(format!("{name}: {err}"));
+            }
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 struct ExtractState {
@@ -1256,7 +1300,8 @@ impl ArchiveBackend {
                         continue;
                     };
                     if e.kind == FileKind::Dir {
-                        create_dir_entry(dest, dest_dir, e, &segments, &mut state, cx, ctx, &mut stats)?;
+                        let r = create_dir_entry(dest, dest_dir, e, &segments, &mut state, cx, ctx, &mut stats);
+                        per_entry(r, e, &mut stats)?;
                         continue;
                     }
                     if e.kind == FileKind::Symlink {
@@ -1270,9 +1315,12 @@ impl ArchiveBackend {
                     if matches!(e.source, EntrySource::ZipEncrypted(_)) && password.is_none() {
                         return Err(FsError::at(FsErrorKind::PasswordRequired, Some(e.path.clone())));
                     }
-                    let (mut data, _) = zip_by_index(&mut zip, ordinal, password.as_deref())?;
-                    let seg = write_data(dest, dest_dir, e, &segments, &mut data, &mut state, cx, ctx, &mut stats)?;
-                    if let Some(seg) = seg {
+                    let r = zip_by_index(&mut zip, ordinal, password.as_deref());
+                    let Some((mut data, _)) = per_entry(r, e, &mut stats)? else {
+                        continue;
+                    };
+                    let r = write_data(dest, dest_dir, e, &segments, &mut data, &mut state, cx, ctx, &mut stats);
+                    if let Some(Some(seg)) = per_entry(r, e, &mut stats)? {
                         finals.insert(e.raw_name.clone(), (seg, e.size));
                     }
                 }
@@ -1298,7 +1346,8 @@ impl ArchiveBackend {
                         continue;
                     };
                     if e.kind == FileKind::Dir {
-                        create_dir_entry(dest, dest_dir, &e, &segments, &mut state, cx, ctx, &mut stats)?;
+                        let r = create_dir_entry(dest, dest_dir, &e, &segments, &mut state, cx, ctx, &mut stats);
+                        per_entry(r, &e, &mut stats)?;
                         continue;
                     }
                     if e.kind == FileKind::Symlink {
@@ -1313,8 +1362,8 @@ impl ArchiveBackend {
                         stats.skipped += 1;
                         continue;
                     }
-                    let seg = write_data(dest, dest_dir, &e, &segments, &mut entry, &mut state, cx, ctx, &mut stats)?;
-                    if let Some(seg) = seg {
+                    let r = write_data(dest, dest_dir, &e, &segments, &mut entry, &mut state, cx, ctx, &mut stats);
+                    if let Some(Some(seg)) = per_entry(r, &e, &mut stats)? {
                         finals.insert(e.raw_name.clone(), (seg, e.size));
                     } else {
                         let _ = std::io::copy(&mut entry, &mut std::io::sink());
@@ -1345,20 +1394,22 @@ impl ArchiveBackend {
                                     return Ok(());
                                 };
                                 if entry.is_directory() || e.kind == FileKind::Dir {
-                                    create_dir_entry(
+                                    let r = create_dir_entry(
                                         dest, dest_dir, &e, &segments, &mut state, cx, ctx,
                                         &mut stats,
-                                    )?;
+                                    );
+                                    per_entry(r, &e, &mut stats)?;
                                     return Ok(());
                                 }
                                 if !regular_kind(e.kind) {
                                     stats.skipped += 1;
                                     return Ok(());
                                 }
-                                if let Some(seg) = write_data(
+                                let r = write_data(
                                     dest, dest_dir, &e, &segments, data, &mut state, cx, ctx,
                                     &mut stats,
-                                )? {
+                                );
+                                if let Some(Some(seg)) = per_entry(r, &e, &mut stats)? {
                                     finals.insert(e.raw_name.clone(), (seg, e.size));
                                 }
                                 Ok(())
@@ -1407,8 +1458,8 @@ impl ArchiveBackend {
                 };
                 let mut decoder = open_single(format, self.reader(cx)?)?;
                 self.ensure_unchanged(&stamp, cx)?;
-                let seg = write_data(dest, dest_dir, &e, &segments, &mut decoder, &mut state, cx, ctx, &mut stats)?;
-                if let Some(seg) = seg {
+                let r = write_data(dest, dest_dir, &e, &segments, &mut decoder, &mut state, cx, ctx, &mut stats);
+                if let Some(Some(seg)) = per_entry(r, &e, &mut stats)? {
                     finals.insert(e.raw_name.clone(), (seg, e.size));
                 }
             }
@@ -1426,129 +1477,135 @@ impl ArchiveBackend {
             for s in &target_seg {
                 src_path = src_path.join(s)?;
             }
-            let mut h = dest.open_read(&src_path, cx)?;
+            let Some(mut h) = per_entry(dest.open_read(&src_path, cx), &e, &mut stats)? else {
+                continue;
+            };
             let pseudo = ArchiveEntry { size, ..e.clone() };
-            if let Some(seg) =
-                write_data(dest, dest_dir, &pseudo, &segments, &mut ReadBox(&mut h), &mut state, cx, ctx, &mut stats)?
-            {
+            let r = write_data(dest, dest_dir, &pseudo, &segments, &mut ReadBox(&mut h), &mut state, cx, ctx, &mut stats);
+            if let Some(Some(seg)) = per_entry(r, &e, &mut stats)? {
                 finals.insert(e.raw_name.clone(), (seg, size));
             }
         }
 
         // Symlinks last, so no file can be written through one.
         for e in symlinks {
-            (ctx.control)()?;
-            let Some(segments) = e.segments() else {
-                stats.skipped += 1;
-                continue;
-            };
-            if (1..segments.len()).any(|i| symlink_entries.contains(&segments[..i])) {
-                stats.skipped += 1;
-                continue;
-            }
-            let target = e.link.clone().unwrap_or_default();
-            if !safe_link_target(&segments, &target) {
-                stats.skipped += 1;
-                continue;
-            }
-            // N7: a target that passes through another symlink entry can
-            // escape even when each link is lexically safe.
-            if link_passes_through(&segments, &target, &symlink_entries) {
-                stats.skipped += 1;
-                continue;
-            }
-            match dest.write_beneath(
-                dest_dir,
-                &segments,
-                FileKind::Symlink,
-                None,
-                Some(&target),
-                false,
-                None,
-                cx,
-                ctx.progress,
-            ) {
-                Ok(()) => stats.written += 1,
-                Err(err) if err.kind == FsErrorKind::Exists => match (ctx.ask)(&e)? {
-                    ExtractConflict::Replace => {
-                        dest.write_beneath(
-                            dest_dir,
-                            &segments,
-                            FileKind::Symlink,
-                            None,
-                            Some(&target),
-                            true,
-                            None,
-                            cx,
-                            ctx.progress,
-                        )?;
-                        stats.written += 1;
-                        stats.replaced += 1;
-                    }
-                    ExtractConflict::Skip => {
-                        stats.skipped += 1;
-                    }
-                    ExtractConflict::KeepBoth => match take_rename_override(state.scope) {
-                        Some(name) => {
-                            let renamed = named_target(&segments, &name)?;
+            // B6: a symlink the destination refuses is one failed entry.
+            let r = (|| -> Result<(), FsError> {
+                (ctx.control)()?;
+                let Some(segments) = e.segments() else {
+                    stats.skipped += 1;
+                    return Ok(());
+                };
+                if (1..segments.len()).any(|i| symlink_entries.contains(&segments[..i])) {
+                    stats.skipped += 1;
+                    return Ok(());
+                }
+                let target = e.link.clone().unwrap_or_default();
+                if !safe_link_target(&segments, &target) {
+                    stats.skipped += 1;
+                    return Ok(());
+                }
+                // N7: a target that passes through another symlink entry can
+                // escape even when each link is lexically safe.
+                if link_passes_through(&segments, &target, &symlink_entries) {
+                    stats.skipped += 1;
+                    return Ok(());
+                }
+                match dest.write_beneath(
+                    dest_dir,
+                    &segments,
+                    FileKind::Symlink,
+                    None,
+                    Some(&target),
+                    false,
+                    None,
+                    cx,
+                    ctx.progress,
+                ) {
+                    Ok(()) => stats.written += 1,
+                    Err(err) if err.kind == FsErrorKind::Exists => match (ctx.ask)(&e)? {
+                        ExtractConflict::Replace => {
                             dest.write_beneath(
                                 dest_dir,
-                                &renamed,
+                                &segments,
                                 FileKind::Symlink,
                                 None,
                                 Some(&target),
-                                false,
+                                true,
                                 None,
                                 cx,
                                 ctx.progress,
                             )?;
                             stats.written += 1;
+                            stats.replaced += 1;
                         }
-                        None => stats.skipped += 1,
-                    },
-                    ExtractConflict::Cancel => return Err(FsError::interrupted()),
-                },
-                Err(err) if err.kind == FsErrorKind::NotSupported => {
-                    no_symlink_ancestors(dest, dest_dir, &segments, cx)?;
-                    let mut p = dest_dir.clone();
-                    for s in &segments {
-                        p = p.join(s)?;
-                    }
-                    match dest.symlink(&target, &p, cx) {
-                        Ok(()) => stats.written += 1,
-                        Err(err2) if err2.kind == FsErrorKind::Exists => {
-                            match (ctx.ask)(&e)? {
-                                ExtractConflict::Replace => {
-                                    dest.remove(&p, false, cx)?;
-                                    dest.symlink(&target, &p, cx)?;
-                                    stats.written += 1;
-                                    stats.replaced += 1;
-                                }
-                                ExtractConflict::KeepBoth => {
-                                    match take_rename_override(state.scope) {
-                                        Some(name) => {
-                                            let renamed = named_target(&segments, &name)?;
-                                            let rp = target_path(dest_dir, &renamed)?;
-                                            match dest.symlink(&target, &rp, cx) {
-                                                Ok(()) => stats.written += 1,
-                                                Err(e) if e.is_exists() => stats.skipped += 1,
-                                                Err(e) => return Err(e),
-                                            }
-                                        }
-                                        None => stats.skipped += 1,
-                                    }
-                                }
-                                ExtractConflict::Cancel => {
-                                    return Err(FsError::interrupted())
-                                }
-                                _ => stats.skipped += 1,
+                        ExtractConflict::Skip => {
+                            stats.skipped += 1;
+                        }
+                        ExtractConflict::KeepBoth => match take_rename_override(state.scope) {
+                            Some(name) => {
+                                let renamed = named_target(&segments, &name)?;
+                                dest.write_beneath(
+                                    dest_dir,
+                                    &renamed,
+                                    FileKind::Symlink,
+                                    None,
+                                    Some(&target),
+                                    false,
+                                    None,
+                                    cx,
+                                    ctx.progress,
+                                )?;
+                                stats.written += 1;
                             }
+                            None => stats.skipped += 1,
+                        },
+                        ExtractConflict::Cancel => return Err(FsError::interrupted()),
+                    },
+                    Err(err) if err.kind == FsErrorKind::NotSupported => {
+                        no_symlink_ancestors(dest, dest_dir, &segments, cx)?;
+                        let mut p = dest_dir.clone();
+                        for s in &segments {
+                            p = p.join(s)?;
                         }
-                        Err(err2) => return Err(err2),
+                        match dest.symlink(&target, &p, cx) {
+                            Ok(()) => stats.written += 1,
+                            Err(err2) if err2.kind == FsErrorKind::Exists => {
+                                match (ctx.ask)(&e)? {
+                                    ExtractConflict::Replace => {
+                                        dest.remove(&p, false, cx)?;
+                                        dest.symlink(&target, &p, cx)?;
+                                        stats.written += 1;
+                                        stats.replaced += 1;
+                                    }
+                                    ExtractConflict::KeepBoth => {
+                                        match take_rename_override(state.scope) {
+                                            Some(name) => {
+                                                let renamed = named_target(&segments, &name)?;
+                                                let rp = target_path(dest_dir, &renamed)?;
+                                                match dest.symlink(&target, &rp, cx) {
+                                                    Ok(()) => stats.written += 1,
+                                                    Err(e) if e.is_exists() => stats.skipped += 1,
+                                                    Err(e) => return Err(e),
+                                                }
+                                            }
+                                            None => stats.skipped += 1,
+                                        }
+                                    }
+                                    ExtractConflict::Cancel => {
+                                        return Err(FsError::interrupted())
+                                    }
+                                    _ => stats.skipped += 1,
+                                }
+                            }
+                            Err(err2) => return Err(err2),
+                        }
                     }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
-            }
+                Ok(())
+            })();
+            per_entry(r, &e, &mut stats)?;
         }
         Ok(stats)
     }

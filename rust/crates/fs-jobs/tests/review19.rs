@@ -217,3 +217,44 @@ fn r19_7_an_uncreatable_destination_folder_fails_one_item_only() {
     assert!(!src.join("b.jpg").exists());
     assert_eq!(engine.snapshot(id).map(|s| s.errors), Some(1));
 }
+
+/// B6 (review 10/19): one entry the destination refuses (here: a folder it
+/// may not write into) is reported and the rest of the archive still arrives.
+#[test]
+fn b6_one_refused_entry_does_not_abort_the_extract() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("SKIPPED: root ignores the mode bits");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let arch = t.path().join("mixed.zip");
+    {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&arch).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        for (name, body) in [("locked/one.txt", b"one" as &[u8]), ("open/two.txt", b"two"), ("three.txt", b"three")] {
+            z.start_file(name, o).unwrap();
+            z.write_all(body).unwrap();
+        }
+        z.finish().unwrap();
+    }
+    let target = t.path().join("out");
+    std::fs::create_dir_all(target.join("locked")).unwrap();
+    std::fs::set_permissions(target.join("locked"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let engine = engine();
+    let id = engine.submit(JobSpec::Extract {
+        archives: vec![loc(&arch)],
+        target_dir: loc(&target),
+        password: None,
+    });
+    let st = wait(&engine, id);
+    std::fs::set_permissions(target.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(st, STATE_DONE, "the whole extract failed: {:?}", engine.job_error(id));
+    assert_eq!(std::fs::read(target.join("open/two.txt")).unwrap(), b"two");
+    assert_eq!(std::fs::read(target.join("three.txt")).unwrap(), b"three");
+    assert!(!target.join("locked/one.txt").exists());
+    assert_eq!(engine.snapshot(id).map(|s| s.errors), Some(1));
+    let w = engine.warnings(id);
+    assert!(w.len() == 1 && w[0].starts_with("locked/one.txt"), "{w:?}");
+}

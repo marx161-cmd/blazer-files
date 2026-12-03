@@ -1823,6 +1823,14 @@ impl Runner {
                 progress: &mut progress,
             };
             let stats = archive.extract(dest.as_ref(), &target_dir.path, &cx, &mut ectx)?;
+            // B6: entries the destination refused were skipped by the
+            // extractor; count them as errors and keep their texts.
+            for _ in 0..stats.failed {
+                handle.error();
+            }
+            for text in stats.failures {
+                handle.add_warning(text);
+            }
             handle.file_done();
             if stats.written > 0 {
                 handle.record_change(ChangeKind::Created, target_dir.path.clone(), None);

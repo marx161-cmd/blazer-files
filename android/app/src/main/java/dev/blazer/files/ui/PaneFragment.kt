@@ -25,6 +25,7 @@ import dev.blazer.files.NativeBridge
 import dev.blazer.files.R
 import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.host.HostSource
+import dev.blazer.files.logic.ArchiveFormats
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.JobSources
 import dev.blazer.files.logic.NetPlaces
@@ -67,6 +68,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         fun onSearchRequested(source: PaneFragment)
         /** A place's own menu (edit / remove), asked by a long press on its row. */
         fun onPlaceLongPress(place: Place)
+        /** Pack the selection (or [row] alone) into a new archive. */
+        fun onCompressRequested(source: PaneFragment)
+        /** Extract the archive [entry] into a folder next to it, or into the other pane. */
+        fun onExtractRequested(source: PaneFragment, entry: SelectionEntry, toOtherPane: Boolean)
     }
 
     /** Picker face hook: return true from onFile to consume the click. */
@@ -118,6 +123,20 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * instead of falling back to the phone's identical-looking paths.
      */
     private var netPlace: Place? = null
+
+    /**
+     * An archive opened as a folder: its pane path (the archive file's own
+     * path), its bridge location and the kind of the folder it sits in (which
+     * pool and which setup — root daemon, place session — a read needs).
+     */
+    private class ArchiveMount(val path: PathBytes, val outer: ByteArray, val outerKind: Int)
+
+    /**
+     * Open archives, by the archive file's path.  Every path at or below one is
+     * [Core.KIND_ARCHIVE] and is read through location tag 4; the tree walks
+     * into the archive row as if it were a folder.  Read-only.
+     */
+    private val archives = LinkedHashMap<PathBytes, ArchiveMount>()
 
     private val dirs = LinkedHashMap<PathBytes, DirNode>()
     private val expanded = LinkedHashSet<PathBytes>()
@@ -393,6 +412,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             if (id > 0) Core.io { NativeBridge.nativeListFree(Core.ctx, id) }
         }
         dirs.clear()
+        forgetArchives()
         super.onDestroyView()
     }
 
@@ -448,6 +468,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * (tag 3); everything else is unchanged.
      */
     fun locationFor(kind: Int, path: PathBytes): ByteArray {
+        if (kind == Core.KIND_ARCHIVE) {
+            val mount = mountOf(path) ?: error("${path.display} is not inside an open archive")
+            return PathBytes.archiveLocationOf(mount.outer, PathBytes.innerPath(mount.path, path)!!)
+        }
         if (kind == Core.KIND_NET) {
             val place = placeFor(path) ?: error("no network place contains ${path.display}")
             return Core.netLocation(NetSession.specFor(place), path)
@@ -578,7 +602,19 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
     }
 
+    /** The open archive [path] is in (the innermost; nesting is refused), or null. */
+    private fun mountOf(path: PathBytes): ArchiveMount? {
+        if (archives.isEmpty()) return null
+        var best: ArchiveMount? = null
+        for (m in archives.values) {
+            if (!path.startsWith(m.path)) continue
+            if (best == null || m.path.bytes.size > best.path.bytes.size) best = m
+        }
+        return best
+    }
+
     private fun kindOf(path: PathBytes): Int {
+        if (mountOf(path) != null) return Core.KIND_ARCHIVE
         if (netPlace != null) return Core.KIND_NET
         var best: PathBytes? = null
         for (key in openedRootKind.keys) {
@@ -637,6 +673,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         expanded.clear()
         relistDue.clear()
         selection.clear()
+        forgetArchives()
+    }
+
+    private fun forgetArchives() {
+        val locs = archives.values.map { PathBytes.archiveLocationOf(it.outer, PathBytes.ROOT) }
+        archives.clear()
+        if (locs.isNotEmpty()) Core.io { for (l in locs) NativeBridge.nativeArchiveForget(Core.ctx, l) }
     }
 
     private fun rebuildRows() {
@@ -661,6 +704,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                     TreeBuilder.MAX_ROWS,
                     modelOf = { dirs[it]?.model },
                     filter = pickFilter,
+                    containers = if (archives.isEmpty()) null else { p -> archives.containsKey(p) },
                 )
                 out.addAll(res.rows)
                 truncated = truncated || res.truncated
@@ -753,10 +797,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         val sortKey = prefs.sortKey
         val reverse = prefs.sortReverse
         val hidden = prefs.showHidden
+        // An archive is read through the backend of the folder it sits in, so
+        // it uses that folder's pool and setup (root daemon, place session).
+        val baseKind = if (kind == Core.KIND_ARCHIVE) mountOf(path)?.outerKind ?: 0 else kind
         // Root listings run on their own thread: a stuck daemon must not take
         // a thread that serves local listings (review R5).
-        Core.at(kind) {
-            if (kind == 2 && RootSupport.configure(appContext) == null) {
+        Core.at(baseKind) {
+            if (baseKind == 2 && RootSupport.configure(appContext) == null) {
                 Core.main {
                     node.loading = false
                     node.error = RootSupport.error ?: getStringSafe(R.string.root_unavailable)
@@ -780,7 +827,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                     finishLoad(node, then)
                 }
             } else {
-                if (kind == Core.KIND_NET) {
+                if (baseKind == Core.KIND_NET) {
                     // A place must be in the bridge's table before a listing of
                     // it: the backend looks the credentials up by root, and the
                     // warm-up probe may not have run yet (pane B opens on
@@ -801,8 +848,14 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 val model = bytes?.let { ListingModel(it) }
                 // Build the visible-name set on the IO thread (F12).
                 val visible = model?.visibleNameSet()
-                val error = if (model == null) Core.lastError() else null
                 val errorCode = if (model == null) Core.lastErrorCode() else 0
+                val error = if (model == null) {
+                    if (kind == Core.KIND_ARCHIVE && errorCode == ERR_PASSWORD_REQUIRED) {
+                        getStringSafe(R.string.archive_password_needed)
+                    } else {
+                        Core.lastError()
+                    }
+                } else null
                 Core.main {
                     node.loading = false
                     if (kind == Core.KIND_NET) {
@@ -835,6 +888,11 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                         }
                     } else {
                         node.error = error ?: getStringSafe(R.string.not_readable)
+                        // An archive whose names are encrypted (7z) cannot even
+                        // be listed: ask once, then list again.
+                        if (kind == Core.KIND_ARCHIVE && errorCode == ERR_PASSWORD_REQUIRED) {
+                            mountOf(path)?.let { promptArchivePassword(it) }
+                        }
                     }
                     finishLoad(node, then)
                 }
@@ -975,12 +1033,102 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             rebuildRows()
             renderPath()
             pickHandler?.onFolderChanged(key)
+        } else if (isContainer(row)) {
+            toggleArchive(row)
         } else {
             if (pickHandler?.onFile(row) != true) {
                 toggleSelection(row)
             }
         }
     }
+
+    /**
+     * True when a tap opens [row] as a folder: an archive file outside the
+     * picker, not itself inside an archive and not a provider row.
+     */
+    override fun isContainer(row: Row): Boolean {
+        if (pickHandler != null || row.isRootRow || row.isSearchRow || row.isDir()) return false
+        if (!ArchiveFormats.isArchive(row.name())) return false
+        val kind = kindOfSelection(row)
+        if (kind == Core.KIND_ARCHIVE || kind == Core.KIND_HOST) return false
+        return hostTreeOf(row.parentPath) < 0
+    }
+
+    /** Opens the archive [row] as a folder, or closes it when it is open. */
+    private fun toggleArchive(row: Row) {
+        val path = row.pathBytes
+        selection.clear()
+        if (archives.containsKey(path) && expanded.contains(path)) {
+            closeArchive(path)
+            currentDir = row.parentPath
+        } else {
+            val parentKind = kindOfSelection(row)
+            val outer = runCatching { locationFor(parentKind, path) }.getOrNull()
+            if (outer == null) {
+                toast(getString(R.string.archive_cannot_open))
+                return
+            }
+            archives[path] = ArchiveMount(path, outer, parentKind)
+            expanded.add(path)
+            currentDir = path
+            ensureDir(path, force = true)
+        }
+        rebuildRows()
+        renderPath()
+    }
+
+    /** Forgets an open archive: its listings here and its index in the core. */
+    private fun closeArchive(path: PathBytes) {
+        val mount = archives.remove(path) ?: return
+        expanded.removeAll { it.startsWith(path) }
+        val gone = dirs.keys.filter { it.startsWith(path) }
+        for (key in gone) {
+            val node = dirs.remove(key) ?: continue
+            val id = node.listingId
+            node.listingId = 0
+            if (id > 0) Core.io { NativeBridge.nativeListFree(Core.ctx, id) }
+        }
+        val loc = PathBytes.archiveLocationOf(mount.outer, PathBytes.ROOT)
+        Core.io { NativeBridge.nativeArchiveForget(Core.ctx, loc) }
+    }
+
+    /**
+     * Asks for an archive's password and lists it again.  The password goes to
+     * the core's open archive only (never stored, never logged).
+     */
+    private fun promptArchivePassword(mount: ArchiveMount) {
+        if (!isAdded || destroyed) return
+        val input = EditText(requireContext()).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = getString(R.string.archive_password)
+        }
+        AlertDialog.Builder(requireContext())
+            .setTitle(mount.path.name)
+            .setMessage(R.string.archive_password_needed)
+            .setView(input)
+            .setPositiveButton(R.string.action_ok) { _, _ ->
+                val pw = input.text.toString().toByteArray(Charsets.UTF_8)
+                val loc = PathBytes.archiveLocationOf(mount.outer, PathBytes.ROOT)
+                Core.at(mount.outerKind) {
+                    val rc = NativeBridge.nativeArchivePassword(Core.ctx, loc, pw)
+                    Core.main {
+                        if (rc != 0) toast(Core.lastError())
+                        if (!destroyed) {
+                            for (key in dirs.keys.filter { it.startsWith(mount.path) }) {
+                                ensureDir(key, force = true)
+                            }
+                        }
+                    }
+                }
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    /** The bridge location of a path inside an open archive, or null. */
+    fun archiveLocationOf(path: PathBytes): ByteArray? =
+        mountOf(path)?.let { PathBytes.archiveLocationOf(it.outer, PathBytes.innerPath(it.path, path)!!) }
 
     override fun onCheck(row: Row) {
         if (row.isRootRow) return
@@ -1040,24 +1188,35 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 .show()
             return
         }
-        val items = arrayOf(
-            getString(R.string.action_properties),
-            getString(R.string.action_rename),
-            getString(R.string.action_copy),
-            getString(R.string.action_move),
-            getString(R.string.action_delete),
-        )
+        // Inside an archive only reading actions exist: Copy is how entries
+        // are taken out (the archive itself is never changed).
+        val inArchive = kindOfSelection(row) == Core.KIND_ARCHIVE
+        val actions = ArrayList<Pair<String, () -> Unit>>()
+        actions.add(getString(R.string.action_properties) to { selectOnly(row); host.onPropertiesRequested(this) })
+        if (!inArchive) {
+            actions.add(getString(R.string.action_rename) to { selectOnly(row); host.onRenameRequested(this) })
+        }
+        actions.add(getString(R.string.action_copy) to { selectOnly(row); host.onCopyRequested(this, false) })
+        if (!inArchive) {
+            actions.add(getString(R.string.action_move) to { selectOnly(row); host.onCopyRequested(this, true) })
+            actions.add(getString(R.string.action_delete) to { selectOnly(row); host.onDeleteRequested(this) })
+            if (isContainer(row)) {
+                actions.add(getString(R.string.archive_extract_here) to {
+                    host.onExtractRequested(this, entryOf(row), false)
+                })
+                actions.add(getString(R.string.archive_extract_other) to {
+                    host.onExtractRequested(this, entryOf(row), true)
+                })
+            }
+            // Compress what is ticked when this row is one of them, else the row.
+            actions.add(getString(R.string.archive_compress) to {
+                if (!selection.contains(row.parentPath, row.rawName)) selectOnly(row)
+                host.onCompressRequested(this)
+            })
+        }
         AlertDialog.Builder(requireContext())
             .setTitle(row.name())
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> { selectOnly(row); host.onPropertiesRequested(this) }
-                    1 -> { selectOnly(row); host.onRenameRequested(this) }
-                    2 -> { selectOnly(row); host.onCopyRequested(this, false) }
-                    3 -> { selectOnly(row); host.onCopyRequested(this, true) }
-                    4 -> { selectOnly(row); host.onDeleteRequested(this) }
-                }
-            }
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which -> actions[which].second() }
             .show()
     }
 
@@ -1067,6 +1226,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     /** The backend a row's folder was listed with (0 local, 2 uid 0, 3 network). */
     fun rowKind(row: Row): Int = kindOfSelection(row)
+
+    private fun entryOf(row: Row): SelectionEntry = SelectionEntry(
+        row.parentPath,
+        row.rawName,
+        row.isDir(),
+        row.model,
+        row.entryIndex,
+        kindOfSelection(row),
+    )
 
     private fun selectOnly(row: Row) {
         selection.clear()
@@ -1091,7 +1259,12 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private fun renderPath() {
         val kind = currentKind()
         val place = if (kind == Core.KIND_NET) placeFor(currentDir) else null
+        val mount = if (kind == Core.KIND_ARCHIVE) mountOf(currentDir) else null
         val base = when {
+            mount != null -> {
+                val inner = PathBytes.innerPath(mount.path, currentDir)?.display ?: "/"
+                "${Core.displayPath(mount.path.display)} ▸ ${inner.removePrefix("/")}".trimEnd(' ', '▸')
+            }
             kind == 2 -> "root:${currentDir.display}"
             kind == Core.KIND_NET && place != null -> {
                 val status = NetSession.status(place.id)
@@ -1110,7 +1283,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         pathText.setTextColor(color)
         pathIcon.setImageResource(
-            if (kind == Core.KIND_NET) IconTable.drawableOf("ic_daemon_network")
+            if (kind == Core.KIND_ARCHIVE) IconTable.drawableForFile(null, "zip")
+            else if (kind == Core.KIND_NET) IconTable.drawableOf("ic_daemon_network")
             else if (kind == 2) IconTable.drawableOf("ic_daemon_root")
             else IconTable.drawableOf("ic_daemon_storage_phone")
         )
@@ -1190,7 +1364,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (node.hostTree >= 0) return
         // No watch stream over SFTP: a network folder refreshes on resume, on
         // Refresh and after its own jobs, like the root daemon's folders.
-        if (node.kind == Core.KIND_NET) return
+        if (node.kind == Core.KIND_NET || node.kind == Core.KIND_ARCHIVE) return
         if (node.watch != null || node.watchStarting) return
         node.watchStarting = true
         Core.io {
@@ -1380,6 +1554,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 entries,
                 currentModelOf = { dirs[it]?.model },
                 netSpecOf = { path -> placeFor(path)?.let { NetSession.specFor(it) } },
+                archiveLocationOf = { archiveLocationOf(it) },
             )
         } catch (e: JobSources.Rejected) {
             toast(e.reason)
@@ -1401,6 +1576,11 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             if (root.kind != Core.KIND_NET || root.placeId == null) continue
             NetSession.place(root.placeId)?.let { netSpecs[root.pathBytes] = NetSession.specFor(it) }
         }
+        // Archive locations are resolved now, on main (the mount table is main-only).
+        val archiveLocs = HashMap<PathBytes, ByteArray>()
+        for (e in entries) {
+            if (e.kind == Core.KIND_ARCHIVE) archiveLocationOf(e.pathBytes)?.let { archiveLocs[e.pathBytes] = it }
+        }
         Core.background {
             val result = runCatching {
                 JobSources.build(
@@ -1414,6 +1594,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                         }
                         best?.let { netSpecs[it] }
                     },
+                    archiveLocationOf = { archiveLocs[it] },
                 )
             }
             Core.main {
@@ -1430,8 +1611,24 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     /** The current folder as one value (review R3). */
-    fun currentLocation(): PaneLocation {
+    fun currentLocation(): PaneLocation = locationAt(currentDir)
+
+    /** [dir] as one location value, with this pane's kind for it. */
+    fun locationAt(dir: PathBytes): PaneLocation {
+        if (dir != currentDir) {
+            val kind = dirs[dir]?.kind ?: kindOf(dir)
+            if (kind == Core.KIND_ARCHIVE) {
+                val m = mountOf(dir) ?: return PaneLocation(0, dir)
+                return PaneLocation.archive(m.outer, m.path, dir)
+            }
+            val spec = if (kind == Core.KIND_NET) placeFor(dir)?.let { NetSession.specFor(it) } else null
+            return PaneLocation(kind, dir, spec)
+        }
         val kind = currentKind()
+        if (kind == Core.KIND_ARCHIVE) {
+            val m = mountOf(currentDir)
+            if (m != null) return PaneLocation.archive(m.outer, m.path, currentDir)
+        }
         val spec = if (kind == Core.KIND_NET) placeFor(currentDir)?.let { NetSession.specFor(it) } else null
         return PaneLocation(kind, currentDir, spec)
     }
@@ -1737,6 +1934,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         private const val SEARCH_LIMIT = 5000
         private const val SWIPE_DP = 48
         private const val MAX_DIRS = 48
+        /** `FsErrorKind::PasswordRequired`'s stable code. */
+        const val ERR_PASSWORD_REQUIRED = 13
         const val DEFAULT_DIR = "/storage/emulated/0"
 
         fun newInstance(index: Int, start: String?): PaneFragment {

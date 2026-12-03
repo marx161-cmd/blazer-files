@@ -109,6 +109,8 @@ object Core {
     const val KIND_HOST = 1
     const val KIND_ROOT = 2
     const val KIND_NET = 3
+    /** Inside an archive opened as a folder (location tag 4); read-only. */
+    const val KIND_ARCHIVE = 4
 
     /** Location for raw path bytes of one kind: tag then the bytes, untouched. */
     fun at(kind: Int, path: PathBytes): ByteArray = when (kind) {

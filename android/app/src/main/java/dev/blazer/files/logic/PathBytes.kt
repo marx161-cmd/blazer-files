@@ -104,6 +104,35 @@ class PathBytes(val bytes: ByteArray) {
             return out
         }
 
+        /**
+         * Tag 4: a path inside an archive.  `outer_len u16 LE`, the archive
+         * file's own location (any other tag), then the absolute path inside
+         * it (see `rust-jni/src/archive.rs`).
+         */
+        fun archiveLocationOf(outer: ByteArray, inner: PathBytes): ByteArray {
+            require(outer.isNotEmpty() && outer.size <= 0xFFFF) { "bad archive location" }
+            require(outer[0].toInt() != 4) { "an archive inside an archive is not browsable" }
+            val out = ByteArray(3 + outer.size + inner.bytes.size)
+            out[0] = 4
+            out[1] = (outer.size and 0xFF).toByte()
+            out[2] = ((outer.size shr 8) and 0xFF).toByte()
+            System.arraycopy(outer, 0, out, 3, outer.size)
+            System.arraycopy(inner.bytes, 0, out, 3 + outer.size, inner.bytes.size)
+            return out
+        }
+
+        /**
+         * The path inside an archive mounted at [mount] for the pane path
+         * [path] (`/sd/a.zip/x/y` under `/sd/a.zip` -> `/x/y`; the mount itself
+         * -> `/`).  Null when [path] is not [mount] or below it.
+         */
+        fun innerPath(mount: PathBytes, path: PathBytes): PathBytes? {
+            if (path == mount) return ROOT
+            if (!path.startsWith(mount)) return null
+            val rest = path.bytes.copyOfRange(mount.bytes.size, path.bytes.size)
+            return PathBytes(rest)
+        }
+
         fun tagged(tag: Int, path: PathBytes): ByteArray {
             val out = ByteArray(path.bytes.size + 1)
             out[0] = tag.toByte()

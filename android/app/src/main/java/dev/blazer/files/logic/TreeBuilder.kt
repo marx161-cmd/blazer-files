@@ -27,6 +27,8 @@ object TreeBuilder {
      * @param filter      when set, a file row is kept only if this returns true
      *                    (directories are always kept so they stay navigable;
      *                    the picker uses it to hide non-matching types, N5)
+     * @param containers  when set, a FILE row whose path it accepts is walked
+     *                    into like a directory (an archive opened as a folder)
      */
     @JvmOverloads
     fun build(
@@ -35,9 +37,10 @@ object TreeBuilder {
         maxRows: Int = MAX_ROWS,
         modelOf: (PathBytes) -> ListingModel?,
         filter: ((Row) -> Boolean)? = null,
+        containers: ((PathBytes) -> Boolean)? = null,
     ): Result {
         val out = ArrayList<Row>()
-        val truncated = append(root, 1, expanded, modelOf, filter, out, maxRows)
+        val truncated = append(root, 1, expanded, modelOf, filter, containers, out, maxRows)
         return Result(out, truncated)
     }
 
@@ -78,6 +81,7 @@ object TreeBuilder {
         expanded: Set<PathBytes>,
         modelOf: (PathBytes) -> ListingModel?,
         filter: ((Row) -> Boolean)?,
+        containers: ((PathBytes) -> Boolean)?,
         out: MutableList<Row>,
         maxRows: Int,
     ): Boolean {
@@ -89,10 +93,17 @@ object TreeBuilder {
             if (!row.isDir() && filter != null && !filter(row)) continue
             out.add(row)
             if (out.size >= maxRows) return true
-            if (row.isDir() && expanded.contains(row.pathBytes)) {
+            // A file row is only asked about when containers exist, so a plain
+            // listing never builds its paths (review P1).
+            val walk = if (row.isDir()) {
+                expanded.contains(row.pathBytes)
+            } else {
+                containers != null && containers(row.pathBytes) && expanded.contains(row.pathBytes)
+            }
+            if (walk) {
                 // A directory row's path is parent + name, and `expanded` holds
                 // exactly such paths, so this can only descend into a child.
-                if (append(row.pathBytes, depth + 1, expanded, modelOf, filter, out, maxRows)) return true
+                if (append(row.pathBytes, depth + 1, expanded, modelOf, filter, containers, out, maxRows)) return true
             }
         }
         return false

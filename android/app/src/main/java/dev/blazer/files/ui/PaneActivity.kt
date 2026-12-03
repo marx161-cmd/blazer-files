@@ -32,6 +32,7 @@ import dev.blazer.files.Core
 import dev.blazer.files.Format
 import dev.blazer.files.R
 import dev.blazer.files.logic.Answers
+import dev.blazer.files.logic.ArchiveFormats
 import dev.blazer.files.logic.EntryNames
 import dev.blazer.files.logic.FileClipboard
 import dev.blazer.files.logic.GlassPalette
@@ -366,6 +367,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             toast(getString(R.string.picker_none))
             return
         }
+        if (move && refuseArchiveSources(targets)) return
         source.jobSourcesAsync(targets) { sources ->
             if (sources == null) return@jobSourcesAsync
             FileClipboard.put(targets, sources, move)
@@ -396,6 +398,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             getString(R.string.action_new_folder),
             getString(R.string.action_new_file),
         )
+        if (source.currentLocation().isReadOnly) {
+            toast(getString(R.string.archive_read_only))
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.action_new)
             .setItems(items) { _, which -> promptNewEntry(source, directory = which == 0) }
@@ -478,6 +484,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             toast("Select exactly one item")
             return
         }
+        if (refuseArchiveSources(targets)) return
         val target = targets[0]
         val input = EditText(this)
         input.setText(target.name)
@@ -523,6 +530,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             toast(getString(R.string.picker_none))
             return
         }
+        if (refuseArchiveSources(targets)) return
         confirmDestructive(R.string.action_delete, targets) { startDelete(source, targets) }
     }
 
@@ -631,6 +639,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             toast(getString(R.string.picker_none))
             return
         }
+        if (move && refuseArchiveSources(source.selectedItems())) return
         destinationMode = true
         destinationMove = move
         destinationSource = source
@@ -655,6 +664,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             // The destination pane is the one on screen now; its location is
             // one value with its own kind (review R3).
             val destPane = activeFragment()
+            if (destPane.currentLocation().isReadOnly) {
+                toast(getString(R.string.archive_read_only))
+                return@setOnClickListener
+            }
             destinationMode = false
             renderDestinationBar()
             confirmTransfer(source, destPane, targets, destPane.currentLocation(), destinationMove)
@@ -741,6 +754,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 toast(Core.lastError())
                 return@jobSourcesAsync
             }
+            Transfers.noteArchive(job, sources.firstOrNull { isArchiveLocation(it) })
             source.clearSelection()
             showProgress()
         }
@@ -763,6 +777,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             return
         }
         val place = dest.currentLocation()
+        if (place.isReadOnly) {
+            toast(getString(R.string.archive_read_only)); return
+        }
         if (snap.move && FileClipboard.allLiveIn(place.path)) {
             toast(getString(R.string.clipboard_already_here)); return
         }
@@ -774,6 +791,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             if (job <= 0) {
                 toast(Core.lastError())
             } else {
+                Transfers.noteArchive(job, snap.sources.firstOrNull { isArchiveLocation(it) })
                 FileClipboard.markPasteSubmitted(job, snap.generation)
                 updatePasteVisibility()
                 showProgress()
@@ -802,6 +820,183 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private fun updatePasteVisibility() {
         findViewById<View>(R.id.strip_paste).visibility =
             if (!isPicker() && !FileClipboard.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    // ------------------------------------------------------------------
+    // archives (step 4)
+
+    /** True (and told) when any of [targets] lives inside an archive: read-only. */
+    private fun refuseArchiveSources(targets: List<SelectionEntry>): Boolean {
+        if (targets.none { it.kind == Core.KIND_ARCHIVE }) return false
+        toast(getString(R.string.archive_read_only))
+        return true
+    }
+
+    private fun isArchiveLocation(bytes: ByteArray): Boolean =
+        bytes.isNotEmpty() && bytes[0].toInt() == Core.KIND_ARCHIVE
+
+    private fun passwordField(hintRes: Int): EditText = EditText(this).apply {
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        hint = getString(hintRes)
+    }
+
+    /**
+     * Compress: the ticked items into one new archive in the folder of the
+     * first one.  Name, format (the four the core can write) and, for zip, an
+     * optional password — a password zip only to phone storage, because the
+     * core can only encrypt into a seekable local file.
+     */
+    override fun onCompressRequested(source: PaneFragment) {
+        if (isPicker()) return
+        val targets = source.selectedItems()
+        if (targets.isEmpty()) {
+            toast(getString(R.string.picker_none))
+            return
+        }
+        val folder = source.locationAt(targets.first().parent)
+        if (folder.isReadOnly) {
+            toast(getString(R.string.archive_read_only))
+            return
+        }
+        val formats = ArchiveFormats.Pack.values()
+        val base = if (targets.size == 1) {
+            val t = targets[0]
+            if (t.isDir) t.name else t.name.substringBeforeLast('.').ifEmpty { t.name }
+        } else {
+            folder.path.name.ifEmpty { "archive" }
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(12), dp(24), dp(4))
+        }
+        val name = EditText(this).apply {
+            hint = getString(R.string.archive_name)
+            setSingleLine(true)
+            setText(ArchiveFormats.proposedName(base, formats[0]))
+        }
+        val spinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@PaneActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                formats.map { it.label },
+            )
+        }
+        val password = passwordField(R.string.archive_password_optional)
+        box.addView(TextView(this).apply {
+            text = getString(R.string.archive_compress_to, getString(R.string.picker_many, targets.size), folder.label())
+        })
+        box.addView(name)
+        box.addView(TextView(this).apply { text = getString(R.string.archive_format) })
+        box.addView(spinner)
+        box.addView(password)
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val f = formats[position]
+                name.setText(ArchiveFormats.withExtension(name.text.toString(), f))
+                password.visibility = if (f.takesPassword) View.VISIBLE else View.GONE
+                if (!f.takesPassword) password.setText("")
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.archive_compress)
+            .setView(box)
+            .setPositiveButton(R.string.action_ok, null)
+            .setNegativeButton(R.string.action_cancel, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val format = formats[spinner.selectedItemPosition]
+                val fileName = ArchiveFormats.withExtension(name.text.toString().trim(), format)
+                if (!EntryNames.isValid(fileName)) {
+                    name.error = getString(R.string.error_generic)
+                    return@setOnClickListener
+                }
+                val pw = password.text.toString().takeIf { format.takesPassword && it.isNotEmpty() }
+                if (pw != null && folder.kind != Core.KIND_LOCAL) {
+                    password.error = getString(R.string.archive_password_local_only)
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                val output = folder.child(fileName.toByteArray(Charsets.UTF_8))
+                source.jobSourcesAsync(targets) { sources ->
+                    if (sources == null) return@jobSourcesAsync
+                    val job = Transfers.pack(
+                        this, sources, output.toBridge(), output.path, ArchiveFormats.packExtra(format, pw),
+                    )
+                    if (job <= 0) {
+                        toast(Core.lastError())
+                        return@jobSourcesAsync
+                    }
+                    Transfers.noteArchive(job, sources.firstOrNull { isArchiveLocation(it) })
+                    source.clearSelection()
+                    showProgress()
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    /**
+     * Extract one archive into a NEW folder named after it — next to it, or in
+     * the other pane's current folder.  Never into an existing folder's top
+     * level: the files land together and conflicts still ask.
+     */
+    override fun onExtractRequested(source: PaneFragment, entry: SelectionEntry, toOtherPane: Boolean) {
+        if (isPicker()) return
+        val base = if (toOtherPane) {
+            panes().first { it !== source }.currentLocation()
+        } else {
+            source.locationAt(entry.parent)
+        }
+        if (base.isReadOnly) {
+            toast(getString(R.string.archive_read_only))
+            return
+        }
+        val folderName = ArchiveFormats.extractFolderName(entry.name)
+        val target = base.child(folderName.toByteArray(Charsets.UTF_8))
+        AlertDialog.Builder(this)
+            .setTitle(if (toOtherPane) R.string.archive_extract_other else R.string.archive_extract_here)
+            .setMessage(getString(R.string.archive_extract_to, entry.name, target.label()))
+            .setPositiveButton(R.string.action_ok) { _, _ ->
+                refuseIfHardBlocked(listOf(target), R.string.action_copy) {
+                    source.jobSourcesAsync(listOf(entry)) { sources ->
+                        if (sources == null) return@jobSourcesAsync
+                        fun submit(password: String?): Long {
+                            val job = Transfers.extract(this, sources, target.toBridge(), target.path, password)
+                            if (job <= 0) {
+                                toast(Core.lastError())
+                            } else {
+                                // A password-required failure asks once and re-runs.
+                                Transfers.noteArchive(job, null) { pw -> submit(pw) }
+                                showProgress()
+                            }
+                            return job
+                        }
+                        submit(null)
+                    }
+                }
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    /** An extract that failed for want of a password: ask once, then re-run it. */
+    private fun offerPasswordRetry(job: Transfers.Job) {
+        val retry = job.retryWithPassword ?: return
+        job.retryWithPassword = null
+        val input = passwordField(R.string.archive_password)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.archive_password)
+            .setMessage(R.string.archive_password_needed)
+            .setView(input)
+            .setPositiveButton(R.string.archive_password_use) { _, _ ->
+                val pw = input.text.toString()
+                if (pw.isNotEmpty()) retry(pw)
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
     }
 
     override fun onPropertiesRequested(source: PaneFragment) {
@@ -1392,6 +1587,12 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 job.state == JobSnapshot.STATE_CANCELLED
             ) {
                 if (FileClipboard.onJobFinished(job.id, job.state)) updatePasteVisibility()
+                if (job.state == JobSnapshot.STATE_FAILED &&
+                    job.lastErrorCode == PaneFragment.ERR_PASSWORD_REQUIRED &&
+                    job.retryWithPassword != null
+                ) {
+                    offerPasswordRetry(job)
+                }
             }
         }
         updateProgress()
@@ -1460,6 +1661,38 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             visibility = if (Answers.supportsApplyAll(q)) View.VISIBLE else View.GONE
         }
         box.addView(applyAll)
+        // An entry of an encrypted archive: ask for the password right here,
+        // hand it to the open archive and retry the same entry.
+        val archiveLoc = job.archiveLocation
+        if (q.errorCode == PaneFragment.ERR_PASSWORD_REQUIRED && archiveLoc != null &&
+            q.allows(QuestionRecord.A_RETRY)
+        ) {
+            val pwField = passwordField(R.string.archive_password)
+            box.addView(pwField)
+            box.addView(Button(this).apply {
+                text = getString(R.string.archive_password_use)
+                setOnClickListener {
+                    val pw = pwField.text.toString()
+                    if (pw.isEmpty()) {
+                        pwField.error = getString(R.string.archive_password)
+                        return@setOnClickListener
+                    }
+                    answered = true
+                    questionDialog?.dismiss()
+                    Core.io {
+                        val rc = dev.blazer.files.NativeBridge.nativeArchivePassword(
+                            Core.ctx,
+                            archiveLoc,
+                            pw.toByteArray(Charsets.UTF_8),
+                        )
+                        Core.main {
+                            if (rc != 0) toast(Core.lastError())
+                            Transfers.answer(job.id, q.questionId, QuestionRecord.A_RETRY, false)
+                        }
+                    }
+                }
+            })
+        }
         var renameField: EditText? = null
         if (options.any { it.bit == QuestionRecord.A_RENAME }) {
             renameField = EditText(this).apply {

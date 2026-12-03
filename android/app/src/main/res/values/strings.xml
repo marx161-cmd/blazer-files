@@ -169,4 +169,19 @@
     <string name="net_connecting">connecting…</string>
     <string name="net_place_added">Place “%1$s” added</string>
     <string name="trash_icon_path">M6,19c0,1.1 0.9,2 2,2h8c1.1,0 2,-0.9 2,-2V7H6v12zM19,4h-3.5l-1,-1h-5l-1,1H5v2h14V4z</string>
+    <!-- archives (step 4) -->
+    <string name="archive_compress">Compress…</string>
+    <string name="archive_extract_here">Extract here</string>
+    <string name="archive_extract_other">Extract to other pane</string>
+    <string name="archive_cannot_open">This archive cannot be opened here</string>
+    <string name="archive_password">Archive password</string>
+    <string name="archive_password_needed">This archive needs its password.</string>
+    <string name="archive_password_use">Use password</string>
+    <string name="archive_read_only">An archive is read-only. Copy entries out of it instead.</string>
+    <string name="archive_name">Archive name</string>
+    <string name="archive_format">Format</string>
+    <string name="archive_password_optional">Password (zip only, optional)</string>
+    <string name="archive_password_local_only">A password-protected zip can only be written to phone storage</string>
+    <string name="archive_extract_to">Extract %1$s\nto %2$s</string>
+    <string name="archive_compress_to">%1$s\ninto %2$s</string>
 </resources>

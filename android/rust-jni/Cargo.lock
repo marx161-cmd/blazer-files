@@ -306,6 +306,7 @@ dependencies = [
 name = "blazer-fs-jni"
 version = "0.1.0"
 dependencies = [
+ "fs-archive",
  "fs-backend",
  "fs-jobs",
  "fs-local",

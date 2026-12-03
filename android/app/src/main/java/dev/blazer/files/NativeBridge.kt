@@ -162,4 +162,14 @@ object NativeBridge {
     external fun nativeJobResults(ctx: Long, job: Long): ByteArray?
     external fun nativeJobError(ctx: Long, job: Long): ByteArray?
     external fun nativeJobForget(ctx: Long, job: Long): Int
+
+    // archives as folders (location tag 4)
+    /**
+     * Gives the archive that [location] (tag 4) points into a password, or
+     * clears it when [password] is null/empty.  0 or a negative typed code.
+     */
+    external fun nativeArchivePassword(ctx: Long, location: ByteArray, password: ByteArray?): Int
+
+    /** Closes an archive the pane no longer shows: 1 was open, 0 was not, negative on error. */
+    external fun nativeArchiveForget(ctx: Long, location: ByteArray): Int
 }

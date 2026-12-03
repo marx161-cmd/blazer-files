@@ -27,6 +27,8 @@ object JobSources {
         currentModelOf: ((PathBytes) -> ListingModel?)? = null,
         /** For kind 3: the SFTP spec of the place a path belongs to. */
         netSpecOf: ((PathBytes) -> String?)? = null,
+        /** For kind 4: the bridge location of a path inside an open archive. */
+        archiveLocationOf: ((PathBytes) -> ByteArray?)? = null,
     ): List<ByteArray> {
         if (entries.isEmpty()) throw Rejected("nothing selected")
         val out = ArrayList<ByteArray>(entries.size)
@@ -38,7 +40,7 @@ object JobSources {
             if (e.pathBytes.display.startsWith(HOST_PREFIX)) {
                 throw Rejected("provider items cannot be used as local sources yet")
             }
-            if (e.kind != 0 && e.kind != 2 && e.kind != 3) {
+            if (e.kind != 0 && e.kind != 2 && e.kind != 3 && e.kind != 4) {
                 throw Rejected("unsupported location kind ${e.kind}")
             }
             // Prefer the listing that is current now; fall back to the one the
@@ -72,6 +74,8 @@ object JobSources {
                             ?: throw Rejected("the network place for ${e.name} is not configured")
                         PathBytes.netLocationOf(spec, e.pathBytes)
                     }
+                    4 -> archiveLocationOf?.invoke(e.pathBytes)
+                        ?: throw Rejected("the archive of ${e.name} is not open any more")
                     else -> PathBytes.localLocationOf(e.pathBytes)
                 }
             )

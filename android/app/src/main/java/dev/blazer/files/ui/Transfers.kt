@@ -46,6 +46,15 @@ object Transfers {
         var finishedAt: Long = 0
         var finalCollected: Boolean = false
 
+        /**
+         * For a job that reads from an archive: a tag-4 location inside it, so
+         * a password-required question can hand the archive its password.
+         */
+        var archiveLocation: ByteArray? = null
+
+        /** An extract that failed for want of a password re-runs through this. */
+        var retryWithPassword: ((String) -> Long)? = null
+
         val isActive: Boolean
             get() = state != JobSnapshot.STATE_DONE &&
                 state != JobSnapshot.STATE_FAILED &&
@@ -61,6 +70,8 @@ object Transfers {
             JobSnapshot.JOB_RENAME -> "Rename"
             JobSnapshot.JOB_MKDIR -> "New folder"
             JobSnapshot.JOB_CREATE_FILE -> "New file"
+            JobSnapshot.JOB_PACK -> "Compress"
+            JobSnapshot.JOB_EXTRACT -> "Extract"
             else -> "Operation"
         }
     }
@@ -138,6 +149,38 @@ object Transfers {
             newName,
             pathText,
         )
+
+    /** Packs [sources] into the new archive file [output] (see ArchiveFormats). */
+    fun pack(
+        context: Context,
+        sources: List<ByteArray>,
+        output: ByteArray,
+        outputPath: PathBytes,
+        extra: ByteArray,
+    ): Long = submit(context, JobSnapshot.JOB_PACK, output, sources, extra, outputPath)
+
+    /** Extracts [archives] into [target]; [password] null or empty = none. */
+    fun extract(
+        context: Context,
+        archives: List<ByteArray>,
+        target: ByteArray,
+        targetPath: PathBytes,
+        password: String?,
+    ): Long = submit(
+        context,
+        JobSnapshot.JOB_EXTRACT,
+        target,
+        archives,
+        password?.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8),
+        targetPath,
+    )
+
+    /** Marks [id] as reading from the archive at [location] (see [Job.archiveLocation]). */
+    fun noteArchive(id: Long, location: ByteArray?, retry: ((String) -> Long)? = null) {
+        val job = synchronized(jobs) { jobs[id] } ?: return
+        job.archiveLocation = location
+        job.retryWithPassword = retry
+    }
 
     fun mkdir(context: Context, path: ByteArray, pathText: PathBytes): Long =
         submit(context, JobSnapshot.JOB_MKDIR, path, emptyList(), null, pathText)

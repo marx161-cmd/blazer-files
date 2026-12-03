@@ -29,6 +29,8 @@ class TreeAdapter(
         fun onCheck(row: Row)
         fun onLongClick(row: Row, anchor: View): Boolean
         fun isExpanded(path: PathBytes): Boolean
+        /** A file row that opens like a folder (an archive). */
+        fun isContainer(row: Row): Boolean = false
     }
 
     /** Picker mode dims rows that cannot be picked; null = everything enabled. */
@@ -123,9 +125,10 @@ class TreeAdapter(
         val name = row.name()
         holder.name.text = name
         val dir = row.isDir()
-        holder.indicator.visibility = if (dir) View.VISIBLE else View.INVISIBLE
+        val opens = dir || callbacks.isContainer(row)
+        holder.indicator.visibility = if (opens) View.VISIBLE else View.INVISIBLE
         holder.indicator.setImageResource(
-            if (dir && callbacks.isExpanded(row.pathBytes)) R.drawable.ic_chevron_down
+            if (opens && callbacks.isExpanded(row.pathBytes)) R.drawable.ic_chevron_down
             else R.drawable.ic_chevron_right
         )
         if (row.isRootRow) {

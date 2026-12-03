@@ -1623,26 +1623,55 @@ impl Runner {
             // Ensure the destination parent chain exists and report the
             // directories this run actually created (W4), with their keys so
             // undo can refuse to remove a directory someone replaced.
+            // R19-7: a folder that cannot be created (or checked) fails this
+            // item only; the rest of the run goes on.
+            let mut chain_err: Option<FsError> = None;
             if let Some(parent) = target.parent() {
                 let mut cur = BPath::root();
                 for seg in parent.segments() {
-                    cur = cur.join(seg)?;
-                    match dst_backend.stat(&cur, false, &cx) {
-                        Ok(_) => {}
+                    cur = match cur.join(seg) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            chain_err = Some(e);
+                            break;
+                        }
+                    };
+                    let made = match dst_backend.stat(&cur, false, &cx) {
+                        Ok(_) => false,
                         Err(e) if e.is_not_found() => match dst_backend.mkdir(&cur, None, &cx) {
-                            Ok(()) => {
-                                let key = dst_backend.stat(&cur, false, &cx).ok().and_then(|s| s.key);
-                                emit(
-                                    &sink,
-                                    RunEvent::CreatedDir { path: cur.clone(), key },
-                                )?;
+                            Ok(()) => true,
+                            Err(e) if e.is_exists() => false,
+                            Err(e) => {
+                                chain_err = Some(e);
+                                break;
                             }
-                            Err(e) if e.is_exists() => {}
-                            Err(e) => return Err(e),
                         },
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            chain_err = Some(e);
+                            break;
+                        }
+                    };
+                    if made {
+                        let key = dst_backend.stat(&cur, false, &cx).ok().and_then(|s| s.key);
+                        emit(&sink, RunEvent::CreatedDir { path: cur.clone(), key })?;
                     }
                 }
+            }
+            if let Some(e) = chain_err {
+                if e.is_interrupted() {
+                    return Err(e);
+                }
+                self.handle.error();
+                emit(
+                    &sink,
+                    RunEvent::Done(RunItemResult {
+                        src: item.src.clone(),
+                        dst: Some(item.dst.with_path(target)),
+                        outcome: RunOutcome::Failed,
+                        error: Some(format!("cannot create the destination folder: {e}")),
+                    }),
+                )?;
+                continue;
             }
             // H2: record the target this run actually resolved (a conflict may
             // have appended a suffix), so undo never trusts the planned name.

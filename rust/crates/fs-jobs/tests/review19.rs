@@ -177,3 +177,43 @@ fn r19_6_zip_folders_keep_their_x_bits() {
     }
     assert_eq!(dirs, 2);
 }
+
+/// R19-7: a destination folder that cannot be created fails that item only;
+/// the later items of the run are still sorted.
+#[test]
+fn r19_7_an_uncreatable_destination_folder_fails_one_item_only() {
+    use fs_jobs::{RunItem, RunOp, SortConflict};
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("Download");
+    let dest = t.path().join("Sorted");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    // "2024" is a FILE, so Sorted/2024/06/ can never be made.
+    std::fs::write(dest.join("2024"), b"in the way").unwrap();
+    std::fs::write(src.join("a.jpg"), b"a").unwrap();
+    std::fs::write(src.join("b.jpg"), b"b").unwrap();
+    let engine = engine();
+    let items = vec![
+        RunItem {
+            src: loc(&src.join("a.jpg")),
+            dst: loc(&dest.join("2024/06/a.jpg")),
+            op: RunOp::Move,
+            expected: None,
+            conflict: SortConflict::RenameSuffix,
+        },
+        RunItem {
+            src: loc(&src.join("b.jpg")),
+            dst: loc(&dest.join("2025/01/b.jpg")),
+            op: RunOp::Move,
+            expected: None,
+            conflict: SortConflict::RenameSuffix,
+        },
+    ];
+    let id = engine.submit(JobSpec::RunPlan { items, sink: None });
+    let st = wait(&engine, id);
+    assert_ne!(st, STATE_FAILED, "the whole run failed instead of one item");
+    assert!(src.join("a.jpg").exists(), "the failed item must stay put");
+    assert!(dest.join("2025/01/b.jpg").exists(), "the later item was dropped");
+    assert!(!src.join("b.jpg").exists());
+    assert_eq!(engine.snapshot(id).map(|s| s.errors), Some(1));
+}

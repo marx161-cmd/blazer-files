@@ -926,13 +926,20 @@ fn host_key_error(state: &Mutex<HostKeyState>) -> Option<FsError> {
 /// `russh::keys::known_hosts::learn_known_hosts_path` does the same write but
 /// does not fsync, and writes a stray blank line into an empty file; this is
 /// the equivalent with both fixed.
+/// R19-8: one known_hosts update at a time in this process, held across the
+/// whole read-modify-write, so two places accepting keys at the same moment
+/// cannot lose each other's line.
+static KNOWN_HOSTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn known_hosts_lock() -> std::sync::MutexGuard<'static, ()> {
+    KNOWN_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Caller holds `known_hosts_lock()`.
 fn write_known_hosts_atomic(path: &Path, text: &[u8]) -> Result<(), FsError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    // One writer at a time, so two backends cannot lose each other's update.
-    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| FsError::from_io(&e, None))?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -974,6 +981,7 @@ fn append_known_hosts(
     let openssh = key.to_openssh().map_err(|e| {
         FsError::with_message(FsErrorKind::Protocol(e.to_string()), "host key encoding")
     })?;
+    let _guard = known_hosts_lock();
     let mut text = match std::fs::read(path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -995,6 +1003,7 @@ fn replace_known_hosts(
     port: u16,
     key: &PublicKey,
 ) -> Result<(), FsError> {
+    let _guard = known_hosts_lock();
     let old = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1587,6 +1596,34 @@ mod tests {
     use crate::StaticCredentials;
 
     const ED_B64: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+
+    /// R19-8: many places accepting keys at the same moment lose no line.
+    #[test]
+    fn concurrent_known_hosts_appends_keep_every_line() {
+        let dir = std::env::temp_dir().join(format!("blazer-r19-8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+        let key = russh::keys::parse_public_key_base64(ED_B64).unwrap();
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    for j in 0..8 {
+                        append_known_hosts(&path, &format!("h{i}-{j}.example"), 22, &key).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lines, 16 * 8, "lost known_hosts lines");
+    }
     const ED_OTHER_B64: &str =
         "AAAAC3NzaC1lZDI1NTE5AAAAIA6rWI3G2sz07DnfFlrouTcysQlj2P+jpNSOEWD9OJ3X";
 

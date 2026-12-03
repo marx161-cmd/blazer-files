@@ -1,0 +1,32 @@
+[package]
+name = "review19-core-net-archive-sort"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Review 19 (third review of fs-net / fs-archive / fs-sort / Pack-Extract-RunPlan).
+#   tests/rerun10.rs  review-10 proofs, unchanged except the tempdir prefix.
+#   tests/new19.rs    review-19 proofs (fixed_* / bug_* / measure_* by name).
+#   tests/live19.rs   live SFTP (comrade sshd) + local Samba, BLAZER_NET_TESTS=1 only.
+
+[dependencies]
+fs-types = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-types" }
+fs-backend = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-backend" }
+fs-local = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-local" }
+fs-jobs = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-jobs" }
+fs-net = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-net" }
+fs-archive = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-archive" }
+fs-sort = { path = "/home/comrade/builds/android/blazer-documentsui/rust/crates/fs-sort" }
+tempfile = "3"
+zip = { version = "4.6", default-features = false, features = ["deflate", "bzip2", "zstd", "aes-crypto", "time"] }
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zstd = "0.13"
+libc = "0.2"
+russh = "0.52"
+serde_json = "1"
+
+[patch.crates-io]
+smb-transport = { path = "/home/comrade/builds/android/blazer-documentsui/rust/vendor/smb-transport" }
+
+[workspace]

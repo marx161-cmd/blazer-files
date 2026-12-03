@@ -1183,6 +1183,102 @@ pub enum JournalLine {
     },
 }
 
+/// A fresh run id for `journal`: larger than every id already in it, larger
+/// than any id this process handed out for it, and at least the wall clock in
+/// milliseconds (so ids stay readable as times).  One allocator per journal
+/// path, shared by manual runs and every sort-on-arrival watcher (R19-5: two
+/// watchers with their own clock-seeded counters reused ids, and undo of one
+/// rule's run moved the other rule's files back).
+pub fn allocate_run_id(journal: &Path) -> u64 {
+    static LAST: std::sync::OnceLock<Mutex<HashMap<PathBuf, u64>>> = std::sync::OnceLock::new();
+    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    let in_journal = max_run_id(journal).map(|m| m + 1).unwrap_or(0);
+    let handed = map.get(journal).map(|m| m + 1).unwrap_or(0);
+    let id = now.max(in_journal).max(handed).max(1);
+    map.insert(journal.to_path_buf(), id);
+    id
+}
+
+/// The largest run id any line of `journal` names (torn lines are skipped).
+fn max_run_id(journal: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(journal).ok()?;
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<JournalLine>(l).ok())
+        .map(|l| match l {
+            JournalLine::Start(h) => h.run_id,
+            JournalLine::Intent { run_id, .. }
+            | JournalLine::Done { run_id, .. }
+            | JournalLine::Dir { run_id, .. }
+            | JournalLine::Undone { run_id, .. } => run_id,
+        })
+        .max()
+}
+
+/// One run of a journal, for a history list: what it was, what it did, and
+/// whether an undo has already touched it.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RunSummary {
+    pub run_id: u64,
+    pub rule_id: RuleId,
+    pub rule_name: String,
+    pub done: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    /// Items an undo already restored or removed.
+    pub undone: usize,
+    /// "move", "copy" or "delete" (from the first item), empty when unknown.
+    pub op: String,
+}
+
+/// Every run in `journal`, newest first.  Torn lines are skipped, never fatal
+/// (NEW-2).  A missing journal is an empty history.
+pub fn journal_runs(journal: &Path) -> Result<Vec<RunSummary>, FsError> {
+    let text = match std::fs::read_to_string(journal) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(FsError::from_io(&e, None)),
+    };
+    let mut runs: Vec<RunSummary> = Vec::new();
+    let mut at: HashMap<u64, usize> = HashMap::new();
+    fn slot<'a>(runs: &'a mut Vec<RunSummary>, at: &mut HashMap<u64, usize>, id: u64) -> &'a mut RunSummary {
+        let i = *at.entry(id).or_insert_with(|| {
+            runs.push(RunSummary { run_id: id, ..Default::default() });
+            runs.len() - 1
+        });
+        &mut runs[i]
+    }
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<JournalLine>(line) else { continue };
+        match v {
+            JournalLine::Start(h) => {
+                let r = slot(&mut runs, &mut at, h.run_id);
+                r.rule_id = h.rule_id;
+                r.rule_name = h.rule_name;
+            }
+            JournalLine::Done { run_id, op, outcome, .. } => {
+                let r = slot(&mut runs, &mut at, run_id);
+                if r.op.is_empty() {
+                    r.op = op;
+                }
+                match outcome.as_str() {
+                    "done" => r.done += 1,
+                    "skipped" => r.skipped += 1,
+                    _ => r.failed += 1,
+                }
+            }
+            JournalLine::Undone { run_id, .. } => slot(&mut runs, &mut at, run_id).undone += 1,
+            JournalLine::Intent { .. } | JournalLine::Dir { .. } => {}
+        }
+    }
+    runs.sort_by(|a, b| b.run_id.cmp(&a.run_id));
+    Ok(runs)
+}
+
 #[derive(Debug, Default)]
 pub struct UndoReport {
     pub restored: usize,
@@ -1797,10 +1893,6 @@ pub fn watch_rule(
             let mut last: std::collections::HashMap<String, LastIdent> =
                 std::collections::HashMap::new();
             let skip_identical = matches!(rule.conflict, ConflictPolicy::SkipIfIdentical);
-            let mut run_id = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(1);
             while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
                 match rx.recv_timeout(Duration::from_millis(150)) {
                     Ok((dir, name, size, mtime_ns, key)) => {
@@ -1883,7 +1975,10 @@ pub fn watch_rule(
                     if p.items.is_empty() {
                         continue;
                     }
-                    run_id += 1;
+                    // R19-5: ids come from the journal's one allocator, so
+                    // two rules (or a manual run) sharing a journal never
+                    // reuse an id and undo never crosses rules.
+                    let run_id = allocate_run_id(&journal);
                     if execute(&engine, &rule, &p, &journal, run_id).is_ok() {
                         last.insert(
                             path.clone(),

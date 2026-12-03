@@ -980,6 +980,15 @@ pub extern "C" fn blazer_job_results(ctx: *mut Ctx, job: u64) -> *mut Blob {
     })
 }
 
+/// Up to three warning lines, plus a count of the rest; empty if none.
+pub fn warning_summary(w: &[String]) -> String {
+    let mut out = w.iter().take(3).cloned().collect::<Vec<_>>().join("\n");
+    if w.len() > 3 {
+        out.push_str(&format!("\n… and {} more", w.len() - 3));
+    }
+    out
+}
+
 #[no_mangle]
 pub extern "C" fn blazer_job_error(ctx: *mut Ctx, job: u64) -> *mut Blob {
     guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
@@ -992,7 +1001,10 @@ pub extern "C" fn blazer_job_error(ctx: *mut Ctx, job: u64) -> *mut Blob {
         };
         match ctx.engine.job_error(job) {
             Some(e) => blob_ok(e.to_string().into_bytes()),
-            None => blob_ok(Vec::new()),
+            // A job that finished without a fatal error may still have left
+            // things out (B6 refused entries, R19-9 names, M2 changed files):
+            // hand back the first warning texts so the UI can say so.
+            None => blob_ok(warning_summary(&ctx.engine.warnings(job)).into_bytes()),
         }
     })
 }

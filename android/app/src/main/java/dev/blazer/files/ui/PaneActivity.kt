@@ -1626,7 +1626,19 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         val last = Transfers.allJobs().lastOrNull()
         if (last != null) {
             when (last.state) {
-                JobSnapshot.STATE_DONE -> toast(getString(R.string.transfer_finished))
+                // B6 / R19-7 / R19-9: a job can finish with items it left
+                // out; the core hands their texts back as the "error" text.
+                JobSnapshot.STATE_DONE -> {
+                    val problems = last.errorText
+                    if (problems == null || isFinishing) {
+                        toast(getString(R.string.transfer_finished))
+                    } else {
+                        AlertDialog.Builder(this)
+                            .setMessage(getString(R.string.transfer_finished_with_problems, problems))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
+                    }
+                }
                 JobSnapshot.STATE_CANCELLED -> toast(getString(R.string.transfer_cancelled))
                 JobSnapshot.STATE_FAILED -> toast(last.errorText ?: getString(R.string.transfer_failed))
             }

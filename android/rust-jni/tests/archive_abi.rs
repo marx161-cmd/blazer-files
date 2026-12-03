@@ -246,3 +246,13 @@ fn encrypted_zip_needs_its_password_and_forget_closes_it() {
     assert!(blazer_archive_password(ctx, plain.as_ptr(), plain.len(), pw.as_ptr(), pw.len()) < 0);
     blazer_ctx_free(ctx);
 }
+
+/// B6 / R19-9: a job that finished with left-out items hands their texts back
+/// through `blazer_job_error` (first three, then a count).
+#[test]
+fn warning_summary_lists_three_and_counts_the_rest() {
+    assert_eq!(warning_summary(&[]), "");
+    let w: Vec<String> = (1..=5).map(|i| format!("w{i}")).collect();
+    assert_eq!(warning_summary(&w[..1]), "w1");
+    assert_eq!(warning_summary(&w), "w1\nw2\nw3\n… and 2 more");
+}

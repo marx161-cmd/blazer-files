@@ -81,6 +81,7 @@
     <string name="transfer_deleting">Deleting</string>
     <string name="transfer_scanning">Preparing…</string>
     <string name="transfer_finished">Finished</string>
+    <string name="transfer_finished_with_problems">Finished, but some items were left out:\n%1$s</string>
     <string name="transfer_cancelled">Cancelled</string>
     <string name="transfer_failed">Failed</string>
     <string name="transfer_files">%1$s of %2$s files</string>

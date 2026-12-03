@@ -1662,6 +1662,10 @@ impl Runner {
                     return Err(e);
                 }
                 self.handle.error();
+                self.handle.add_warning(format!(
+                    "{}: cannot create the destination folder: {e}",
+                    item.src.path.display_lossy()
+                ));
                 emit(
                     &sink,
                     RunEvent::Done(RunItemResult {

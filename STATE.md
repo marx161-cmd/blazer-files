@@ -4,7 +4,9 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-03 20:05 by Claude Code (step 4 on branch `step4-ui`:
+Last updated: 2026-12-03 23:59 by Claude Code (fix round + partial phone
+test on `step4-ui`, see "Fix round 2026-12-03 evening" below). Before that:
+2026-12-03 20:05 by Claude Code (step 4 on branch `step4-ui`:
 third core review + archives UI + sorter UI built and installed; SMB place
 creation already existed — see "Step 4" below). Before that: 2026-12-01 11:10 by OpenCode (network places: SMB verified read +
 write on the real DDRXT4 share, both gates on; branch merged to `main`). Before
@@ -82,7 +84,59 @@ merge after looking at it.
 - Screenshot: `/tmp/claude-1000/-home-comrade-homelab/7f692cd9-d597-43fd-ad39-1645c19db511/scratchpad/shots/01_archive_open.png`
   (scratch, not durable).
 
-**Open questions for the owner (step 4):**
+**Fix round 2026-12-03 evening (Claude Code, branch `step4-ui`, commits
+`4e29c83..4ccd098`):**
+- `4e29c83` R19-7: a sorter destination folder that cannot be created fails
+  that one item (Failed line + job error + warning text); the run goes on.
+- `403e1f8` sorter date folders use local time at each file's own mtime
+  (DST-aware, chrono `Local`; on Android via `persist.sys.timezone` + tzdata).
+- `ff75b02` zip entry times: the extended-timestamp field (UTC) wins; else the
+  DOS time is read as LOCAL time (was read as UTC = one hour late). Our zip
+  pack now stores each entry's real mtime (was "now in UTC").
+- `055ff57` B6: an entry the destination refuses (invalid name, access denied,
+  not a dir, exists, not supported…) is counted and reported; the extract goes
+  on (all formats, hardlinks, symlinks). Cancel / no space / wrong password /
+  dropped link / broken stream still end it.
+- `72e191b` R19-9: a non-UTF-8 name is left out of a zip with a warning (the
+  zip writer only takes UTF-8; lossy names could collide).
+- `ff34bd8` R19-8: known_hosts lock held across the whole read-modify-write
+  (a 16-thread test lost lines every run without it).
+- `2f16c25` UI: a job that finished but left items out shows a dialog with the
+  first three warning texts (`blazer_job_error` returns them when there is no
+  fatal error) instead of a plain "Finished".
+- `4ccd098` extracted files keep the entry's mtime (found on the phone: every
+  extracted file got "now"); best effort, no-follow `set_attrs`.
+- Tests: rust workspace **382** / 46 bins, rust-jni **66**, gradle **286 per
+  flavour** (1 skipped each, run on `2f16c25`; `4ccd098` touches Rust only),
+  lint clean.
+- Installed **2026-12-03 23:39:19**: `0.2-system` vc 3600, md5
+  `b653deafd83d21892d96f03b1a47a5a2`, 21,266,037 B, built from `4ccd098`.
+  (22:48 build `86f038c2…` = `2f16c25`.) Way back: `804da240…` (ccf2234) or
+  the 12-01 main build `a80fb482…`.
+- **Phone test (hidden display, 2026-12-03 23:00-23:25)** — only short
+  windows: `pixel-vscreen` renders nothing while the phone dozes (the scrcpy
+  display joins display group 0 and goes OFF with the main screen; the tool's
+  header claim "works while off" is wrong on this ROM). Never woke it.
+  - WORKED: tree browse into `plain.zip` and `docs.tar.zst` (folders and
+    files listed, sizes right); zip entry time now 14:30 = correct (Info-ZIP
+    zip made 14:30 CEST); row menu shows Extract here / Extract to other pane
+    / Compress…; **Extract here** of `plain.zip` → new folder `plain/`,
+    all files byte-exact (md5 of the 20 KB blob matches).
+  - BROKEN → fixed: extracted files had "now" as mtime (`4ccd098`).
+  - NOT YET RUN on the phone (screen went off): Extract to other pane (was
+    open, pane B = `comrade:/home/comrade/tmp`), Compress zip / tar.zst /
+    password zip, `locked.zip` + `hidden.7z` password flows, 7z / tar.gz
+    browse, Sorter (rule, Preview, Run, History, Undo; test files ready in
+    `/sdcard/blazer-test/sortsrc`: `midnight.jpg` = 2026-07-01 01:30 CEST
+    must land in `…/2026/07` with a `{year}/{month}` layout), SMB place
+    add/edit dialog. Test archives: `/sdcard/blazer-test/vt/` (`plain.zip`,
+    `locked.zip` + `hidden.7z` password `secret1`, `docs.tar.zst`,
+    `docs.tar.gz`, `docs.7z`).
+- Found: an old `cargo test -p fs-net --release` (`smb_real`, started
+  ~2026-11-27) is still hanging on comrade (pid 1148829); not touched.
+
+**Open questions for the owner (step 4):** (review items R19-7/8/9 and B6
+needed no decision; all fixed above.)
 1. Merge `step4-ui` into `main` after you have looked at it?
 2. Share discovery for SMB places: worth writing our own NDR32 srvsvc client,
    or keep typing the share name?
@@ -364,3 +418,6 @@ the controller merges after the whole-branch verification.
 - `android/README.md` still says the dev flavor is debug-signed; it is
   platform-signed.
 - Known limits of the picker: see the docs section named above.
+
+## Testing on the phone (2026-12-03, owner)
+UI checks run on a HIDDEN display: `~/bin/pixel-vscreen start com.android.documentsui`, then tap/swipe/text/shot/stop. Never tap or screenshot the owner's main screen. Purpose = functional checks; no screenshot galleries for the owner ("if it's functional it's good").

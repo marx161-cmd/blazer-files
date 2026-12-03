@@ -1526,3 +1526,95 @@ pub extern "C" fn blazer_archive_forget(ctx: *mut Ctx, loc: *const u8, loc_len: 
         i32::from(ctx.archives.forget(&ctx.registry, outer))
     })
 }
+
+// ---------------------------------------------------------------------------
+// The sorter (step 4).  Rule JSON in, JSON out; see `sorter.rs`.
+
+fn path_of(bytes: &[u8]) -> Result<std::path::PathBuf, FsError> {
+    use std::os::unix::ffi::OsStrExt;
+    if bytes.is_empty() || bytes[0] != b'/' || bytes.contains(&0) {
+        return Err(FsError::invalid_name("the journal path must be absolute"));
+    }
+    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+fn json_blob(v: Result<serde_json::Value, FsError>) -> *mut Blob {
+    match v {
+        Ok(v) => blob_ok(v.to_string().into_bytes()),
+        Err(e) => blob_err(&e),
+    }
+}
+
+/// A dry run of one rule: JSON (see `sorter::plan_json`).  Lists the rule's
+/// sources, so the caller is off the main thread.
+#[no_mangle]
+pub extern "C" fn blazer_sort_plan(ctx: *mut Ctx, rule: *const u8, rule_len: usize) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            return blob_msg(FsErrorKind::NotFound.code(), "context is closed");
+        };
+        json_blob(
+            crate::sorter::parse_rule(bytes_in(rule, rule_len))
+                .and_then(|r| crate::sorter::plan_json(&ctx, &r)),
+        )
+    })
+}
+
+/// Plan and start one run of a rule; the job id, or a negative typed code.
+#[no_mangle]
+pub extern "C" fn blazer_sort_run(
+    ctx: *mut Ctx,
+    rule: *const u8,
+    rule_len: usize,
+    journal: *const u8,
+    journal_len: usize,
+) -> i64 {
+    guarded!(-(FsErrorKind::Internal.code() as i64), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            set_last_error(FsErrorKind::NotFound.code(), "context is closed");
+            return -(FsErrorKind::NotFound.code() as i64);
+        };
+        let result = crate::sorter::parse_rule(bytes_in(rule, rule_len)).and_then(|r| {
+            let journal = path_of(bytes_in(journal, journal_len))?;
+            crate::sorter::run(&ctx, &r, &journal)
+        });
+        match result {
+            Ok(job) => job as i64,
+            Err(e) => {
+                set_fs_error(&e);
+                -(e.kind.code() as i64)
+            }
+        }
+    })
+}
+
+/// The runs of a journal, newest first (JSON array).
+#[no_mangle]
+pub extern "C" fn blazer_sort_history(journal: *const u8, journal_len: usize) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        json_blob(path_of(bytes_in(journal, journal_len)).and_then(|j| crate::sorter::history_json(&j)))
+    })
+}
+
+/// Undo one run; JSON report.  Synchronous.
+#[no_mangle]
+pub extern "C" fn blazer_sort_undo(
+    ctx: *mut Ctx,
+    journal: *const u8,
+    journal_len: usize,
+    run_id: u64,
+) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            return blob_msg(FsErrorKind::NotFound.code(), "context is closed");
+        };
+        json_blob(
+            path_of(bytes_in(journal, journal_len))
+                .and_then(|j| crate::sorter::undo_json(&ctx, &j, run_id)),
+        )
+    })
+}

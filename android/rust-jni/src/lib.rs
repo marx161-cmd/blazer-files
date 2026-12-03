@@ -24,6 +24,7 @@ pub mod listing;
 pub mod net;
 pub mod props;
 pub mod search;
+pub mod sorter;
 pub mod watch;
 pub mod wireext;
 

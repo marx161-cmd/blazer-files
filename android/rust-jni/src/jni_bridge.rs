@@ -919,3 +919,70 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeArchiveForget(
         blazer_archive_forget(ctx as *mut Ctx, loc.as_ptr(), loc.len())
     })
 }
+
+// ---------------------------------------------------------------------------
+// The sorter (additive)
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortPlan(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    ctx: jlong,
+    rule: jbyteArray,
+) -> jbyteArray {
+    jguard(std::ptr::null_mut(), || {
+        let Some(rule) = read_byte_array(&env, rule) else {
+            return glue_error(std::ptr::null_mut(), "could not read the rule");
+        };
+        to_jbytes(&env, blazer_sort_plan(ctx as *mut Ctx, rule.as_ptr(), rule.len()))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortRun(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    ctx: jlong,
+    rule: jbyteArray,
+    journal: jbyteArray,
+) -> jlong {
+    jguard(-22, || {
+        let Some(rule) = read_byte_array(&env, rule) else {
+            return glue_error(-22, "could not read the rule");
+        };
+        let Some(journal) = read_byte_array(&env, journal) else {
+            return glue_error(-22, "could not read the journal path");
+        };
+        blazer_sort_run(ctx as *mut Ctx, rule.as_ptr(), rule.len(), journal.as_ptr(), journal.len())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortHistory(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    journal: jbyteArray,
+) -> jbyteArray {
+    jguard(std::ptr::null_mut(), || {
+        let Some(journal) = read_byte_array(&env, journal) else {
+            return glue_error(std::ptr::null_mut(), "could not read the journal path");
+        };
+        to_jbytes(&env, blazer_sort_history(journal.as_ptr(), journal.len()))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortUndo(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    ctx: jlong,
+    journal: jbyteArray,
+    run_id: jlong,
+) -> jbyteArray {
+    jguard(std::ptr::null_mut(), || {
+        let Some(journal) = read_byte_array(&env, journal) else {
+            return glue_error(std::ptr::null_mut(), "could not read the journal path");
+        };
+        to_jbytes(&env, blazer_sort_undo(ctx as *mut Ctx, journal.as_ptr(), journal.len(), run_id as u64))
+    })
+}

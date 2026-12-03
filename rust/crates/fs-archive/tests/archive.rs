@@ -339,3 +339,50 @@ fn pack_zip_tar_and_read_back() {
         assert_eq!(read_all(&b, b"src/sub/b.txt", &cx2), b"beta");
     }
 }
+
+/// Step 4 (archives UI): a folder that is both an explicit entry and implied by
+/// its children is ONE row, in either order, and a member stored twice (tar
+/// appends) is one row carrying the later member's size.
+#[test]
+fn listing_has_one_row_per_name() {
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("dupes.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        // explicit first, then children
+        w.add_directory("trip/", o).unwrap();
+        w.start_file("trip/a.jpg", o).unwrap();
+        w.write_all(b"aaaa").unwrap();
+        // children first, then the explicit entry
+        w.start_file("late/b.jpg", o).unwrap();
+        w.write_all(b"bb").unwrap();
+        w.add_directory("late/", o).unwrap();
+        w.finish().unwrap();
+    }
+    let (b, _local, token) = open(&path);
+    let cx = OpCtx::new(&token);
+    assert_eq!(names(&b, &cx), vec!["late".to_string(), "trip".to_string()]);
+
+    let tar_path = t.path().join("twice.tar");
+    {
+        let mut builder = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+        for body in [&b"first"[..], &b"second version"[..]] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            builder.append_data(&mut h, "notes.txt", body).unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    let (b, _local, token) = open(&tar_path);
+    let cx = OpCtx::new(&token);
+    let mut rows = Vec::new();
+    b.list(&BPath::root(), &cx, &mut |e| {
+        rows.push((String::from_utf8_lossy(&e.name).into_owned(), e.stat.size));
+        std::ops::ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(rows, vec![("notes.txt".to_string(), 14)]);
+}

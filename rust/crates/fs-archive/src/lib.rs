@@ -444,8 +444,10 @@ impl ArchiveBackend {
     }
 
     pub fn raw_name(&self, p: &BPath, cx: &OpCtx<'_>) -> Result<Vec<u8>, FsError> {
+        // The last member of a name wins, as on extraction (tar appends).
         self.with_entries(cx, |es| {
             es.iter()
+                .rev()
                 .find(|e| !e.bad && e.path == *p)
                 .map(|e| e.raw_name.clone())
         })?
@@ -455,6 +457,7 @@ impl ArchiveBackend {
     fn entry_by_path(&self, p: &BPath, cx: &OpCtx<'_>) -> Result<ArchiveEntry, FsError> {
         self.with_entries(cx, |es| {
             es.iter()
+                .rev()
                 .find(|e| !e.bad && e.path == *p)
                 .cloned()
         })?
@@ -952,7 +955,16 @@ impl Backend for ArchiveBackend {
         sink: &mut dyn FnMut(DirEntry) -> std::ops::ControlFlow<()>,
     ) -> Result<(), FsError> {
         self.with_entries(cx, |entries| -> Result<(), FsError> {
-            let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+            // One row per name.  A folder is often both an explicit entry
+            // (`trip/`) and implied by the entries below it (`trip/a.jpg`),
+            // in either order; an archive may also hold the same member twice
+            // (tar appends), where the later one is what extraction leaves.
+            // So collect first: an explicit entry replaces an implied folder
+            // or an earlier member of the same name, an implied folder never
+            // replaces anything, and the order is first appearance.
+            let mut rows: Vec<DirEntry> = Vec::new();
+            let mut at: std::collections::HashMap<Vec<u8>, usize> =
+                std::collections::HashMap::new();
             for e in entries {
                 if e.bad || e.path == *dir {
                     continue;
@@ -961,17 +973,16 @@ impl Backend for ArchiveBackend {
                 if parent != *dir {
                     if e.path.starts_with(dir) && e.path.depth() > dir.depth() + 1 {
                         let name = e.path.segments()[dir.depth()].clone();
-                        if seen.insert(name.clone())
-                            && sink(DirEntry::new(name, Stat::dir())).is_break()
-                        {
-                            return Ok(());
+                        if !at.contains_key(&name) {
+                            at.insert(name.clone(), rows.len());
+                            rows.push(DirEntry::new(name, Stat::dir()));
                         }
                     }
                     continue;
                 }
                 let name = e.path.file_name().unwrap_or_default().to_vec();
                 let mut de = DirEntry::new(
-                    name,
+                    name.clone(),
                     Stat {
                         kind: e.kind,
                         size: e.size,
@@ -983,6 +994,15 @@ impl Backend for ArchiveBackend {
                 if e.kind == FileKind::Symlink {
                     de.link_target = e.link.clone();
                 }
+                match at.get(&name).copied() {
+                    Some(i) => rows[i] = de,
+                    None => {
+                        at.insert(name, rows.len());
+                        rows.push(de);
+                    }
+                }
+            }
+            for de in rows {
                 if sink(de).is_break() {
                     return Ok(());
                 }

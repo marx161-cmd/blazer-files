@@ -4,7 +4,9 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-01 11:10 by OpenCode (network places: SMB verified read +
+Last updated: 2026-12-03 20:05 by Claude Code (step 4 on branch `step4-ui`:
+third core review + archives UI + sorter UI built and installed; SMB place
+creation already existed — see "Step 4" below). Before that: 2026-12-01 11:10 by OpenCode (network places: SMB verified read +
 write on the real DDRXT4 share, both gates on; branch merged to `main`). Before
 that: 2026-12-01 03:05 by OpenCode (network places: whole-branch final
 fix wave — provider refreshes the place store on every document call, publication
@@ -15,6 +17,78 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Step 4 — branch `step4-ui` (2026-12-03), NOT merged to `main`
+
+Commits `7638b4f..ccf2234` on top of `main` 586a825. The owner decides the
+merge after looking at it.
+
+- **Third core review done**: `study/19_review_core_net_archive_sort.md`
+  (Opus reviewer, proofs in `study/19_review_proofs/`). Review-10 items: 9
+  fixed, 1 partly (NEW-6), 5 open nits/lows, 2 open on purpose. New: R19-1,
+  R19-3, R19-4, R19-5 (Medium), R19-6..9 (Low).
+  - **Fixed on the branch**: R19-1 (Skip in a solid 7z), R19-3 (tar paths over
+    100 bytes), R19-4 (`.blazer-pack-*` left on cancel), R19-6 (zip folders
+    0755) in `6d02e7d`; R19-5 (run ids shared between rules on one journal) in
+    `544d4d8`. Plus a bug found while building: archive listings showed a
+    folder twice (`7638b4f`). Regression tests: `fs-jobs/tests/review19.rs`,
+    `fs-sort/tests/review19.rs`, `fs-archive/tests/archive.rs`.
+  - **Still open (known)**: R19-7 (a sorter destination folder that cannot be
+    created aborts the run), R19-8 (known_hosts read outside the write lock),
+    R19-9 (non-UTF-8 names in a zip pack are mangled), B6 (one bad entry
+    aborts a whole extract), SMB hidden flag, `evict_idle` unused.
+- **Archives UI — done, installed.** Tap an archive file (zip, tar, tar.gz,
+  tar.zst, tar.xz, 7z, single gz/xz/zst) and it opens in the tree like a
+  folder (location tag 4, `rust-jni/src/archive.rs`; read through the folder's
+  own backend, so archives on places and root folders work too); tap again to
+  close it. Inside: Properties and Copy only (copy out = extract selected);
+  move/delete/rename/new/paste into it are refused. Row menu: **Extract here**,
+  **Extract to other pane** (always into a new folder named after the archive)
+  and **Compress…** (zip, tar.zst, tar.gz, tar; zip password only to phone
+  storage). Password: an encrypted entry asks in the question dialog and
+  retries; an extract that failed for the password asks once and re-runs; a 7z
+  with encrypted names asks before listing. Device check 2026-12-03 20:00:
+  `holiday.zip` in `/sdcard/blazer-test/archives` opened in the tree
+  (screenshot below); deeper device checks were stopped because the owner was
+  using the phone.
+- **SMB place creation — already existed.** The add/edit dialog (menu → Add a
+  network place) has had SFTP/SMB, domain, password and `share[/path]` since
+  network-places task 5; DDRXT4 was added through it on 2026-12-01. The gate is
+  per transport, so a new SMB place is published and writable at once (SMB
+  passed both round-trips). **Tried and dropped: "Find shares".** The `smb`
+  crate's `list_shares` binds srvsvc with NDR64 only and comrade's Samba
+  rejects it (`ProposedTransferSyntaxesNotSupported`); share discovery would
+  need our own NDR32 DCE/RPC client. Open question for the owner.
+- **Sorter UI — done, installed.** Menu → **Sorter**: rule list (stored in the
+  app prefs `blazer_sorter`), editor (name, from folder, subfolders, move/copy,
+  to folder, layout `{kind}`/`{ext}`/`{year}`/`{year}/{month}`/`{kind}/{year}`,
+  type or extensions, conflict policy, minimum age), **Preview** = the core's
+  dry run, **Run** = one job in the job list, **History** with **Undo** from
+  the journal `files/sorter/journal.jsonl`. Rust validates each rule before
+  it is saved (`rust-jni/src/sorter.rs`, rule = `fs_sort::SortRule` JSON).
+  Manual runs only, Move/Copy only; nothing runs on arrival. Not yet looked at
+  on the phone.
+- **Known limits found**: a zip entry's time shows one hour late (the zip DOS
+  time is read as UTC; `holiday/` showed 20:51 for 19:51); sorter templates
+  use UTC dates (`{day}` can be off near midnight); the APK grew 1.9 MB
+  (19.26 → 21.20 MB, fs-sort + serde_json linked).
+- **Tests on `ccf2234`**: rust workspace 375 in 44 bins (one parallel-run load
+  flake, a full re-run green), rust-jni 65, gradle 286 per flavour (1 skipped
+  each), lint clean.
+- **Installed**: `0.2-system` vc 3600, lastUpdateTime **2026-12-03 20:00:41**,
+  md5 `804da2401c6ec8ffc2adb04bc1ecdc0e`, 21,200,045 B, built from
+  `ccf2234` (branch, not main). Way back: the 12-01 build is `main` 586a825
+  (`a80fb482…`).
+- Screenshot: `/tmp/claude-1000/-home-comrade-homelab/7f692cd9-d597-43fd-ad39-1645c19db511/scratchpad/shots/01_archive_open.png`
+  (scratch, not durable).
+
+**Open questions for the owner (step 4):**
+1. Merge `step4-ui` into `main` after you have looked at it?
+2. Share discovery for SMB places: worth writing our own NDR32 srvsvc client,
+   or keep typing the share name?
+3. Sorter: should rules run on arrival (needs a background service; the core
+   has `watch_rule` and R19-5 is fixed), and should Delete rules be offered?
+4. Immich (the last step-4 item) is not started.
 
 ## Documents-provider track (phases 1-3c) — read the ledger first
 
@@ -240,9 +314,9 @@ the controller merges after the whole-branch verification.
 2. Everyday use: the operator uses the pane daily. Record any restyle or
    behaviour complaint here; the clipboard flows passed their device pass. The
    restyle itself still has no recorded look review.
-3. Step 4 of the old plan, not started: archives UI, SMB place creation, sorter
-   UI, Immich. The core has a third review still owed for the network / archive /
-   sorter code before that.
+3. Step 4: archives UI, sorter UI built on `step4-ui` (2026-12-03, see
+   "Step 4" at the top); SMB place creation already existed; third core review
+   done (study 19). Left: Immich, the owner's look + merge, the open questions.
 4. ROM promotion: path C in `FORK_SCOPE_20261120.md`; versionCode must go above
    3600. The APatch overlay is stale (pins the 11-28 03:38 inode) and must be
    refreshed or disabled before any OTA.

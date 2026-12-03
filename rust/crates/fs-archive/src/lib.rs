@@ -1367,6 +1367,15 @@ impl ArchiveBackend {
                                 }
                                 Ok(())
                             })();
+                            // R19-1: a solid 7z decodes one stream; an entry
+                            // that was skipped (or not written) must still be
+                            // read to its end, or the next entry starts in the
+                            // middle of this one and fails its checksum.
+                            let work = work.and_then(|()| {
+                                std::io::copy(data, &mut std::io::sink())
+                                    .map(|_| ())
+                                    .map_err(|err| FsError::from_io(&err, Some(e.path.clone())))
+                            });
                             match work {
                                 Ok(()) => Ok(true),
                                 Err(err) => {
@@ -2302,7 +2311,8 @@ fn pack_zip_tree<W: Write + Seek>(
     match st.kind {
         FileKind::Dir => {
             let dir = String::from_utf8_lossy(&name).replace('\\', "/") + "/";
-            let _ = zip.add_directory(dir, options);
+            // R19-6: a folder needs its x bits, or unzip makes it unopenable.
+            let _ = zip.add_directory(dir, options.unix_permissions(0o755));
             let mut names = Vec::new();
             backend.list(path, cx, &mut |e| {
                 names.push(e.name);
@@ -2371,12 +2381,10 @@ fn pack_tar_tree<W: Write>(
             header.set_entry_type(tar::EntryType::Directory);
             header.set_size(0);
             let dir = String::from_utf8_lossy(&name).replace('\\', "/") + "/";
-            header
-                .set_path(std::path::Path::new(&dir))
-                .map_err(|e| FsError::with_message(FsErrorKind::InvalidName, e.to_string()))?;
-            header.set_cksum();
+            // R19-3: append_data writes a GNU long-name entry for a path over
+            // 100 bytes (set_path refused it) and sets the checksum.
             builder
-                .append(&header, std::io::empty())
+                .append_data(&mut header, std::path::Path::new(&dir), std::io::empty())
                 .map_err(|e| FsError::from_io(&e, None))?;
             let mut names = Vec::new();
             backend.list(path, cx, &mut |e| {
@@ -2392,27 +2400,20 @@ fn pack_tar_tree<W: Write>(
             let target = backend.read_link(path, cx)?;
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
-            header
-                .set_path(std::path::Path::new(std::ffi::OsStr::from_bytes(&name)))
-                .map_err(|e| FsError::with_message(FsErrorKind::InvalidName, e.to_string()))?;
-            header
-                .set_link_name(std::path::Path::new(std::ffi::OsStr::from_bytes(&target)))
-                .map_err(|e| FsError::with_message(FsErrorKind::InvalidName, e.to_string()))?;
-            header.set_cksum();
             builder
-                .append(&header, std::io::empty())
+                .append_link(
+                    &mut header,
+                    std::path::Path::new(std::ffi::OsStr::from_bytes(&name)),
+                    std::path::Path::new(std::ffi::OsStr::from_bytes(&target)),
+                )
                 .map_err(|e| FsError::from_io(&e, None))?;
         }
         FileKind::File => {
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(st.size);
-            header
-                .set_path(std::path::Path::new(std::ffi::OsStr::from_bytes(&name)))
-                .map_err(|e| FsError::with_message(FsErrorKind::InvalidName, e.to_string()))?;
-            header.set_cksum();
             let grew = Arc::new(AtomicBool::new(false));
             builder
-                .append(&header, ChunkReader {
+                .append_data(&mut header, std::path::Path::new(std::ffi::OsStr::from_bytes(&name)), ChunkReader {
                     backend,
                     path: path.clone(),
                     cx_token: cx.cancel.clone(),

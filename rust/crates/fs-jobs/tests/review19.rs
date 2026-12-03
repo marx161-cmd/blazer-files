@@ -1,0 +1,179 @@
+//! Review-19 regressions (study/19_review_core_net_archive_sort.md), fixed on
+//! branch step4-ui before the archives UI:
+//! - R19-1: Skip on one entry of a solid 7z leaves the next entries intact;
+//! - R19-3: tar / tar.zst pack a path over 100 bytes;
+//! - R19-4: a pack cancelled (or given a bad name) at the exists question
+//!   leaves no `.blazer-pack-*` behind;
+//! - R19-6: zip pack stores folders with their x bits.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fs_archive::ArchiveFormat;
+use fs_jobs::{Answer, JobEngine, JobSpec};
+use fs_local::LocalBackend;
+use fs_types::wire::*;
+use fs_types::{Location, RootSpec};
+
+fn engine() -> JobEngine {
+    let reg = fs_backend::Registry::new();
+    reg.register(RootSpec::Local, Arc::new(LocalBackend::new()));
+    JobEngine::new(Arc::new(reg), 2)
+}
+
+fn loc(p: &Path) -> Location {
+    Location::local_bytes(p.to_string_lossy().as_bytes()).unwrap()
+}
+
+fn wait(engine: &JobEngine, id: u64) -> u8 {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(60) {
+        if let Some(st) = engine.state(id) {
+            if matches!(st, STATE_DONE | STATE_FAILED | STATE_CANCELLED) {
+                return st;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("job hung");
+}
+
+fn wait_question(engine: &JobEngine, id: u64) -> u32 {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(30) {
+        if let Some(snap) = engine.snapshot(id) {
+            if snap.question_id != 0 {
+                return snap.question_id;
+            }
+        }
+        assert!(
+            !matches!(engine.state(id), Some(STATE_DONE | STATE_FAILED | STATE_CANCELLED)),
+            "job ended without asking"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("no question");
+}
+
+fn names(d: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d)
+        .map(|r| r.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[test]
+fn r19_1_skip_in_a_solid_7z_keeps_the_next_entries() {
+    let Ok(_) = std::process::Command::new("7z").arg("i").output() else {
+        eprintln!("SKIPPED: no 7z binary to make a solid archive");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    for (n, c) in [("a.txt", b'A'), ("b.txt", b'B'), ("c.txt", b'C')] {
+        std::fs::write(src.join(n), vec![c; 5000]).unwrap();
+    }
+    let arch = t.path().join("docs.7z");
+    let st = std::process::Command::new("7z")
+        .args(["a", "-ms=on", "-bd", "-bso0"])
+        .arg(&arch)
+        .arg(src.join("a.txt"))
+        .arg(src.join("b.txt"))
+        .arg(src.join("c.txt"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let out = t.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("a.txt"), b"the user's own a.txt").unwrap();
+
+    let engine = engine();
+    let id = engine.submit(JobSpec::Extract { archives: vec![loc(&arch)], target_dir: loc(&out), password: None });
+    let q = wait_question(&engine, id);
+    engine.answer(id, q, Answer::Skip { all: false }).unwrap();
+    assert_eq!(wait(&engine, id), STATE_DONE);
+    assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"the user's own a.txt");
+    assert_eq!(std::fs::read(out.join("b.txt")).unwrap(), vec![b'B'; 5000]);
+    assert_eq!(std::fs::read(out.join("c.txt")).unwrap(), vec![b'C'; 5000]);
+}
+
+#[test]
+fn r19_3_tar_packs_a_path_over_100_bytes() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("Camera");
+    let deep = dir.join("2024-07-14 Summer holiday at the lake with everyone").join("Day 3 - boat trip");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("IMG_20240714_153012_HDR.jpg"), b"jpeg").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        "2024-07-14 Summer holiday at the lake with everyone/Day 3 - boat trip/IMG_20240714_153012_HDR.jpg",
+        dir.join("a link whose target is far longer than one hundred bytes.jpg"),
+    )
+    .unwrap();
+    let engine = engine();
+    for (fmt, name) in [(ArchiveFormat::Tar, "c.tar"), (ArchiveFormat::TarZst, "c.tar.zst"), (ArchiveFormat::TarGz, "c.tar.gz")] {
+        let out = t.path().join(name);
+        let id = engine.submit(JobSpec::Pack { sources: vec![loc(&dir)], output: loc(&out), format: fmt, password: None });
+        assert_eq!(wait(&engine, id), STATE_DONE, "{name}");
+        let back = t.path().join(format!("back-{name}"));
+        let id = engine.submit(JobSpec::Extract { archives: vec![loc(&out)], target_dir: loc(&back), password: None });
+        assert_eq!(wait(&engine, id), STATE_DONE, "{name}");
+        let file = back
+            .join("Camera/2024-07-14 Summer holiday at the lake with everyone/Day 3 - boat trip/IMG_20240714_153012_HDR.jpg");
+        assert_eq!(std::fs::read(file).unwrap(), b"jpeg", "{name}");
+    }
+}
+
+#[test]
+fn r19_4_pack_cancelled_at_the_exists_question_leaves_no_temp() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("album");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("big.bin"), vec![7u8; 1_000_000]).unwrap();
+    let outdir = t.path().join("out");
+    std::fs::create_dir_all(&outdir).unwrap();
+    std::fs::write(outdir.join("album.tar"), b"last year's archive").unwrap();
+    let engine = engine();
+    for bad_name in [false, true] {
+        let id = engine.submit(JobSpec::Pack {
+            sources: vec![loc(&dir)],
+            output: loc(&outdir.join("album.tar")),
+            format: ArchiveFormat::Tar,
+            password: None,
+        });
+        let q = wait_question(&engine, id);
+        if bad_name {
+            let _ = engine.answer(id, q, Answer::Rename { name: b"sub/dir.tar".to_vec() });
+        } else {
+            engine.cancel(id);
+        }
+        assert_ne!(wait(&engine, id), STATE_DONE);
+        assert_eq!(names(&outdir), vec!["album.tar".to_string()], "bad_name={bad_name}");
+        assert_eq!(std::fs::read(outdir.join("album.tar")).unwrap(), b"last year's archive");
+    }
+}
+
+#[test]
+fn r19_6_zip_folders_keep_their_x_bits() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("album");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/a.jpg"), b"jpeg").unwrap();
+    let out = t.path().join("album.zip");
+    let engine = engine();
+    let id = engine.submit(JobSpec::Pack { sources: vec![loc(&dir)], output: loc(&out), format: ArchiveFormat::Zip, password: None });
+    assert_eq!(wait(&engine, id), STATE_DONE);
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut dirs = 0;
+    for i in 0..zip.len() {
+        let f = zip.by_index(i).unwrap();
+        if f.is_dir() {
+            dirs += 1;
+            assert_eq!(f.unix_mode().map(|m| m & 0o777), Some(0o755), "{}", f.name());
+        }
+    }
+    assert_eq!(dirs, 2);
+}

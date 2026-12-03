@@ -1361,64 +1361,79 @@ impl Runner {
         for text in report.warnings {
             self.handle.add_warning(text);
         }
+        // R19-4: every way out of the publish loop that is not a publish
+        // removes the temp — an error from the conflict question (cancel), an
+        // invalid typed name, a failed stat or rename — so no finished archive
+        // is left behind as a hidden `.blazer-pack-*`.
         let mut target = output.path.clone();
         let mut publish = RenameFlags { no_replace: true };
-        loop {
-            match out_backend.rename(&temp, &target, publish, &cx) {
-                Ok(()) => break,
-                Err(e) if e.is_exists() => {
-                    let dst_st = out_backend.stat(&target, false, &cx)?;
-                    let src_st = out_backend.stat(&temp, false, &cx)?;
-                    let ans = self.ask_conflict(
-                        ConflictKind::FileOntoFile,
-                        // Show the archive's real name, not the temp name.
-                        output.path.file_name().unwrap_or_default(),
-                        &src_st,
-                        target.file_name().unwrap_or_default(),
-                        &dst_st,
-                    )?;
-                    match ans {
-                        Answer::Replace { .. } => {
-                            publish = RenameFlags { no_replace: false };
+        let published: Result<Option<BPath>, FsError> = (|| {
+            loop {
+                match out_backend.rename(&temp, &target, publish, &cx) {
+                    Ok(()) => return Ok(Some(target)),
+                    Err(e) if e.is_exists() => {
+                        let dst_st = out_backend.stat(&target, false, &cx)?;
+                        let src_st = out_backend.stat(&temp, false, &cx)?;
+                        let ans = self.ask_conflict(
+                            ConflictKind::FileOntoFile,
+                            // Show the archive's real name, not the temp name.
+                            output.path.file_name().unwrap_or_default(),
+                            &src_st,
+                            target.file_name().unwrap_or_default(),
+                            &dst_st,
+                        )?;
+                        match ans {
+                            Answer::Replace { .. } => {
+                                publish = RenameFlags { no_replace: false };
+                            }
+                            Answer::Skip { .. } => {
+                                let clean = fs_backend::CancelToken::new();
+                                let _ = out_backend.remove(&temp, false, &OpCtx::new(&clean));
+                                self.handle.skip(1, total, 0);
+                                return Ok(None);
+                            }
+                            Answer::Rename { name } => {
+                                validate_rename(&name)?;
+                                target = target.parent().unwrap_or_else(BPath::root).join(&name)?;
+                            }
+                            Answer::KeepBoth { .. } => {
+                                let tparent = target.parent().unwrap_or_else(BPath::root);
+                                let new_name = duplicate_name(
+                                    target.file_name().unwrap_or_default(),
+                                    |n| {
+                                        out_backend
+                                            .stat(
+                                                &tparent.join(n).unwrap_or_else(|_| tparent.clone()),
+                                                false,
+                                                &cx,
+                                            )
+                                            .is_ok()
+                                    },
+                                );
+                                target = tparent.join(&new_name)?;
+                            }
+                            Answer::Cancel => {
+                                self.handle.cancel();
+                                let clean = fs_backend::CancelToken::new();
+                                let _ = out_backend.remove(&temp, false, &OpCtx::new(&clean));
+                                return Err(FsError::interrupted());
+                            }
+                            _ => return Err(answer_protocol_error()),
                         }
-                        Answer::Skip { .. } => {
-                            let clean = fs_backend::CancelToken::new();
-                            let _ = out_backend.remove(&temp, false, &OpCtx::new(&clean));
-                            self.handle.skip(1, total, 0);
-                            return Ok(());
-                        }
-                        Answer::Rename { name } => {
-                            validate_rename(&name)?;
-                            target = target.parent().unwrap_or_else(BPath::root).join(&name)?;
-                        }
-                        Answer::KeepBoth { .. } => {
-                            let tparent = target.parent().unwrap_or_else(BPath::root);
-                            let new_name = duplicate_name(
-                                target.file_name().unwrap_or_default(),
-                                |n| {
-                                    out_backend
-                                        .stat(
-                                            &tparent.join(n).unwrap_or_else(|_| tparent.clone()),
-                                            false,
-                                            &cx,
-                                        )
-                                        .is_ok()
-                                },
-                            );
-                            target = tparent.join(&new_name)?;
-                        }
-                        Answer::Cancel => {
-                            self.handle.cancel();
-                            let clean = fs_backend::CancelToken::new();
-                            let _ = out_backend.remove(&temp, false, &OpCtx::new(&clean));
-                            return Err(FsError::interrupted());
-                        }
-                        _ => return Err(answer_protocol_error()),
                     }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             }
-        }
+        })();
+        let target = match published {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                let clean = fs_backend::CancelToken::new();
+                let _ = out_backend.remove(&temp, false, &OpCtx::new(&clean));
+                return Err(e);
+            }
+        };
         let _ = out_backend.sync_dir(&parent, &cx);
         self.handle.file_done();
         self.handle.record_change(ChangeKind::Created, target, None);

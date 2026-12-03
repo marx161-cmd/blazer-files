@@ -459,6 +459,20 @@ impl std::fmt::Display for TemplateError {
 }
 impl std::error::Error for TemplateError {}
 
+/// The local UTC offset in force at `t` (DST-aware: a July file gets the
+/// summer offset even when planned in winter).  UTC if the zone is unknown.
+pub fn local_offset_at(t: SystemTime) -> FixedOffset {
+    let secs = match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
+    chrono::Local
+        .timestamp_opt(secs, 0)
+        .single()
+        .map(|d| *d.offset())
+        .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap())
+}
+
 pub fn render_dest(
     dest: &DestSpec,
     f: &FileFacts,
@@ -664,7 +678,6 @@ pub fn plan(
         ));
     }
     let cm = compile(&rule.matcher)?;
-    let tz = FixedOffset::east_opt(0).unwrap();
     let mut out = Plan::default();
     let mut sorted: Vec<&ListedFile> = listing.iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
@@ -724,6 +737,9 @@ pub fn plan(
                     .map(|s| s.path.clone())
                     .unwrap_or_default()
             });
+        // Date folders follow the phone's local time at the file's own
+        // mtime (DST-aware), not UTC.
+        let tz = local_offset_at(f.mtime);
         let segments = match render_dest(d, &facts, &src_root, &tz) {
             Ok(s) => s,
             Err(e) => {

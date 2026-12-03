@@ -262,11 +262,7 @@ impl ArchiveBackend {
                     };
                     let encrypted = f.encrypted();
                     let size = f.size();
-                    #[allow(deprecated)]
-                    let mtime_ns = f
-                        .last_modified()
-                        .and_then(|d| d.to_time().ok())
-                        .map(|t| t.unix_timestamp_nanos() as i64);
+                    let mtime_ns = zip_entry_mtime_ns(&f);
                     let mode = f.unix_mode();
                     drop(f);
                     let path = ArchiveEntry::display_path(&display);
@@ -2301,12 +2297,17 @@ fn pack_zip_tree<W: Write + Seek>(
     zip: &mut zip::ZipWriter<W>,
     password: Option<&str>,
 ) -> Result<(), FsError> {
-    let options = zip::write::SimpleFileOptions::default()
+    (ctx.control)()?;
+    let st = backend.stat(path, false, cx)?;
+    let mut options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o644)
         .large_file(true);
-    (ctx.control)()?;
-    let st = backend.stat(path, false, cx)?;
+    // The DOS time field is local wall time; without this the writer stamps
+    // "now" in UTC on every entry.
+    if let Some(t) = st.mtime_ns.and_then(unix_ns_to_dos_local) {
+        options = options.last_modified_time(t);
+    }
     let name = child_name(path, prefix);
     match st.kind {
         FileKind::Dir => {
@@ -2574,6 +2575,48 @@ fn map_zip(e: zip::result::ZipError, p: &BPath) -> FsError {
         }
         other => FsError::with_message(FsErrorKind::Protocol(other.to_string()), "zip"),
     }
+}
+
+/// A zip entry's mtime: the extended-timestamp field (UTC seconds) when the
+/// writer stored one, else the DOS date/time, which is LOCAL wall time (it was
+/// read as UTC before, so entries showed one hour late in CET).
+fn zip_entry_mtime_ns<R: Read>(f: &zip::read::ZipFile<'_, R>) -> Option<i64> {
+    for x in f.extra_data_fields() {
+        if let zip::ExtraField::ExtendedTimestamp(ts) = x {
+            if let Some(t) = ts.mod_time() {
+                return Some(t as i64 * 1_000_000_000);
+            }
+        }
+    }
+    f.last_modified().and_then(dos_local_to_unix_ns)
+}
+
+/// DOS date/time (local wall time) -> unix ns, using the phone's zone at that
+/// date.  A wall time inside a DST gap is read as UTC (no better answer).
+pub fn dos_local_to_unix_ns(d: zip::DateTime) -> Option<i64> {
+    use chrono::TimeZone;
+    let naive = chrono::NaiveDate::from_ymd_opt(d.year() as i32, d.month() as u32, d.day() as u32)?
+        .and_hms_opt(d.hour() as u32, d.minute() as u32, d.second() as u32)?;
+    let secs = match chrono::Local.from_local_datetime(&naive).earliest() {
+        Some(t) => t.timestamp(),
+        None => naive.and_utc().timestamp(),
+    };
+    Some(secs * 1_000_000_000)
+}
+
+/// unix ns -> DOS date/time in local wall time; None outside 1980..2107.
+pub fn unix_ns_to_dos_local(ns: i64) -> Option<zip::DateTime> {
+    use chrono::{Datelike, TimeZone, Timelike};
+    let t = chrono::Local.timestamp_opt(ns.div_euclid(1_000_000_000), 0).single()?;
+    zip::DateTime::from_date_and_time(
+        u16::try_from(t.year()).ok()?,
+        t.month() as u8,
+        t.day() as u8,
+        t.hour() as u8,
+        t.minute() as u8,
+        t.second() as u8,
+    )
+    .ok()
 }
 
 fn sevenz_time_ns(ticks_raw: u64) -> i64 {

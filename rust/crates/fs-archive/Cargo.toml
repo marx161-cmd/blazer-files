@@ -15,6 +15,7 @@ flate2.workspace = true
 zstd.workspace = true
 sevenz-rust.workspace = true
 xz2.workspace = true
+chrono.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

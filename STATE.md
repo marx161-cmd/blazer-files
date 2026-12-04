@@ -24,6 +24,16 @@ that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
 
+## ROM promotion (2026-12-04 evening) — in the built OTA, not yet installed
+
+- `2a5bb5b` = main `008fb5e` + system versionCode 3600 -> **3700**. ROM-ready `app-system-release.apk` sha `1f51c82a…`
+  is the prebuilt `device/google/blazer-secur/prebuilts-apk/com.android.documentsui.apk` (module `BlazerFiles`,
+  overrides stock DocumentsUI; blazer-secur `5b7d21a`), verified inside the OTA payload.
+  OTA zip + status: `~/homelab/crDroid/HANDOFF_OTA_2026-12-04.md`. APatch module `blazer_documentsui` has `disable`.
+- After the owner installs it: PICK_IMAGES should resolve to `.picker.PhotoPickActivity` at 110
+  (`cmd package query-activities --brief -a android.provider.action.PICK_IMAGES`); the package runs from
+  `/system/priv-app/BlazerFiles/`; remove the module dir once booted. Rebuilds from now on: keep vc >= 3700.
+
 ## Step 6b — photo grid, Immich session token, archive (2026-12-04 afternoon, branch `step6-immich`)
 
 Owner decisions (2026-12-04, do not reopen): no delete in Immich at all (not even remove-from-album);

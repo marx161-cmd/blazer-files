@@ -658,6 +658,9 @@ pub struct Plan {
     pub warnings: Vec<String>,
     pub created_dirs: Vec<String>,
     pub dest_roots: Vec<String>,
+    /// Set when a Delete rule was planned into a trash folder: every item is
+    /// then a move into it (`execute` journals op `trash`, undo restores it).
+    pub trash: Option<String>,
 }
 
 pub fn plan(
@@ -665,6 +668,40 @@ pub fn plan(
     listing: &[ListedFile],
     dest_view: &dyn DestView,
     now: SystemTime,
+) -> Result<Plan, MatchError> {
+    plan_inner(rule, listing, dest_view, now, None)
+}
+
+/// Plan a rule whose Delete action moves files into `trash` instead of
+/// removing them: each file goes to `trash/<source folder name>/<path below
+/// the source>`, names made unique (rename-suffix) so nothing in the trash is
+/// ever replaced.  Move and Copy rules plan exactly as [`plan`].
+pub fn plan_to_trash(
+    rule: &SortRule,
+    listing: &[ListedFile],
+    dest_view: &dyn DestView,
+    now: SystemTime,
+    trash: &str,
+) -> Result<Plan, MatchError> {
+    let t = normalize_rule_path(trash);
+    if trash.trim().is_empty() || t == "/" || has_dotdot(trash) {
+        return Err(MatchError("the trash folder is not a usable path".into()));
+    }
+    if rule.sources.iter().any(|s| {
+        let src = normalize_rule_path(&s.path);
+        is_under(&t, &src) || is_under(&src, &t)
+    }) {
+        return Err(MatchError("the trash folder overlaps a source".into()));
+    }
+    plan_inner(rule, listing, dest_view, now, Some(trash.trim_end_matches('/')))
+}
+
+fn plan_inner(
+    rule: &SortRule,
+    listing: &[ListedFile],
+    dest_view: &dyn DestView,
+    now: SystemTime,
+    trash: Option<&str>,
 ) -> Result<Plan, MatchError> {
     // W5: an invalid rule must not reach a plan (and therefore not run).
     let errors = validate(rule);
@@ -689,6 +726,11 @@ pub fn plan(
     if let Some(d) = dest {
         out.dest_roots.push(d.root.clone());
     }
+    let trash = if dest.is_none() { trash } else { None };
+    if let Some(t) = trash {
+        out.dest_roots.push(t.to_string());
+        out.trash = Some(t.to_string());
+    }
     let mut created: HashSet<String> = HashSet::new();
     for f in sorted {
         // W6: hidden is decided by the matcher (include_hidden), not here.
@@ -711,6 +753,46 @@ pub fn plan(
                 continue;
             }
         }
+        if let (None, Some(t)) = (dest, trash) {
+            // Delete into the trash: a move under trash/<source name>/<rel>,
+            // never over anything already there.
+            let src_root = source_root_of(rule, &f.path);
+            let src_name = src_root.trim_end_matches('/').rsplit('/').next().unwrap_or("source");
+            let mut wanted = PathBuf::from(t);
+            let mut segs: Vec<&str> = vec![if src_name.is_empty() { "source" } else { src_name }];
+            let rel_dirs: Vec<&str> = f.rel_path.split('/').collect();
+            segs.extend(rel_dirs[..rel_dirs.len().saturating_sub(1)].iter().copied());
+            for s in segs {
+                wanted.push(s);
+                let dir = wanted.to_string_lossy().into_owned();
+                if created.insert(dir.clone()) && !dest_view.exists(&wanted) {
+                    out.created_dirs.push(dir);
+                }
+            }
+            wanted.push(&facts.name);
+            let outcome = resolve_conflict(
+                ConflictPolicy::RenameSuffix,
+                &wanted,
+                |p| dest_view.exists(p),
+                &reserved,
+            );
+            let dst_path = match &outcome {
+                ConflictOutcome::Proceed(p) => {
+                    reserved.insert(fold_path(p));
+                    p.clone()
+                }
+                ConflictOutcome::Overwrite(p) | ConflictOutcome::Skip(p) => p.clone(),
+            };
+            out.items.push(PlanItem {
+                src: f.path.clone(),
+                dst: dst_path.to_string_lossy().into_owned(),
+                size: f.size,
+                mtime_ns: f.mtime_ns,
+                key: f.key,
+                conflict: outcome,
+            });
+            continue;
+        }
         let Some(d) = dest else {
             // W1: a DELETE is a real item (the engine removes it); it is
             // never planned as Skip.
@@ -725,18 +807,7 @@ pub fn plan(
             continue;
         };
         // W11: {source} is the source root this file actually came from.
-        let src_root = rule
-            .sources
-            .iter()
-            .filter(|s| f.path.starts_with(&format!("{}/", s.path.trim_end_matches('/'))))
-            .max_by_key(|s| s.path.len())
-            .map(|s| s.path.clone())
-            .unwrap_or_else(|| {
-                rule.sources
-                    .first()
-                    .map(|s| s.path.clone())
-                    .unwrap_or_default()
-            });
+        let src_root = source_root_of(rule, &f.path);
         // Date folders follow the phone's local time at the file's own
         // mtime (DST-aware), not UTC.
         let tz = local_offset_at(f.mtime);
@@ -776,6 +847,16 @@ pub fn plan(
     }
     out.created_dirs.sort();
     Ok(out)
+}
+
+/// The source root a listed file came from (the longest matching one).
+fn source_root_of(rule: &SortRule, path: &str) -> String {
+    rule.sources
+        .iter()
+        .filter(|s| path.starts_with(&format!("{}/", s.path.trim_end_matches('/'))))
+        .max_by_key(|s| s.path.len())
+        .map(|s| s.path.clone())
+        .unwrap_or_else(|| rule.sources.first().map(|s| s.path.clone()).unwrap_or_default())
 }
 
 // ---------------------------------------------------------------------------
@@ -956,9 +1037,12 @@ pub fn execute(
         created_dirs: Vec::new(),
     };
     write_line(&writer, &JournalLine::Start(header))?;
+    let to_trash = matches!(rule.action, Action::Delete) && p.trash.is_some();
     let (op, conflict) = match &rule.action {
         Action::Move { .. } => (RunOp::Move, rule.conflict),
         Action::Copy { .. } => (RunOp::Copy, rule.conflict),
+        // Into the trash: a move that never replaces anything there.
+        Action::Delete if to_trash => (RunOp::Move, ConflictPolicy::RenameSuffix),
         Action::Delete => (RunOp::Delete, rule.conflict),
     };
     let mut items = Vec::new();
@@ -998,6 +1082,7 @@ pub fn execute(
     }
     let writer2 = Arc::clone(&writer);
     let op_name = match op {
+        RunOp::Move if to_trash => "trash",
         RunOp::Move => "move",
         RunOp::Copy => "copy",
         RunOp::Delete => "delete",
@@ -1247,7 +1332,8 @@ pub struct RunSummary {
     pub failed: usize,
     /// Items an undo already restored or removed.
     pub undone: usize,
-    /// "move", "copy" or "delete" (from the first item), empty when unknown.
+    /// "move", "copy", "trash" or "delete" (from the first item), empty when
+    /// unknown.
     pub op: String,
 }
 
@@ -1329,8 +1415,9 @@ struct DoneRec {
     key: Option<(u64, u64)>,
 }
 
-/// Undo exactly one run.  Moves are restored through `move_node` (cross-volume
-/// safe), copies are deleted only on an exact metadata match, DELETE is refused,
+/// Undo exactly one run.  Moves — and deletes into the trash (op `trash`) —
+/// are restored through `move_node` (cross-volume safe), copies are deleted
+/// only on an exact metadata match, a hard DELETE is refused,
 /// and every successful item records an `Undone` line so a second undo is a
 /// no-op.  Only directories this run created are removed, and only while they
 /// still have the recorded (dev, ino).
@@ -1687,6 +1774,11 @@ impl ArrivalTracker {
         self.candidates.clear();
     }
 
+    /// No file is waiting to settle: the watcher may sleep until the next event.
+    pub fn is_idle(&self) -> bool {
+        self.candidates.is_empty()
+    }
+
     pub fn suppress(&mut self, path: &str) {
         self.suppressed.insert(path.to_string());
     }
@@ -1842,13 +1934,21 @@ impl DestView for DiskDestView {
 /// guard stops the watcher when dropped.
 pub struct RuleWatcher {
     stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Wakes the (otherwise untimed) wait so a stop is immediate.
+    wake: std::sync::mpsc::Sender<WatchMsg>,
     join: Option<std::thread::JoinHandle<()>>,
+}
+
+enum WatchMsg {
+    File(String, Vec<u8>, u64, Option<i64>, Option<fs_types::FileKey>),
+    Wake,
 }
 
 impl Drop for RuleWatcher {
     fn drop(&mut self) {
         self.stop
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.wake.send(WatchMsg::Wake);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -1860,14 +1960,22 @@ pub fn watch_rule(
     rule: SortRule,
     journal: PathBuf,
 ) -> Result<RuleWatcher, FsError> {
+    watch_rule_opts(engine, rule, journal, None)
+}
+
+/// [`watch_rule`] with a trash root: a Delete rule then moves each arrived
+/// file into `trash/<run id>/…` (see [`plan_to_trash`]) instead of removing
+/// it, so History → Undo can restore it.  While no file is settling the
+/// thread blocks without a timeout (no idle wake-ups); the source folders
+/// themselves are watched, not their subfolders.
+pub fn watch_rule_opts(
+    engine: JobEngine,
+    rule: SortRule,
+    journal: PathBuf,
+    trash: Option<PathBuf>,
+) -> Result<RuleWatcher, FsError> {
     let backend = fs_local::LocalBackend::new();
-    let (tx, rx) = std::sync::mpsc::channel::<(
-        String,
-        Vec<u8>,
-        u64,
-        Option<i64>,
-        Option<fs_types::FileKey>,
-    )>();
+    let (tx, rx) = std::sync::mpsc::channel::<WatchMsg>();
     let mut guards: Vec<Box<dyn fs_backend::WatchGuard>> = Vec::new();
     for src in &rule.sources {
         let root = BPath::parse_normalizing(src.path.as_bytes())?;
@@ -1877,7 +1985,7 @@ pub fn watch_rule(
             &root,
             Box::new(move |diff| {
                 for e in diff.added.iter().chain(diff.changed.iter()) {
-                    let _ = tx.send((
+                    let _ = tx.send(WatchMsg::File(
                         dir.clone(),
                         e.name.clone(),
                         e.stat.size,
@@ -1889,7 +1997,6 @@ pub fn watch_rule(
         )?;
         guards.push(guard);
     }
-    drop(tx);
     let already = rule.triggers.on_arrival.clone().unwrap_or(ArrivalCfg {
         quiet_ms: 2000,
         settle_checks: 2,
@@ -1910,8 +2017,16 @@ pub fn watch_rule(
                 std::collections::HashMap::new();
             let skip_identical = matches!(rule.conflict, ConflictPolicy::SkipIfIdentical);
             while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
-                match rx.recv_timeout(Duration::from_millis(150)) {
-                    Ok((dir, name, size, mtime_ns, key)) => {
+                // Idle: sleep until an event (or the stop's wake).  Only a
+                // file that is settling needs the short timed wait.
+                let got = if tracker.is_idle() {
+                    rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(Duration::from_millis(150))
+                };
+                match got {
+                    Ok(WatchMsg::Wake) => continue,
+                    Ok(WatchMsg::File(dir, name, size, mtime_ns, key)) => {
                         let path = format!(
                             "{}/{}",
                             dir.trim_end_matches('/'),
@@ -1985,16 +2100,26 @@ pub fn watch_rule(
                         hidden: name.starts_with('.'),
                         key: meta2.ino_key(),
                     }];
-                    let Ok(p) = plan(&rule, &listing, &DiskDestView, SystemTime::now()) else {
+                    // R19-5: ids come from the journal's one allocator, so
+                    // two rules (or a manual run) sharing a journal never
+                    // reuse an id and undo never crosses rules.
+                    let run_id = allocate_run_id(&journal);
+                    let planned = match (&rule.action, &trash) {
+                        (Action::Delete, Some(t)) => plan_to_trash(
+                            &rule,
+                            &listing,
+                            &DiskDestView,
+                            SystemTime::now(),
+                            &t.join(run_id.to_string()).to_string_lossy(),
+                        ),
+                        _ => plan(&rule, &listing, &DiskDestView, SystemTime::now()),
+                    };
+                    let Ok(p) = planned else {
                         continue;
                     };
                     if p.items.is_empty() {
                         continue;
                     }
-                    // R19-5: ids come from the journal's one allocator, so
-                    // two rules (or a manual run) sharing a journal never
-                    // reuse an id and undo never crosses rules.
-                    let run_id = allocate_run_id(&journal);
                     if execute(&engine, &rule, &p, &journal, run_id).is_ok() {
                         last.insert(
                             path.clone(),
@@ -2010,7 +2135,7 @@ pub fn watch_rule(
             }
         })
         .map_err(|e| FsError::with_message(fs_types::FsErrorKind::Internal, e.to_string()))?;
-    Ok(RuleWatcher { stop, join: Some(join) })
+    Ok(RuleWatcher { stop, wake: tx, join: Some(join) })
 }
 
 type LastIdent = (u64, Option<i64>, Option<(u64, u64)>, Option<[u8; 32]>);

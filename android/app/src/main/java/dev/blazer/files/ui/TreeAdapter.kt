@@ -10,6 +10,7 @@ import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import dev.blazer.files.Format
 import dev.blazer.files.R
+import dev.blazer.files.Thumbnails
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Selection
@@ -38,6 +39,12 @@ class TreeAdapter(
 
     /** Roots rows ask this for their status line (network places: connected…). */
     var rootSubtitle: ((RootItem) -> String?)? = null
+
+    /**
+     * The local file behind a row that may show a thumbnail (an image, video,
+     * audio file or PDF on storage this app reads itself), or null.
+     */
+    var thumbFile: ((Row) -> java.io.File?)? = null
 
     private var rows: List<Row> = emptyList()
     private var checked: Selection = Selection()
@@ -142,6 +149,7 @@ class TreeAdapter(
             )
             holder.icon.setColorFilter(IconTable.TEAL)
         }
+        bindThumb(holder, row, dir, iconPx)
 
         val link = row.linkTarget()
         if (link != null) {
@@ -168,6 +176,33 @@ class TreeAdapter(
             holder.meta.visibility = View.VISIBLE
             holder.meta.text = "partial listing"
         }
+    }
+
+    /**
+     * The type icon stays until the thumbnail is ready; a rebind or recycle
+     * cancels the row's pending request.
+     */
+    private fun bindThumb(holder: VH, row: Row, dir: Boolean, iconPx: Int) {
+        Thumbnails.cancel(holder.icon)
+        holder.icon.scaleType = ImageView.ScaleType.FIT_CENTER
+        if (dir || row.isRootRow) return
+        val mime = row.mimeString()
+        if (!Thumbnails.canThumb(mime)) return
+        val file = thumbFile?.invoke(row) ?: return
+        val size = row.size()
+        val mtimeMs = (row.mtimeNs() ?: 0L) / 1_000_000L
+        val show = { bmp: android.graphics.Bitmap ->
+            holder.icon.clearColorFilter()
+            holder.icon.scaleType = ImageView.ScaleType.CENTER_CROP
+            holder.icon.setImageBitmap(bmp)
+        }
+        Thumbnails.cached(file, size, mtimeMs, iconPx)?.let { show(it); return }
+        Thumbnails.request(holder.icon, file, size, mtimeMs, mime, iconPx, show)
+    }
+
+    override fun onViewRecycled(holder: VH) {
+        Thumbnails.cancel(holder.icon)
+        super.onViewRecycled(holder)
     }
 
     private fun bindCheck(holder: VH, row: Row) {

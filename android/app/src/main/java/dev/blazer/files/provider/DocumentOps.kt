@@ -64,6 +64,8 @@ internal object DocumentOps {
     // virtual documents (a typed open throws for one), advertised rename with
     // the *write* bit and write with the *virtual* bit, and never advertised
     // rename at all.  Anchoring is what stops that kind of shift.
+    /** `Document.FLAG_SUPPORTS_THUMBNAIL` (1). */
+    const val FLAG_SUPPORTS_THUMBNAIL = 0x00000001
     /** `Document.FLAG_SUPPORTS_WRITE` (2). */
     const val FLAG_SUPPORTS_WRITE = 0x00000002
     /** `Document.FLAG_SUPPORTS_DELETE` (4). */
@@ -275,6 +277,14 @@ internal object DocumentOps {
      * [FLAG_SUPPORTS_MOVE_NOT_ADVERTISED] is never set (a "Move to" for another
      * root would fail on use).
      */
+    /**
+     * [FLAG_SUPPORTS_THUMBNAIL] for a local file the thumbnail cache can draw
+     * (image, video, audio cover, PDF); 0 for everything else, including any
+     * root-daemon or network document.
+     */
+    fun thumbnailFlag(kind: DocIds.Kind, mime: String): Int =
+        if (kind == DocIds.Kind.LOCAL && dev.blazer.files.logic.ThumbRules.typeOf(mime) != null) FLAG_SUPPORTS_THUMBNAIL else 0
+
     fun documentFlags(
         kind: DocIds.Kind,
         isDirectory: Boolean,

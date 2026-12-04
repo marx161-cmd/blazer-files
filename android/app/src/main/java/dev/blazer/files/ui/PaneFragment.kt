@@ -273,6 +273,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         adapter = TreeAdapter(prefs, this)
         adapter.rowEnabled = { row -> pickHandler?.enabled(row) ?: true }
         adapter.rootSubtitle = { root -> rootSubtitle(root) }
+        // Thumbnails for files this app reads itself (not places, archives or
+        // root-daemon folders); a name that is not UTF-8 has no java.io path.
+        adapter.thumbFile = { row ->
+            if (row.isSearchRow || kindOfSelection(row) != Core.KIND_LOCAL) null
+            else row.pathBytes.display.takeIf { it.toByteArray(Charsets.UTF_8).contentEquals(row.pathBytes.bytes) }
+                ?.let { java.io.File(it) }
+        }
         list.layoutManager = LinearLayoutManager(requireContext())
         list.adapter = adapter
         list.setHasFixedSize(false)

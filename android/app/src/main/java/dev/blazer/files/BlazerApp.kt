@@ -9,6 +9,7 @@ class BlazerApp : Application() {
     override fun onCreate() {
         super.onCreate()
         BlazerActivity.applyNightMode(Prefs.of(this).theme)
+        Thumbnails.trimSoon(this)
         Log.i("blazer", "core ABI ${runCatching { Core.abiVersion }.getOrDefault(-1)}")
     }
 }

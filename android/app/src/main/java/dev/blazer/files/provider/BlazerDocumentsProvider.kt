@@ -1,7 +1,9 @@
 package dev.blazer.files.provider
 
+import android.content.res.AssetFileDescriptor
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.Point
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract.Document
@@ -12,6 +14,8 @@ import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceStore
+import dev.blazer.files.logic.ThumbRules
+import dev.blazer.files.Thumbnails
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -404,6 +408,32 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             )
         if (record.isDir) throw FileNotFoundException("not a file: ${DocIds.encode(doc)}")
         return ProviderIo.open(location, mode)
+    }
+
+    /**
+     * A thumbnail of a local image, video, audio file (its cover) or PDF (first
+     * page), from the app's shared thumbnail cache ([Thumbnails]); rows that
+     * have one advertise `Document.FLAG_SUPPORTS_THUMBNAIL`.  Root-daemon,
+     * network and synthetic documents have none.
+     */
+    override fun openDocumentThumbnail(
+        documentId: String,
+        sizeHint: Point?,
+        signal: CancellationSignal?,
+    ): AssetFileDescriptor {
+        val doc = published(documentId)
+        if (kindOf(doc) != DocIds.Kind.LOCAL) throw FileNotFoundException("no thumbnail: $documentId")
+        val file = fileFor(doc)
+        if (!file.isFile) throw FileNotFoundException("no thumbnail: $documentId")
+        val px = sizeHint?.let { maxOf(it.x, it.y) } ?: ThumbRules.SMALL
+        val context = context ?: throw FileNotFoundException("provider not attached")
+        val thumb = try {
+            Thumbnails.diskThumb(context, file, mimeOf(file), px, signal)
+        } catch (e: android.os.OperationCanceledException) {
+            null
+        } ?: throw FileNotFoundException("no thumbnail: $documentId")
+        val fd = ParcelFileDescriptor.open(thumb, ParcelFileDescriptor.MODE_READ_ONLY)
+        return AssetFileDescriptor(fd, 0, AssetFileDescriptor.UNKNOWN_LENGTH)
     }
 
     /**
@@ -1126,7 +1156,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
                     netWrites = netWrites,
                 ),
                 netWrites = netWrites,
-            ),
+            ) or DocumentOps.thumbnailFlag(kind, mime),
         )
         for (value in values) row.add(value)
     }

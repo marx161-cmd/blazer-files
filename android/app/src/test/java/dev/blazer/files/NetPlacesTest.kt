@@ -492,4 +492,33 @@ class NetPlacesTest {
     } catch (e: IllegalArgumentException) {
         e
     }
+
+    // ---- share discovery
+
+    @Test
+    fun discoverySpecUsesTheSameParseAsASavedPlace() {
+        assertEquals("smb://blazer@100.108.8.60:445", NetPlaces.discoverySpec("blazer@100.108.8.60", null).getOrThrow())
+        assertEquals("smb://WG\\alice@nas:4450", NetPlaces.discoverySpec("alice@nas:4450", "WG").getOrThrow())
+        assertTrue(NetPlaces.discoverySpec("", null).isFailure)
+        assertTrue(NetPlaces.discoverySpec("WG\\alice@nas", "WG").isFailure)
+    }
+
+    @Test
+    fun foundSharesKeepServerOrderAndDropNamesAPlaceCannotHold() {
+        val found = NetPlaces.sharesFromJson(
+            """[{"name":"comrade","remark":""},{"name":"DDRXT4","remark":"disk"},{"name":"a|b","remark":""},{"name":"","remark":"x"}]"""
+        )
+        assertEquals(listOf("comrade", "DDRXT4"), found.map { it.name })
+        assertEquals("DDRXT4 — disk", found[1].row)
+        assertEquals("comrade", found[0].row)
+        assertTrue(NetPlaces.sharesFromJson("[]").isEmpty())
+    }
+
+    @Test
+    fun pickingAShareKeepsAFolderTypedUnderTheSameShare() {
+        assertEquals("DDRXT4", NetPlaces.startWithShare("", "DDRXT4"))
+        assertEquals("DDRXT4/music", NetPlaces.startWithShare("ddrxt4/music", "DDRXT4"))
+        assertEquals("pixel", NetPlaces.startWithShare("DDRXT4/music", "pixel"))
+        assertEquals("pixel", NetPlaces.startWithShare("/pixel/", "pixel"))
+    }
 }

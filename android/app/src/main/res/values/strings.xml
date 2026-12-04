@@ -157,6 +157,11 @@
     <string name="net_place_label">Name</string>
     <string name="net_place_start">Start folder</string>
     <string name="net_place_share">Share and folder (share[/path])</string>
+    <string name="net_find_shares">Find shares</string>
+    <string name="net_finding_shares">Looking for shares…</string>
+    <string name="net_shares_title">Shares on %1$s</string>
+    <string name="net_shares_none">The server lists no disk shares. Type the share name.</string>
+    <string name="net_shares_failed">Could not list shares: %1$s</string>
     <string name="net_place_adding">Adding the place…</string>
     <string name="net_host_key_title">Host key</string>
     <string name="net_host_key_accept">Accept this key</string>

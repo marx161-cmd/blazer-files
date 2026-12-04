@@ -29,6 +29,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.Toolbar
 import dev.blazer.files.Core
+import dev.blazer.files.NativeBridge
 import dev.blazer.files.Format
 import dev.blazer.files.R
 import dev.blazer.files.logic.Answers
@@ -1223,9 +1224,12 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             // (`parseNewPlace` reads an empty SFTP folder as `/`).
             existing?.let { setText(it.relativePath) }
         }
+        // SMB only: list the server's disk shares to pick from (our own NDR32
+        // srvsvc client).  Typing the share by hand keeps working.
+        val findShares = Button(this).apply { text = getString(R.string.net_find_shares) }
         box.addView(TextView(this).apply { text = getString(R.string.net_place_protocol) })
         box.addView(protoSpinner)
-        for (view in listOf<View>(label, address, domain, password, start)) box.addView(view)
+        for (view in listOf<View>(label, address, domain, password, start, findShares)) box.addView(view)
 
         val dialog = AlertDialog.Builder(this)
             .setTitle(if (existing == null) R.string.net_add_place else R.string.net_place_edit)
@@ -1247,6 +1251,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 domain.setText("")
             }
             domain.visibility = if (smb) View.VISIBLE else View.GONE
+            findShares.visibility = if (smb) View.VISIBLE else View.GONE
             start.hint = getString(if (smb) R.string.net_place_share else R.string.net_place_start)
             if (proto != lastProto) {
                 // A port that was only the old protocol's default follows the
@@ -1269,6 +1274,53 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             override fun onNothingSelected(parent: AdapterView<*>?) = syncFields()
         }
         syncFields()
+
+        findShares.setOnClickListener {
+            val spec = NetPlaces.discoverySpec(address.text.toString(), domain.text.toString())
+                .getOrElse { e ->
+                    val target = if ((e as? PlaceError)?.field == PlaceField.DOMAIN) domain else address
+                    target.error = e.message ?: getString(R.string.error_generic)
+                    return@setOnClickListener
+                }
+            // The typed password, else (editing) the stored one; used for this
+            // one login and never kept anywhere else.
+            val secret = password.text?.toString()?.takeIf { it.isNotEmpty() }
+                ?: existing?.let { PlaceStore.secret(this, it.id) }
+            if (secret.isNullOrEmpty()) {
+                password.error = getString(R.string.net_place_password)
+                return@setOnClickListener
+            }
+            val host = spec.substringAfterLast('@').substringBeforeLast(':')
+            findShares.isEnabled = false
+            findShares.text = getString(R.string.net_finding_shares)
+            Core.net {
+                val bytes = NativeBridge.nativeSmbShares(
+                    spec.toByteArray(Charsets.UTF_8),
+                    secret.toByteArray(Charsets.UTF_8),
+                )
+                val error = if (bytes == null) Core.lastError() else null
+                val found = bytes?.let {
+                    runCatching { NetPlaces.sharesFromJson(String(it, Charsets.UTF_8)) }.getOrNull()
+                }
+                Core.main {
+                    findShares.isEnabled = true
+                    findShares.text = getString(R.string.net_find_shares)
+                    if (!dialog.isShowing || isFinishing) return@main
+                    when {
+                        found == null -> toast(getString(R.string.net_shares_failed, error ?: "bad answer"))
+                        found.isEmpty() -> toast(getString(R.string.net_shares_none))
+                        else -> AlertDialog.Builder(this)
+                            .setTitle(getString(R.string.net_shares_title, host))
+                            .setItems(found.map { it.row }.toTypedArray()) { _, which ->
+                                start.setText(NetPlaces.startWithShare(start.text.toString(), found[which].name))
+                                start.error = null
+                            }
+                            .setNegativeButton(R.string.action_cancel, null)
+                            .show()
+                    }
+                }
+            }
+        }
 
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {

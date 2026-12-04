@@ -986,3 +986,19 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortUndo(
         to_jbytes(&env, blazer_sort_undo(ctx as *mut Ctx, journal.as_ptr(), journal.len(), run_id as u64))
     })
 }
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSmbShares(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    spec: jbyteArray,
+    secret: jbyteArray,
+) -> jbyteArray {
+    jguard(std::ptr::null_mut(), || {
+        let Some(spec) = read_byte_array(&env, spec) else {
+            return glue_error(std::ptr::null_mut(), "could not read the address");
+        };
+        let secret = read_byte_array(&env, secret).unwrap_or_default();
+        to_jbytes(&env, blazer_smb_shares(spec.as_ptr(), spec.len(), secret.as_ptr(), secret.len()))
+    })
+}

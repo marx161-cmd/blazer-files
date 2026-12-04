@@ -42,6 +42,13 @@ object NativeBridge {
     external fun nativeNetHostKeyReplace(ctx: Long, id: Int, fingerprint: ByteArray): Int
     external fun nativeNetDisconnect(ctx: Long, id: Int): Int
 
+    /**
+     * The disk shares of the SMB server in [spec] (`smb://[domain\\]user@host:port`),
+     * as JSON `[{"name":…,"remark":…}]`, logging in once with [secret]; null on
+     * error ([nativeLastError]).  Blocking network call: off the main thread.
+     */
+    external fun nativeSmbShares(spec: ByteArray, secret: ByteArray?): ByteArray?
+
     // listings
     external fun nativeList(
         ctx: Long,

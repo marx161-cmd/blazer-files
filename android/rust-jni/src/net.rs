@@ -521,8 +521,79 @@ pub fn decode_net_location(bytes: &[u8]) -> Result<fs_types::Location, FsError> 
     ))
 }
 
+/// The login name for an SMB spec: NTLM reads `DOMAIN\user`.
+fn smb_login(user: &str, domain: &Option<String>) -> String {
+    match domain {
+        Some(d) if !d.trim().is_empty() => format!("{}\\{}", d.trim(), user),
+        _ => user.to_string(),
+    }
+}
+
+/// The disk shares of a server as JSON `[{"name":…,"remark":…}]`, in the
+/// server's order.  Printers, IPC and administrative (`$`) shares are left
+/// out: a place can only point at a disk share.
+pub fn shares_json(shares: &[fs_net::srvsvc::ShareInfo]) -> serde_json::Value {
+    serde_json::Value::Array(
+        shares
+            .iter()
+            .filter(|s| s.is_disk() && !s.name.is_empty())
+            .map(|s| serde_json::json!({ "name": s.name, "remark": s.remark }))
+            .collect(),
+    )
+}
+
+/// List the disk shares of the server in an `smb://[domain\]user@host:port`
+/// spec, logging in with `secret`.  Blocking (network): off the main thread.
+/// The secret is used for this one login only and never stored or logged.
+pub fn smb_shares(spec: &str, secret: &str) -> Result<serde_json::Value, FsError> {
+    let root = parse_net_spec(spec)?;
+    let RootSpec::Smb { host, port, user, domain } = root else {
+        return Err(FsError::with_message(
+            FsErrorKind::InvalidName,
+            "share discovery needs an smb:// address",
+        ));
+    };
+    if secret.is_empty() {
+        return Err(FsError::with_message(
+            FsErrorKind::AuthFailed,
+            "type the password first",
+        ));
+    }
+    let shares = fs_net::srvsvc::list_shares(
+        &host,
+        port,
+        &smb_login(&user, &domain),
+        secret,
+        NET_CONNECT_TIMEOUT,
+        std::time::Duration::from_secs(15),
+    )?;
+    Ok(shares_json(&shares))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn share_discovery_keeps_only_disk_shares_in_server_order() {
+        use fs_net::srvsvc::ShareInfo;
+        let si = |n: &str, t: u32, r: &str| ShareInfo { name: n.into(), share_type: t, remark: r.into() };
+        let v = shares_json(&[
+            si("comrade", 0, ""),
+            si("IPC$", 0x8000_0003, "IPC"),
+            si("DDRXT4", 0, "disk"),
+            si("laser", 1, "printer"),
+            si("C$", 0x8000_0000, "admin"),
+        ]);
+        assert_eq!(v.to_string(), r#"[{"name":"comrade","remark":""},{"name":"DDRXT4","remark":"disk"}]"#);
+    }
+
+    #[test]
+    fn share_discovery_refuses_sftp_and_a_missing_password_before_the_network() {
+        assert!(smb_shares("sftp://u@h:22", "pw").is_err());
+        let e = smb_shares("smb://u@192.0.2.1:445", "").unwrap_err();
+        assert_eq!(e.kind, FsErrorKind::AuthFailed);
+        assert_eq!(smb_login("u", &Some("WG".into())), "WG\\u");
+        assert_eq!(smb_login("u", &Some(" ".into())), "u");
+    }
     use super::*;
 
     #[test]

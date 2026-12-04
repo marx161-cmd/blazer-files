@@ -396,4 +396,41 @@ object NetPlaces {
         Proto.SFTP -> "SFTP"
         Proto.SMB -> "SMB"
     }
+
+    // ------------------------------------------------------------------
+    // SMB share discovery ("Find shares" in the place dialog)
+
+    /**
+     * The `smb://` spec to list shares with, from the dialog's address and
+     * domain: the same parse a saved place goes through (a placeholder share
+     * stands in for the start folder, which discovery does not need).
+     */
+    fun discoverySpec(address: String, domain: String?): Result<String> =
+        parseNewPlace("", address, "x", FIRST_ADDED_ID, Proto.SMB, domain).map { it.spec() }
+
+    /** One disk share from the bridge's `[{"name":…,"remark":…}]` answer. */
+    data class FoundShare(val name: String, val remark: String) {
+        /** The list row: the name, and the server's remark when it has one. */
+        val row: String get() = if (remark.isBlank()) name else "$name — $remark"
+    }
+
+    fun sharesFromJson(text: String): List<FoundShare> =
+        MiniJson.arr(MiniJson.parse(text)).mapNotNull { v ->
+            val o = MiniJson.obj(v)
+            val name = MiniJson.str(o["name"])
+            // A name the store line or the share path cannot hold is left out.
+            if (name.isEmpty() || name.contains('/') || name.contains('|')) null
+            else FoundShare(name, MiniJson.str(o["remark"]))
+        }
+
+    /**
+     * The start-folder text after picking [share]: a folder already typed
+     * under the same share stays (`DDRXT4/music` keeps `music`), any other
+     * text is replaced.
+     */
+    fun startWithShare(current: String, share: String): String {
+        val cur = current.trim().trim('/')
+        val (curShare, rest) = cur.substringBefore('/') to cur.substringAfter('/', "")
+        return if (curShare.equals(share, ignoreCase = true) && rest.isNotEmpty()) "$share/$rest" else share
+    }
 }

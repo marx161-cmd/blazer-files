@@ -1630,3 +1630,25 @@ pub extern "C" fn blazer_sort_undo(
         )
     })
 }
+
+/// The disk shares of an SMB server (JSON array of `{name, remark}`), found
+/// through our NDR32 srvsvc client.  `spec` is `smb://[domain\]user@host:port`,
+/// `secret` the password for this one login.  Blocking: off the main thread.
+#[no_mangle]
+pub extern "C" fn blazer_smb_shares(
+    spec: *const u8,
+    spec_len: usize,
+    secret: *const u8,
+    secret_len: usize,
+) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        let (Ok(spec), Ok(secret)) = (
+            std::str::from_utf8(bytes_in(spec, spec_len)),
+            std::str::from_utf8(bytes_in(secret, secret_len)),
+        ) else {
+            return blob_msg(FsErrorKind::InvalidName.code(), "the address is not UTF-8");
+        };
+        json_blob(crate::net::smb_shares(spec, secret))
+    })
+}

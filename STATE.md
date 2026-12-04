@@ -4,8 +4,8 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-04 12:30 by Claude Code (step 6: Immich, branch
-`step6-immich`). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
+Last updated: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
+token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
 that: 2026-12-03 23:59 by Claude Code (fix round + partial phone
@@ -23,6 +23,74 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Step 6b — photo grid, Immich session token, archive (2026-12-04 afternoon, branch `step6-immich`)
+
+Owner decisions (2026-12-04, do not reopen): no delete in Immich at all (not even remove-from-album);
+reuse the key of the owner's Immich apps; smart search on (Immich ML started on comrade); every image
+pick from other apps goes through Blazer; an `Archive` folder in the Immich place.
+
+- **Auth = the Immich app's session token** (`app.alextran.immich`, `immich.sqlite` table `store_entity`
+  id 11). Neither app holds an API key: ImmichCloudMedia (`codes.dreaming.cloudmedia`, prefs
+  `immich_cloud_media.xml` `access_token`) holds another session token. Both answer 401 to `x-api-key`
+  and 200 to `x-immich-user-token` / Bearer. fs-net now settles the mode itself (`api.rs`): a 401 with
+  `x-api-key` is retried once with `x-immich-user-token` and the answer is kept for the client; an
+  upload settles first via `/users/me`. Copied once (as root, through adb, value never printed) into
+  `blazer_secrets.xml` `place_101`. **A session token dies when that app logs out** — then put a key back
+  in the place dialog (label now "API key or session token"). The vault-stream key still works too.
+  No "reuse key" button (it would need root inside the app; not worth it).
+- **Archive**: `/Archive/<yyyy>/<mm>` (buckets + metadata search with `visibility=archive`, 69,943 assets
+  on the server), read only (no uploads). Timeline still hides archived assets. Not offered in the photo
+  grid on purpose.
+- **Search** = up to 100 file-name matches first, then smart (CLIP) results (200), each asset once; the
+  file-name-only fallback stays for a server whose ML is down. Phone: "dog on a beach" → dogs.
+- **Immich folders keep the server's order in the provider** (new sort key 4 = `SortKey::Listed`,
+  fs-query): newest first in Timeline/albums, relevance in Search (was by name). Pane listings unchanged.
+- **Photo grid** `picker/PhotoPickActivity` (system name `com.android.documentsui.picker.PhotoPickActivity`):
+  tabs Phone (MediaStore, newest added first, month headers, 5000 max) / Timeline (month by month as you
+  scroll) / Albums (filter box, then the album) / Search; 3 columns, MediaStore thumbnails for the phone,
+  the server's small WebP for Immich (via our provider's `openDocumentThumbnail`), long-press = large
+  preview with Pick/Select; single tap returns, multi select with `EXTRA_ALLOW_MULTIPLE` or
+  `PICK_IMAGES_MAX`; "Files…" hands the request to the file picker (`EXTRA_NO_GRID`). Results = our
+  provider's document URIs (`sd:`… for phone files, `net101:`… for Immich, streamed), read grant (+
+  persistable for OPEN_DOCUMENT), data + ClipData. Rules in `logic/PhotoPickRules.kt` (unit-tested).
+- **Routing** (checked on the phone with `cmd package query-activities`):
+  - (a) `GET_CONTENT` image/video → `TrampolineActivity` (120) now forwards to the grid (stock forwarded
+    to MediaProvider's photo picker); `OPEN_DOCUMENT` image/video → `PickActivity` redirects to the grid
+    before building its UI. **Live.**
+  - (c) `ACTION_PICK` image/video (and `vnd.android.cursor.dir/image|video`): no system handler on this
+    ROM; all ~21 matches are at 0 → the chooser lists "Files" (= Blazer) next to MiXplorer etc. **Live via
+    the chooser**; "Always" makes it direct (owner's one tap; not set by me).
+  - (b) `MediaStore.ACTION_PICK_IMAGES` (Chromium/Cromite file inputs, androidx `PickVisualMedia`):
+    MediaProvider `PhotoPickerActivity` priority 100. Our filter asks 110 but is **capped to 0** while
+    Blazer is only a `/data` update of a `/system` copy without that activity (`ComponentResolver`).
+    **Not yet**; it switches when Blazer is promoted into the ROM — queued in
+    `~/homelab/crDroid/HANDOFF_OTA_2026-12-04.md` step 1 and `70-crdroid-rom.md`. Nothing in MediaProvider
+    was touched. (Faster but not done: refresh the `blazer_documentsui` APatch overlay with this APK +
+    reboot — owner's call.)
+- **Phone test (hidden display, 14:40-14:50, throwaway probe `dev.blazer.photoprobe`, source in the
+  session scratchpad only)**: GET_CONTENT image/* → grid → phone photo, 3,661,032 B read, md5 = the file
+  on disk; OPEN_DOCUMENT multi → Timeline → 2 Immich photos read byte-exact (md5 = server original),
+  persistable grants taken; Search "dog on a beach" → smart hits; Albums filter "blazer" → blazer-test →
+  pick read byte-exact; ACTION_PICK → chooser → Files → grid; PICK_IMAGES max 3 (explicit component):
+  4th selection refused ("Up to 3"), 3 URIs read; Firefox `<input type=file accept=image/* multiple>` →
+  grid → 2 files with right names/sizes; Cromite → still the system photo picker (path b). Provider as
+  root: Albums 428, Archive years, Search 200 rows with the session token.
+- Not run on the phone: the sorted-order build's grid look (listing order checked through the provider
+  after install), video tiles, the long-press preview, "Files…" hand-over, away from the tailnet in the
+  grid (shows the provider's "did not answer" text by design).
+- **Installed 2026-12-04 14:58:32**: `0.2-system` vc 3600, md5 `bdf9aed48c55ff6d07845cd5f88db089`,
+  22,295,265 B, built from `5d9b8f8`; copy `~/tmp_flash/blazer-files/blazer-0.2-system-5d9b8f8-bdf9aed4.apk`
+  (14:38 build `b98f413` md5 `66690819…` there too). Way back: `blazer-0.2-system-10eea0a-b2220529.apk`
+  (step 6, 12:22) with `BLAZER_SYSAPP_INSTALL_OK=1 adb install -r -t -d`; that build sends the secret
+  only as `x-api-key`, so put the vault-stream key back in the place dialog first. After the install:
+  provider order = server order (Timeline/2026/12 newest first; Search = the server's smart order) and a
+  grid pick from Timeline read byte-exact. Probe uninstalled, secret copies removed from phone and comrade.
+- Tests: rust workspace **426** (+3 auth, +1 live archive (skipped without env), +1 listed sort), rust-jni
+  **72**, gradle **312 per flavour** (+7 `PhotoPickRulesTest`; 1 skipped each), lint 0 errors. Live:
+  `BLAZER_IMMICH_LIVE=1 IMMICH_SECRET_FILE=<file> cargo test -p fs-net --test immich_live --
+  --test-threads=1` → 5/5 with the session token and with the vault-stream key (`BLAZER_IMMICH_SMART=1`
+  also asserts smart hits).
 
 ## Step 6 — Immich (2026-12-04, branch `step6-immich` from `main` 972b939, not merged, not pushed)
 
@@ -94,9 +162,8 @@ fourth place type next to SFTP/SMB. Core: `rust/crates/fs-net/src/immich/`
   same `copy_native` path ran in the live test); People/Timeline months on the
   phone (live tests on comrade); away-from-tailnet (unit test: ~instant
   Timeout on a closed port).
-- Server facts found: smart search fails ("Failed to search smart") because
-  Immich's ML URL is `http://100.108.8.60:3014` and nothing listens there
-  (`immich-ml-baremetal.service` on comrade is disabled) — owner decision.
+- Server facts found: smart search needs Immich's ML at `http://100.108.8.60:3014`
+  (`immich-ml-baremetal.service` on comrade; started 2026-12-04, works since step 6b).
   Months: `timeline/buckets` without a visibility filter counts archived
   assets (2026-04: 5568 vs 651 on the timeline).
 - Test data on the server: album `blazer-test` (made by the live test) with
@@ -124,22 +191,10 @@ fourth place type next to SFTP/SMB. Core: `rust/crates/fs-net/src/immich/`
   now starts scrcpy with `--no-vd-system-decorations`, the app launches fine
   without decorations, and a stop with it left `logcat -b crash` empty.
 
-**Open questions for the owner (step 6):**
-1. Delete in Immich: off on purpose (backend refuses). Want "remove from
-   album" (no asset delete) and/or a real delete to Immich's trash later?
-2. A dedicated API key: the vault-stream key in the app cannot create keys;
-   make a "blazer-files" key in the Immich UI (asset read/upload/download,
-   album read/create, albumAsset.create, person.read, timeline.read) and swap
-   it in via the place's edit dialog?
-3. Smart search needs Immich's ML (`100.108.8.60:3014`, the disabled
-   `immich-ml-baremetal.service` on comrade). Start it, or keep the file-name
-   fallback?
-4. Image picks: should `GET_CONTENT image/*` keep going to the Immich photo
-   picker (`codes.dreaming.cloudmedia`), or through Blazer's picker, which now
-   offers the Immich root (read-only for other apps)?
-5. Archived assets are hidden in Timeline (as in Immich). Add an
-   `Archive` folder?
-6. Merge `step6-immich` into `main`?
+**Open questions for the owner (step 6/6b):**
+1. Merge `step6-immich` into `main`?
+2. PICK_IMAGES: wait for the OTA promotion, or refresh the APatch overlay now (needs a reboot)?
+3. ACTION_PICK: tap "Always" for Files once in the chooser (or keep choosing)?
 
 ## Step 5b — volume trash (2026-12-04 11:20, branch `step5`; `main` = bb70e39)
 

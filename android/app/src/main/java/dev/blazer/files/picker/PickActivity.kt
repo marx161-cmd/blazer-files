@@ -15,6 +15,7 @@ import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.host.HostSource
 import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.PhotoPickRules
 import dev.blazer.files.logic.PathRules
 import dev.blazer.files.logic.Place
 import dev.blazer.files.provider.DocIds
@@ -72,6 +73,27 @@ open class PickActivity : PaneActivity() {
         NetSession.load(this)
         publishPlaceRoots()
         super.onCreate(savedInstanceState)
+    }
+
+    /**
+     * `OPEN_DOCUMENT` (or a `GET_CONTENT` that came straight here) for images
+     * or videos only: the photo grid answers it (owner decision 2026-12-04).
+     * The grid's own "Files…" button comes back with [PhotoPickRules.EXTRA_NO_GRID].
+     */
+    override fun redirectBeforeUi(): Boolean {
+        val i = intent ?: return false
+        if (i.action != Intent.ACTION_OPEN_DOCUMENT && i.action != Intent.ACTION_GET_CONTENT) return false
+        if (!PhotoPickRules.wantsGrid(
+                i.action, i.type, i.getStringArrayExtra(Intent.EXTRA_MIME_TYPES),
+                i.getBooleanExtra(PhotoPickRules.EXTRA_NO_GRID, false),
+            )
+        ) return false
+        val forwarded = Intent(i)
+        forwarded.setClass(applicationContext, photoGridClass())
+        forwarded.addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT)
+        startActivity(forwarded)
+        finish()
+        return true
     }
 
     private fun publishPlaceRoots() {

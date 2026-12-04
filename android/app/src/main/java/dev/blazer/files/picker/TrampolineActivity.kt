@@ -16,17 +16,18 @@
 package dev.blazer.files.picker
 
 import android.content.Intent
-import android.content.Intent.ACTION_GET_CONTENT
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
+import dev.blazer.files.logic.PhotoPickRules
 
 /**
- * DocumentsUI PickActivity currently defers picking of media mime types to the Photopicker. This
- * activity trampolines the intent to either Photopicker or to the PickActivity depending on whether
- * there are non-media mime types to handle.
+ * The `GET_CONTENT` entry (priority 120).  Stock sends image/video requests on
+ * to the system photo picker; here they go to Blazer's own photo grid
+ * ([PhotoPickActivity], owner decision 2026-12-04) and everything else to the
+ * file picker.
  *
- * Lifted from crDroid's `com.android.documentsui.picker.TrampolineActivity` (Apache-2.0) with only
- * the package and the nested class references changed.
+ * Started from crDroid's `com.android.documentsui.picker.TrampolineActivity`
+ * (Apache-2.0); the photo-picker forwarding was replaced.
  */
 open class TrampolineActivity : AppCompatActivity() {
     companion object {
@@ -43,25 +44,25 @@ open class TrampolineActivity : AppCompatActivity() {
             addFlags(Intent.FLAG_ACTIVITY_PREVIOUS_IS_TOP)
         }
 
-        // In the event there is no photopicker returned, just refer to DocumentsUI.
-        val photopickerComponentName =
-            getPhotopickerGetContentComponentNameForType(packageManager, intent?.type)
-        if (photopickerComponentName == null) {
-            forwardIntentToDocumentsUI()
+        val i = intent
+        if (i != null && PhotoPickRules.wantsGrid(
+                i.action, i.type, i.getStringArrayExtra(Intent.EXTRA_MIME_TYPES),
+                i.getBooleanExtra(PhotoPickRules.EXTRA_NO_GRID, false),
+            )
+        ) {
+            forwardTo(photoGridClass())
             return
         }
+        forwardIntentToDocumentsUI()
+    }
 
-        // The Photopicker has an entry point to take them back to DocumentsUI. In the event the
-        // user originated from Photopicker, we don't want to send them back.
-        val referredFromPhotopicker = referrer?.host == photopickerComponentName.packageName
-        if (referredFromPhotopicker || !shouldForwardIntentToPhotopicker(intent)) {
-            forwardIntentToDocumentsUI()
+    private fun forwardTo(target: Class<*>) {
+        val forwarded = intent ?: run {
+            finish()
             return
         }
-
-        // Forward intent to Photopicker.
-        intent?.setComponent(photopickerComponentName)
-        startActivity(intent)
+        forwarded.setClass(applicationContext, target)
+        startActivity(forwarded)
         finish()
     }
 
@@ -81,37 +82,7 @@ open class TrampolineActivity : AppCompatActivity() {
     }
 }
 
-private fun shouldForwardIntentToPhotopicker(intent: Intent?): Boolean {
-    if (intent == null) return false
-    // Photopicker can only handle `ACTION_GET_CONTENT` intents.
-    if (intent.action != ACTION_GET_CONTENT) {
-        return false
-    }
-
-    // Photopicker only handles media mime types (i.e. image/* or video/*), however, it also handles
-    // requests that have type */* with EXTRA_MIME_TYPES that are media mime types.
-    val intentTypeIsMedia = isMediaMimeType(intent.type)
-    if (!intentTypeIsMedia && intent.type != "*/*") {
-        return false
-    }
-
-    val extraMimeTypes = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)
-
-    // In the event there were no `EXTRA_MIME_TYPES` this should exclusively be handled by
-    // DocumentsUI and not Photopicker.
-    if (intent.type == "*/*" && extraMimeTypes == null) {
-        return false
-    }
-
-    if (extraMimeTypes == null) {
-        return intentTypeIsMedia
-    }
-
-    return extraMimeTypes.isNotEmpty() && extraMimeTypes.none { !isMediaMimeType(it) }
-}
-
-private fun isMediaMimeType(mimeType: String?): Boolean {
-    return mimeType?.let { type ->
-        type.startsWith("image/") || type.startsWith("video/")
-    } == true
-}
+/** The `system` flavor's stable class name when present, else the plain one. */
+internal fun photoGridClass(): Class<*> =
+    runCatching { Class.forName("com.android.documentsui.picker.PhotoPickActivity") }.getOrNull()
+        ?: PhotoPickActivity::class.java

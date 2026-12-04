@@ -9,7 +9,8 @@ package dev.blazer.files.logic
  * /Albums/                 a new folder here is a new album
  * /Albums/<album>/         uploads go here and into the album
  * /People/<name>/          read only
- * /Search/<query>/         smart search results, read only
+ * /Search/<query>/         file-name matches, then smart search results, read only
+ * /Archive/<yyyy>/<mm>/    archived assets (hidden from Timeline), read only
  * ```
  *
  * Nothing on the server is ever deleted, renamed, moved or changed from this
@@ -21,6 +22,7 @@ object ImmichRules {
     const val TIMELINE = "/Timeline"
     const val ALBUMS = "/Albums"
     const val SEARCH = "/Search"
+    const val ARCHIVE = "/Archive"
 
     /** Longest query kept as a folder name. */
     private const val MAX_QUERY = 120

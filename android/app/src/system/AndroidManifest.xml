@@ -56,8 +56,9 @@
             </intent-filter>
         </activity>
 
-        <!-- A: GET_CONTENT trampoline, priority 120, so image/video keep going
-             to the photo picker (study 04 §5). -->
+        <!-- A: GET_CONTENT trampoline, priority 120 (above MediaProvider's
+             PhotoPickerGetContentActivity, 105): image/video go to the photo
+             grid H, everything else to B. -->
         <activity
             android:name="com.android.documentsui.picker.TrampolineActivity"
             android:exported="true"
@@ -68,6 +69,40 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.OPENABLE" />
                 <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- H: the photo grid (owner decision 2026-12-04): image/video picks go
+             here instead of the system photo picker.  GET_CONTENT reaches it
+             through A, OPEN_DOCUMENT through B.  PICK_IMAGES asks for priority
+             110 (MediaProvider's PhotoPickerActivity has 100); while this
+             build is only a /data update of a /system copy without this
+             activity the framework caps it to 0, so it wins only once the ROM
+             carries it (queued for the OTA).  ACTION_PICK of images/videos has
+             no system handler: every match is at 0 and the chooser offers
+             this one too. -->
+        <activity
+            android:name="com.android.documentsui.picker.PhotoPickActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="true"
+            android:excludeFromRecents="true">
+            <intent-filter android:priority="110">
+                <action android:name="android.provider.action.PICK_IMAGES" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+            <intent-filter android:priority="110">
+                <action android:name="android.provider.action.PICK_IMAGES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.PICK" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="vnd.android.cursor.dir/image" />
+                <data android:mimeType="vnd.android.cursor.dir/video" />
             </intent-filter>
         </activity>
 

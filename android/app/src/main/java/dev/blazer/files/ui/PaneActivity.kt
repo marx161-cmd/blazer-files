@@ -93,8 +93,21 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     // ------------------------------------------------------------------
 
+    /**
+     * A picker that hands its request to another screen (the photo grid)
+     * returns true: nothing is built and the activity finishes at once.
+     */
+    protected open fun redirectBeforeUi(): Boolean = false
+
+    /** Set when [redirectBeforeUi] handed the request on: no UI, no teardown. */
+    private var redirected = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (redirectBeforeUi()) {
+            redirected = true
+            return
+        }
         setContentView(R.layout.activity_pane)
         applyEdgeToEdge(findViewById(R.id.root))
 
@@ -222,6 +235,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     }
 
     override fun onDestroy() {
+        if (redirected) {
+            // Nothing was built (and the pane's open questions are not ours).
+            super.onDestroy()
+            return
+        }
         if (isFinishing) {
             // Leaving the app for good: end every open question so no worker
             // stays parked (review R1).

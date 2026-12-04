@@ -1284,6 +1284,43 @@ pub enum JournalLine {
     },
 }
 
+/// Files an undo put back, as `src path -> (size, mtime_ns)` at the time of
+/// the run.  An on-arrival rule must not sort such a file again (undo would
+/// otherwise be undone at once by the watcher) while it is unchanged; once
+/// its size or mtime changes it is an ordinary file again.
+pub fn undone_files(journal: &Path) -> HashMap<String, (u64, Option<i64>)> {
+    let Ok(text) = std::fs::read_to_string(journal) else {
+        return HashMap::new();
+    };
+    let mut done: HashMap<(u64, String), (u64, Option<i64>)> = HashMap::new();
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        match serde_json::from_str::<JournalLine>(line) {
+            Ok(JournalLine::Done { run_id, src, size: Some(size), mtime_ns, outcome, .. }) if outcome == "done" => {
+                done.insert((run_id, src), (size, mtime_ns));
+            }
+            Ok(JournalLine::Undone { run_id, src, .. }) => {
+                if let Some(v) = done.get(&(run_id, src.clone())) {
+                    out.insert(src, *v);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Drops listed files that [`undone_files`] says an undo put back unchanged.
+pub fn drop_undone(listing: Vec<ListedFile>, undone: &HashMap<String, (u64, Option<i64>)>) -> Vec<ListedFile> {
+    if undone.is_empty() {
+        return listing;
+    }
+    listing
+        .into_iter()
+        .filter(|f| undone.get(&f.path) != Some(&(f.size, f.mtime_ns)))
+        .collect()
+}
+
 /// A fresh run id for `journal`: larger than every id already in it, larger
 /// than any id this process handed out for it, and at least the wall clock in
 /// milliseconds (so ids stay readable as times).  One allocator per journal
@@ -2091,7 +2128,7 @@ pub fn watch_rule_opts(
                                 .checked_add(Duration::from_nanos(ns.max(0) as u64))
                         })
                         .unwrap_or_else(SystemTime::now);
-                    let listing = vec![ListedFile {
+                    let listing = drop_undone(vec![ListedFile {
                         path: path.clone(),
                         rel_path: name.clone(),
                         size: meta2.len(),
@@ -2099,7 +2136,7 @@ pub fn watch_rule_opts(
                         mtime_ns: meta2.mtime_ns(),
                         hidden: name.starts_with('.'),
                         key: meta2.ino_key(),
-                    }];
+                    }], &undone_files(&journal));
                     // R19-5: ids come from the journal's one allocator, so
                     // two rules (or a manual run) sharing a journal never
                     // reuse an id and undo never crosses rules.

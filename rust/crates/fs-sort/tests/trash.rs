@@ -187,3 +187,38 @@ fn an_arrival_delete_rule_trashes_and_its_watcher_stops_at_once() {
     assert_eq!(rep.restored, 1, "{rep:?}");
     assert_eq!(names(&src), ["x.log", "y.txt"]);
 }
+
+/// An undo of an arrival rule's run is not undone again by its watcher.
+#[test]
+fn an_arrival_rule_leaves_a_file_an_undo_put_back() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("inbox");
+    std::fs::create_dir_all(&src).unwrap();
+    let trash_root = t.path().join("trash");
+    let journal = t.path().join("j.jsonl");
+    let mut r = delete_rule(&s(&src), false);
+    r.triggers.on_arrival = Some(ArrivalCfg { quiet_ms: 150, settle_checks: 2 });
+    let w = watch_rule_opts(engine(), r, journal.clone(), Some(trash_root)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::write(src.join("x.log"), b"arrived").unwrap();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) && !names(&src).is_empty() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let run = journal_runs(&journal).unwrap()[0].run_id;
+    let backend = LocalBackend::new();
+    let token = CancelToken::new();
+    assert_eq!(undo(&journal, &backend, &OpCtx::new(&token), run).unwrap().restored, 1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(names(&src), ["x.log"], "the watcher sorted the restored file again");
+    assert_eq!(journal_runs(&journal).unwrap().len(), 1);
+    // Changed afterwards: an ordinary arrival again.
+    std::fs::write(src.join("x.log"), b"edited later").unwrap();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) && !names(&src).is_empty() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(w);
+    assert!(names(&src).is_empty());
+}

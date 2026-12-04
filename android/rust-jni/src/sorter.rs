@@ -52,11 +52,26 @@ fn trash_for(rule: &SortRule, trash: Option<&Path>) -> Result<Option<PathBuf>, F
 /// List and plan.  `trash_run` is the run's own trash folder for a Delete
 /// rule (`trash/<run id>`), None otherwise.
 fn listing_and_plan(ctx: &Ctx, rule: &SortRule, trash_run: Option<&Path>) -> Result<fs_sort::Plan, FsError> {
+    listing_and_plan_for(ctx, rule, trash_run, None)
+}
+
+/// As [`listing_and_plan`]; with a journal, an on-arrival rule leaves out the
+/// files an undo put back unchanged (`fs_sort::undone_files`), so its
+/// catch-up run does not undo the undo.
+fn listing_and_plan_for(
+    ctx: &Ctx,
+    rule: &SortRule,
+    trash_run: Option<&Path>,
+    journal: Option<&Path>,
+) -> Result<fs_sort::Plan, FsError> {
     let backend = ctx.registry.require(&RootSpec::Local)?;
     let token = CancelToken::new();
     let cx = OpCtx::new(&token);
     let now = SystemTime::now();
-    let listing = fs_sort::list_rule_files(backend.as_ref(), rule, now, &cx)?;
+    let mut listing = fs_sort::list_rule_files(backend.as_ref(), rule, now, &cx)?;
+    if let (Some(j), Some(_)) = (journal, &rule.triggers.on_arrival) {
+        listing = fs_sort::drop_undone(listing, &fs_sort::undone_files(j));
+    }
     match trash_run {
         Some(t) => fs_sort::plan_to_trash(rule, &listing, &DiskDestView, now, &t.to_string_lossy()),
         None => fs_sort::plan(rule, &listing, &DiskDestView, now),
@@ -129,7 +144,7 @@ pub fn run(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> 
     }
     let run_id = fs_sort::allocate_run_id(journal);
     let trash_run = trash.map(|t| t.join(run_id.to_string()));
-    let p = listing_and_plan(ctx, rule, trash_run.as_deref())?;
+    let p = listing_and_plan_for(ctx, rule, trash_run.as_deref(), Some(journal))?;
     let acts = p
         .items
         .iter()

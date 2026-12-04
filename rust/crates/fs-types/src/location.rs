@@ -25,6 +25,10 @@ pub enum RootSpec {
     /// pipe.  Added for the root backend; everything else about a location is
     /// unchanged.
     Root,
+    /// An Immich server (plain HTTP inside the tailnet), browsed as virtual
+    /// folders (`fs_net::immich`).  The API key comes from the credential
+    /// provider, never from here.
+    Immich { host: String, port: u16 },
 }
 
 impl RootSpec {
@@ -36,6 +40,7 @@ impl RootSpec {
             RootSpec::Sftp { .. } => "sftp",
             RootSpec::Host { .. } => "host",
             RootSpec::Root => "root",
+            RootSpec::Immich { .. } => "immich",
         }
     }
 
@@ -109,6 +114,9 @@ impl fmt::Display for Location {
             }
             RootSpec::Host { tree } => write!(f, "host://{tree}{}", self.path.display_lossy()),
             RootSpec::Root => write!(f, "root://{}", self.path.display_lossy()),
+            RootSpec::Immich { host, port } => {
+                write!(f, "immich://{host}:{port}{}", self.path.display_lossy())
+            }
         }
     }
 }

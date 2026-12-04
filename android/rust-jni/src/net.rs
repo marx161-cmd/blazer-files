@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use fs_backend::{Backend, Registry};
-use fs_net::{Credentials, CredentialProvider, NetConfig, Secret, SftpBackend, SmbBackend};
+use fs_net::{Credentials, CredentialProvider, ImmichBackend, NetConfig, Secret, SftpBackend, SmbBackend};
 use fs_types::{FsError, FsErrorKind, RootSpec};
 
 /// Timeouts chosen for a Tailscale link: a handshake that takes longer than this
@@ -66,6 +66,11 @@ pub struct NetPlaces {
     /// Live SMB backends, kept only so `disconnect` can drop a cached client.
     /// SMB has no host-key flow.
     smb_backends: Mutex<HashMap<RootSpec, Weak<SmbBackend>>>,
+    /// Live Immich backends: thumbnails and `disconnect` (a changed key).
+    immich_backends: Mutex<HashMap<RootSpec, Weak<ImmichBackend>>>,
+    /// Where Immich uploads are staged (the app's cache folder), set by the
+    /// app before the first upload.
+    staging: Mutex<Option<PathBuf>>,
 }
 
 impl NetPlaces {
@@ -93,6 +98,10 @@ impl NetPlaces {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&p.root);
             self.smb_backends
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&p.root);
+            self.immich_backends
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&p.root);
@@ -154,6 +163,42 @@ impl NetPlaces {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(root.clone(), Arc::downgrade(backend));
+    }
+
+    fn note_immich_backend(&self, root: &RootSpec, backend: &Arc<ImmichBackend>) {
+        self.immich_backends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(root.clone(), Arc::downgrade(backend));
+    }
+
+    /// The Immich backend for `root`, created through the registry when it
+    /// does not exist yet.
+    pub fn immich_backend(&self, registry: &Registry, root: &RootSpec) -> Option<Arc<ImmichBackend>> {
+        let live = self
+            .immich_backends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(root)
+            .and_then(|w| w.upgrade());
+        if live.is_some() {
+            return live;
+        }
+        registry.get(root)?;
+        self.immich_backends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(root)
+            .and_then(|w| w.upgrade())
+    }
+
+    /// The folder Immich uploads are staged in.
+    pub fn set_staging(&self, dir: PathBuf) {
+        *self.staging.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+    }
+
+    fn staging(&self) -> Option<PathBuf> {
+        self.staging.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn smb_backend(&self, root: &RootSpec) -> Option<Arc<SmbBackend>> {
@@ -218,6 +263,17 @@ impl CredentialProvider for NetPlaces {
                     },
                 })
             }
+            // Immich: the API key is the place's secret.
+            RootSpec::Immich { .. } => match place.secret.clone() {
+                Some(key) if !key.trim().is_empty() => Ok(Credentials {
+                    username: "api".into(),
+                    secret: Secret::Password(key),
+                }),
+                _ => Err(FsError::with_message(
+                    FsErrorKind::AuthFailed,
+                    "no API key is configured for this Immich place",
+                )),
+            },
             _ => Err(FsError::with_message(
                 FsErrorKind::AuthFailed,
                 "this place has no network credentials",
@@ -242,10 +298,39 @@ impl CredentialProvider for NetPlaces {
 /// app and are refused instead of guessed.
 pub fn parse_net_spec(spec: &str) -> Result<RootSpec, FsError> {
     let spec = spec.trim();
+    if let Some(authority) = spec.strip_prefix("immich://") {
+        return parse_immich_spec(authority);
+    }
     match spec.strip_prefix("smb://") {
         Some(authority) => parse_smb_spec(authority),
         None => parse_sftp_spec(spec),
     }
+}
+
+/// Default Immich port when a spec names none.
+const IMMICH_PORT: u16 = 2283;
+
+/// `[api@]host[:port]` behind `immich://` (plain HTTP; the user part, which
+/// the app writes as `api`, carries nothing).
+pub fn parse_immich_spec(authority: &str) -> Result<RootSpec, FsError> {
+    let hostport = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority).trim();
+    let hostport = hostport.trim_end_matches('/');
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => {
+            let port: u16 = p.trim().parse().map_err(|_| {
+                FsError::with_message(FsErrorKind::InvalidName, "the Immich port is not a number")
+            })?;
+            (h.trim(), port)
+        }
+        None => (hostport, IMMICH_PORT),
+    };
+    if host.is_empty() || host.contains('/') || host.contains(':') || host.contains('\\') || port == 0 {
+        return Err(FsError::with_message(
+            FsErrorKind::InvalidName,
+            "an Immich place needs host[:port]",
+        ));
+    }
+    Ok(RootSpec::Immich { host: host.to_string(), port })
 }
 
 /// `[domain\]user@host[:port]` behind `smb://`.  The domain is the Windows
@@ -400,6 +485,23 @@ pub fn register(registry: &Registry, places: Arc<NetPlaces>) {
             Some(backend as Arc<dyn Backend>)
         });
     }
+    {
+        let places = Arc::clone(&places);
+        let config = config.clone();
+        registry.register_factory("immich", move |spec| {
+            let backend = Arc::new(
+                ImmichBackend::new(
+                    spec.clone(),
+                    Arc::clone(&places) as Arc<dyn CredentialProvider>,
+                    config.clone(),
+                    places.staging(),
+                )
+                .ok()?,
+            );
+            places.note_immich_backend(spec, &backend);
+            Some(backend as Arc<dyn Backend>)
+        });
+    }
     registry.register_factory("smb", move |spec| {
         let backend = Arc::new(
             SmbBackend::new(
@@ -468,6 +570,17 @@ impl NetPlaces {
         match &root {
             RootSpec::Smb { .. } => {
                 if let Some(b) = self.smb_backend(&root) {
+                    b.disconnect();
+                }
+            }
+            RootSpec::Immich { .. } => {
+                let live = self
+                    .immich_backends
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&root)
+                    .and_then(|w| w.upgrade());
+                if let Some(b) = live {
                     b.disconnect();
                 }
             }
@@ -595,6 +708,38 @@ mod tests {
         assert_eq!(smb_login("u", &Some(" ".into())), "u");
     }
     use super::*;
+
+    #[test]
+    fn immich_spec_parse() {
+        let want = RootSpec::Immich { host: "100.109.55.11".into(), port: 2283 };
+        assert_eq!(parse_net_spec("immich://api@100.109.55.11:2283").unwrap(), want);
+        assert_eq!(parse_net_spec("immich://100.109.55.11").unwrap(), want);
+        assert_eq!(parse_net_spec("immich://api@100.109.55.11:2283/").unwrap(), want);
+        assert!(parse_net_spec("immich://api@").is_err());
+        assert!(parse_net_spec("immich://h:x").is_err());
+        assert!(parse_net_spec("immich://h:0").is_err());
+        let loc = decode_net_location(&encode_net_location("immich://api@h:2283", b"/Albums/A")[1..]).unwrap();
+        assert_eq!(loc.root, RootSpec::Immich { host: "h".into(), port: 2283 });
+        assert_eq!(loc.path.to_bytes(), b"/Albums/A");
+    }
+
+    #[test]
+    fn an_immich_place_uses_its_key_and_gets_an_immich_backend() {
+        let places = Arc::new(NetPlaces::new());
+        let registry = Registry::new();
+        register(&registry, Arc::clone(&places));
+        places
+            .configure(20, "immich://api@127.0.0.1:1", None, None, None, Some("k3y"))
+            .unwrap();
+        let root = RootSpec::Immich { host: "127.0.0.1".into(), port: 1 };
+        let c = places.credentials(&root).unwrap();
+        assert!(matches!(c.secret, Secret::Password(ref k) if k == "k3y"));
+        assert!(places.immich_backend(&registry, &root).is_some());
+        assert!(places.disconnect(20).is_ok());
+        places.configure(21, "immich://api@127.0.0.2:1", None, None, None, None).unwrap();
+        let e = places.credentials(&RootSpec::Immich { host: "127.0.0.2".into(), port: 1 }).unwrap_err();
+        assert_eq!(e.kind, FsErrorKind::AuthFailed);
+    }
 
     #[test]
     fn sftp_spec_parse() {

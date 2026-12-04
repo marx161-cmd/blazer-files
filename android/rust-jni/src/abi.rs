@@ -263,6 +263,58 @@ pub extern "C" fn blazer_set_rootd_path(
     })
 }
 
+/// Tells the core the app's cache folder; Immich uploads are staged in
+/// `<cache>/immich-staging`.  Called once after the context is made.
+#[no_mangle]
+pub extern "C" fn blazer_set_cache_dir(ctx: *mut Ctx, path: *const u8, path_len: usize) -> i32 {
+    guarded!(-FsErrorKind::Internal.code(), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            set_last_error(FsErrorKind::NotFound.code(), "context is closed");
+            return -FsErrorKind::NotFound.code();
+        };
+        match path_of(bytes_in(path, path_len)) {
+            Ok(p) => {
+                ctx.net.set_staging(p.join("immich-staging"));
+                0
+            }
+            Err(e) => {
+                set_fs_error(&e);
+                -e.kind.code()
+            }
+        }
+    })
+}
+
+/// The server's thumbnail of an Immich asset (location tag 3 with an
+/// `immich://` spec): the image bytes (WebP small, JPEG `large`).
+/// Blocking: off the main thread.
+#[no_mangle]
+pub extern "C" fn blazer_immich_thumb(ctx: *mut Ctx, loc: *const u8, loc_len: usize, large: bool) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            return blob_msg(FsErrorKind::NotFound.code(), "context is closed");
+        };
+        let location = match decode_location(bytes_in(loc, loc_len)) {
+            Ok(l) => l,
+            Err(e) => return blob_err(&e),
+        };
+        if !matches!(location.root, fs_types::RootSpec::Immich { .. }) {
+            return blob_msg(FsErrorKind::NotSupported.code(), "not an Immich location");
+        }
+        let Some(backend) = ctx.net.immich_backend(&ctx.registry, &location.root) else {
+            return blob_msg(FsErrorKind::NotFound.code(), "no Immich place for this location");
+        };
+        let cancel = fs_backend::CancelToken::new();
+        let cx = fs_backend::OpCtx::new(&cancel);
+        match backend.thumbnail(&location.path, large, &cx) {
+            Ok(bytes) => blob_ok(bytes),
+            Err(e) => blob_err(&e),
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn blazer_list(
     ctx: *mut Ctx,

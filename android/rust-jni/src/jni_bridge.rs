@@ -174,6 +174,37 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSetRootdPath(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSetCacheDir(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    ctx: jlong,
+    path: jbyteArray,
+) -> jint {
+    jguard(-22, || {
+        let Some(p) = read_byte_array(&env, path) else {
+            return glue_error(-22, "could not read the cache path");
+        };
+        blazer_set_cache_dir(ctx as *mut Ctx, p.as_ptr(), p.len())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeImmichThumb(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    ctx: jlong,
+    location: jbyteArray,
+    large: jboolean,
+) -> jbyteArray {
+    jguard(std::ptr::null_mut(), || {
+        let Some(loc) = read_byte_array(&env, location) else {
+            return glue_error(std::ptr::null_mut(), "could not read the location");
+        };
+        to_jbytes(&env, blazer_immich_thumb(ctx as *mut Ctx, loc.as_ptr(), loc.len(), large != 0))
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeList(
     env: JNIEnv<'_>,
     _this: JObject<'_>,

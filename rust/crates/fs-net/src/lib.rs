@@ -6,6 +6,7 @@
 //! SFTP owns an internal tokio runtime (this is the only async code in the
 //! workspace); its public API is blocking.
 
+pub mod immich;
 pub mod smb;
 pub mod sftp;
 pub mod srvsvc;
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 use fs_backend::{OpCtx, Registry};
 use fs_types::{FsError, FsErrorKind, RootSpec};
 
+pub use immich::ImmichBackend;
 pub use smb::SmbBackend;
 pub use sftp::{HostKeyOffer, HostKeyOfferState, SftpBackend};
 
@@ -172,12 +174,12 @@ pub fn probe_tcp(host: &str, port: u16, timeout: Duration) -> bool {
     false
 }
 
-/// Probe a SMB/SFTP root's host.  Any other root returns `false`.
+/// Probe a SMB/SFTP/Immich root's host.  Any other root returns `false`.
 pub fn probe_root(root: &RootSpec, timeout: Duration) -> bool {
     match root {
-        RootSpec::Smb { host, port, .. } | RootSpec::Sftp { host, port, .. } => {
-            probe_tcp(host, *port, timeout)
-        }
+        RootSpec::Smb { host, port, .. }
+        | RootSpec::Sftp { host, port, .. }
+        | RootSpec::Immich { host, port } => probe_tcp(host, *port, timeout),
         _ => false,
     }
 }
@@ -203,6 +205,21 @@ pub fn register_sftp(
 ) {
     registry.register_factory("sftp", move |spec| {
         SftpBackend::new(spec.clone(), Arc::clone(&creds), config.clone())
+            .ok()
+            .map(|b| Arc::new(b) as Arc<dyn fs_backend::Backend>)
+    });
+}
+
+/// Register a lazy Immich factory (`RootSpec::Immich`); uploads are staged
+/// in `staging` (the app's cache folder).
+pub fn register_immich(
+    registry: &Registry,
+    creds: Arc<dyn CredentialProvider>,
+    config: NetConfig,
+    staging: Option<PathBuf>,
+) {
+    registry.register_factory("immich", move |spec| {
+        ImmichBackend::new(spec.clone(), Arc::clone(&creds), config.clone(), staging.clone())
             .ok()
             .map(|b| Arc::new(b) as Arc<dyn fs_backend::Backend>)
     });

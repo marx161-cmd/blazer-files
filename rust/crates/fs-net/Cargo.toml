@@ -18,6 +18,9 @@ time.workspace = true
 hmac = "0.12"
 sha1 = "0.10"
 data-encoding = "2"
+# Immich: plain HTTP/1.1 inside the tailnet (no TLS, no gzip).
+ureq = { version = "3.5", default-features = false }
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

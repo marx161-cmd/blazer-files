@@ -138,8 +138,9 @@ android {
             dimension = "face"
             applicationId = "com.android.documentsui"
             // Must be installable over the ROM's DocumentsUI (versionCode 36)
-            // (review B1).
-            versionCode = 3600
+            // (review B1). 3700 = the ROM promotion (2026-12-04 OTA): above the
+            // live /data update (3600), so that update cannot shadow the ROM copy.
+            versionCode = 3700
             versionName = "0.2-system"
             manifestPlaceholders["appLabel"] = "Files"
         }

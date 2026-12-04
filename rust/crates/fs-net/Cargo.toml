@@ -27,3 +27,6 @@ zip.workspace = true
 
 [[example]]
 name = "smb_probe"
+
+[[example]]
+name = "smb_shares"

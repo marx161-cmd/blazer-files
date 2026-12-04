@@ -119,7 +119,7 @@ fn map_status(code: u32) -> FsErrorKind {
     }
 }
 
-fn map_err(err: smb::Error) -> FsError {
+pub(crate) fn map_err(err: smb::Error) -> FsError {
     match err {
         smb::Error::ReceivedErrorMessage(code, _) | smb::Error::UnexpectedMessageStatus(code) => {
             let kind = map_status(code);

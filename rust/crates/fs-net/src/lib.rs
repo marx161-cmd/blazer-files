@@ -8,6 +8,7 @@
 
 pub mod smb;
 pub mod sftp;
+pub mod srvsvc;
 
 mod known_hosts;
 

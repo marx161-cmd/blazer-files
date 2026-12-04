@@ -4,7 +4,8 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
+Last updated: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
+2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
 that: 2026-12-03 23:59 by Claude Code (fix round + partial phone
 test on `step4-ui`, see "Fix round 2026-12-03 evening" below). Before that:
@@ -22,7 +23,36 @@ that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
 
-## Step 5 — branch `step5` (2026-12-04), NOT merged to `main`
+## Step 5b — volume trash (2026-12-04 11:20, branch `step5`; `main` = bb70e39)
+
+Owner decision: the trash moved out of app data. A Delete rule now **renames**
+into `<volume>/.blazer-trash/<run id>/<source name>/…` on the source's own
+volume (`/sdcard/.blazer-trash` for primary storage, `/storage/XXXX-XXXX/…`
+for others, else the mount point by `st_dev`), with a `.nomedia` file
+(`fs_sort::volume_trash`, `prepare_trash`). Trash roots come from the journal
+(`trash_roots_from_journal`), so usage, **Empty trash** (asks first) and
+**expiry** reach every volume; runs older than **30 days** are removed at
+service start and in each catch-up sweep (`expire_trash`). Listings skip
+`.blazer-trash` folders. Migration: the old in-app trash
+(`files/sorter/trash`) was empty on the phone; runs that point there still
+undo, and the folder is removed by the next expiry once empty (it still
+exists on the phone until an on-arrival rule starts the service).
+- Commit `b43c3c0`. Tests: rust workspace **402**, rust-jni **70**, gradle
+  **297 per flavour**, lint 0 errors. New: rename keeps the inode, expiry
+  (31 d gone, 29 d stays, Empty takes all), undo of an old in-app trash run,
+  listings skip the trash, volume mapping.
+- **Installed 2026-12-04 11:22:56**: md5 `b0a9ab26dd0398996e894c493da316c7`,
+  21,505,185 B, from `b43c3c0`; copy in `~/tmp_flash/blazer-files/`. Way
+  back: `blazer-0.2-system-6c71983-bbabb5ce.apk` there (09:15 build).
+- **Phone check (hidden display, 11:23)**: manual Delete rule on
+  `/sdcard/blazer-test/deltest` (`.log`, ≥30 d) → `arrived-old.log` appeared
+  at once in `/sdcard/.blazer-trash/<run>/deltest/` with the **same inode**
+  (414726 → rename, no copy), `.nomedia` present; History → Undo put it back
+  (same inode), the run folder went, `.nomedia` stayed. Test rule removed, no
+  service running. Not run on the phone: expiry (needs 30-day-old runs; unit
+  tested) and Empty trash on the new trash.
+
+## Step 5 — branch `step5` (2026-12-04), merged to `main` (bb70e39)
 
 Commits `8ee2d7c..` on top of `main` 162f92a (step 4 was merged into `main`
 on the owner's word). The owner decides the merge.
@@ -109,10 +139,8 @@ on the owner's word). The owner decides the merge.
   (only our own picker exists; the flag + cache path are unit-tested), Find
   shares with a typed password on a new place (avoided typing the password via
   adb), Copy rules on arrival, recursive arrival (subfolders: catch-up only).
-- **Open / known limits:** the trash lives in app data (`/data`), so a Delete
-  rule copies across from `/sdcard` (slow for big files) and the trash has no
-  automatic expiry — **owner decision:** keep manual Empty trash only, or add
-  auto-empty after N days? Share discovery reads one transceive reply (64 KiB;
+- **Open / known limits:** (trash location/expiry: decided and done in step
+  5b above.) Share discovery reads one transceive reply (64 KiB;
   more shares than fit is an error asking to type the name). Arrival history
   gets one run per arrived file.
 - Test files on the phone: `/sdcard/blazer-test/thumbs` (photo.jpg, clip.mp4,

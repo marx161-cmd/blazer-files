@@ -478,7 +478,9 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      */
     override fun querySearchDocuments(rootId: String, query: String, projection: Array<out String>?): Cursor {
         ensurePlaces()
-        val place = netPlaces[rootId]?.takeIf { it.isImmich }
+        // Root ids are published as the root document's id (`net101:`).
+        val key = DocIds.decode(rootId).getOrNull()?.rootId ?: rootId
+        val place = netPlaces[key]?.takeIf { it.isImmich }
             ?: throw UnsupportedOperationException("search is not supported in $rootId")
         val path = ImmichRules.searchPath(query) ?: return MatrixCursor(DOCUMENT_COLUMNS, 0)
         val encoded = DocUri.netDocumentIdAt(place, path.toByteArray(Charsets.UTF_8))

@@ -95,7 +95,6 @@ struct Inner {
     dirs: Mutex<HashMap<BPath, Cached>>,
     staged: Mutex<HashMap<BPath, Staged>>,
     queries: Mutex<Vec<String>>,
-    seq: AtomicU64,
 }
 
 pub struct ImmichBackend {
@@ -189,7 +188,6 @@ impl ImmichBackend {
                 dirs: Mutex::new(HashMap::new()),
                 staged: Mutex::new(HashMap::new()),
                 queries: Mutex::new(Vec::new()),
-                seq: AtomicU64::new(1),
             }),
         })
     }
@@ -313,6 +311,11 @@ impl Inner {
 
     /// The rows of one folder, from memory when young enough.
     fn rows(&self, dir: &BPath, node: &Node, max_age: Duration, cx: &OpCtx<'_>) -> Result<Arc<Vec<Row>>, FsError> {
+        // The top folder and the list of searches are made here, not
+        // fetched: never cached, so a search just run is listed at once.
+        if matches!(node, Node::Root | Node::Search) {
+            return Ok(Arc::new(self.fetch(dir, node, cx)?));
+        }
         if let Some(r) = self.cached(dir, max_age) {
             return Ok(r);
         }
@@ -524,7 +527,10 @@ impl Inner {
     }
 
     fn staging_file(&self) -> PathBuf {
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        // Process-wide: the pane's and the provider's contexts each have a
+        // backend, and both stage into the same cache folder.
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
         self.staging.join(format!("immich-up-{}-{n}", std::process::id()))
     }
 
@@ -874,9 +880,26 @@ impl ReadHandle for AssetRead {
             self.body = None;
             self.open_at(offset)?;
         }
-        // Fill as much of `buf` as the stream gives without blocking on a
-        // second request; the caller loops.
-        self.read(buf)
+        // Fill the whole buffer unless the file ends: the provider serves
+        // this through a FUSE proxy fd, and FUSE reads a short read as the
+        // end of the file (found on the phone: a 1642 B original came back
+        // as the first 763 B, one HTTP body chunk).
+        let mut done = 0;
+        while done < buf.len() {
+            match self.read(&mut buf[done..]) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if done > 0 => {
+                    // Report what arrived; the next call reopens at `pos`.
+                    self.body = None;
+                    let _ = e;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
     }
 }
 
@@ -957,7 +980,10 @@ mod tests {
         let root = RootSpec::Immich { host: "127.0.0.1".into(), port: 1 };
         let mut c = StaticCredentials::new();
         c.add(root.clone(), crate::Credentials { username: "api".into(), secret: Secret::Password("k".into()) });
-        let dir = std::env::temp_dir().join(format!("immich-unit-{}", std::process::id()));
+        // One staging folder per backend: the tests run in parallel.
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir()
+            .join(format!("immich-unit-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         ImmichBackend::new(root, Arc::new(c), NetConfig::default(), Some(dir)).unwrap()
     }
 

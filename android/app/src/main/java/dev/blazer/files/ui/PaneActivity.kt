@@ -882,6 +882,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      */
     override fun onOpenRequested(source: PaneFragment, row: Row) {
         val place = source.placeAt(row.parentPath)
+        // The codec only addresses published roots (as the picker does).
+        dev.blazer.files.provider.DocIds.setNetworkRoots(DocUri.netRootRows(NetSession.places))
         val docId = place?.let { DocUri.netDocumentIdAt(it, row.pathBytes.bytes) }
         if (place == null || docId == null || !NetworkGate.publishes(place)) {
             toast(getString(R.string.error_generic))

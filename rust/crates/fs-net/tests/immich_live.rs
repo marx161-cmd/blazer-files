@@ -144,6 +144,11 @@ fn live_album_listing_original_and_thumbnail() {
     let n = h.read_at(0, &mut buf).unwrap();
     assert_eq!(&buf[..n], &bytes[..n]);
     assert_eq!(h.read_at(st.size, &mut buf).unwrap(), 0);
+    // A positional read fills the buffer to the end of the file (the
+    // provider's FUSE proxy takes a short read as the end).
+    let mut all = vec![0u8; bytes.len() + 10];
+    assert_eq!(h.read_at(0, &mut all).unwrap(), bytes.len());
+    assert_eq!(&all[..bytes.len()], &bytes[..]);
 
     let thumb = b.thumbnail(&p(&file), false, &cx).unwrap();
     assert!(thumb.starts_with(b"RIFF") || thumb.starts_with(&[0xFF, 0xD8]), "webp or jpeg");
@@ -199,6 +204,14 @@ fn live_upload_into_the_test_album() {
     copy_node(&local, &p(src_path), &b, &p(&dup), &CopyOpts::default(), &cx, &mut |_| {}).unwrap();
     let after = names(&b, &format!("/Albums/{TEST_ALBUM}"), &cx);
     assert_eq!(after.iter().filter(|n| n.starts_with("blazer-test")).count(), 1, "{after:?}");
+    assert_eq!(b.asset_id(&p(&dest), &cx).unwrap(), id);
+
+    // "Add to album" = a copy inside the place: no bytes move, the server
+    // gets the album add (here the asset is already in it: a no-op).
+    let hits = names(&b, "/Search/blazer-test", &cx);
+    assert!(hits.contains(&"blazer-test.png".to_string()), "{hits:?}");
+    copy_node(&b, &p("/Search/blazer-test/blazer-test.png"), &b, &p(&format!("/Albums/{TEST_ALBUM}/again.png")), &CopyOpts::default(), &cx, &mut |_| {})
+        .unwrap();
     assert_eq!(b.asset_id(&p(&dest), &cx).unwrap(), id);
 
     // Nothing on the server can be removed from here.

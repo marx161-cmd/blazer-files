@@ -1741,8 +1741,21 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // Immich: the server searches (smart search); its results are the
         // place's `/Search/<query>` folder.
         if (currentKind() == Core.KIND_NET && placeFor(currentDir)?.isImmich == true) {
-            val path = ImmichRules.searchPath(query) ?: return
-            goTo(PathBytes.of(path))
+            val path = PathBytes.of(ImmichRules.searchPath(query) ?: return)
+            val place = placeFor(currentDir) ?: return
+            val location = PathBytes.netLocationOf(NetSession.specFor(place), path)
+            // Run the search first: the server's answer is then in the core's
+            // cache, and `/Search` lists the new query when the tree walks to it.
+            Core.at(Core.KIND_NET) {
+                val id = NativeBridge.nativeList(Core.ctx, location, 0, false, false)
+                val error = if (id > 0) null else Core.lastError()
+                if (id > 0) NativeBridge.nativeListFree(Core.ctx, id)
+                Core.main {
+                    if (destroyed) return@main
+                    if (error != null) toast(error)
+                    goTo(path)
+                }
+            }
             return
         }
         cancelSearch()

@@ -57,7 +57,7 @@ object NetworkGate {
      *   back → rename → move → delete); append was refused and left the file
      *   intact.
      */
-    private val WRITE_VERIFIED: Set<Proto> = setOf(Proto.SFTP, Proto.SMB, Proto.IMMICH)
+    private val WRITE_VERIFIED: Set<Proto> = setOf(Proto.SFTP, Proto.SMB)
 
     /**
      * The transports whose provider **read** round-trip has passed.
@@ -67,6 +67,14 @@ object NetworkGate {
      *   round-trip above includes both directions).
      * - **SMB** — 2026-12-01, DDRXT4: the write round-trip's reads, plus the
      *   pane's own listing of the share.  An SMB place is published now.
+     * - **IMMICH** — 2026-12-04, comintern (Immich 2.7.5): `queryRoots` lists
+     *   the place (search flag), the root and `Search/<query>` list through
+     *   `content://`, an original reads back byte-exact through `content read`
+     *   (after the full-buffer `read_at` fix), and another app (MiXplorer's
+     *   image viewer) opened one from the pane's Open.  Its provider **write**
+     *   path (create + write = upload) has not run on the phone, so it is not
+     *   in [WRITE_VERIFIED]: the pane's own copy/paste uploads (job engine) are
+     *   unaffected.
      */
     private val READ_VERIFIED: Set<Proto> = setOf(Proto.SFTP, Proto.SMB, Proto.IMMICH)
 

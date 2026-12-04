@@ -17,6 +17,9 @@ pub enum SortKey {
     Type,
     Size,
     MTime,
+    /// The order the backend listed the entries in (an Immich search's
+    /// relevance, a timeline's newest-first); directories still first.
+    Listed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +99,7 @@ pub fn sort_indices(
                 SortKey::Type => (0, 0, s.extension_lower()),
                 SortKey::Size => (s.size, 0, Vec::new()),
                 SortKey::MTime => (0, s.mtime_ns.unwrap_or(i64::MIN), Vec::new()),
+                SortKey::Listed => (0, 0, Vec::new()),
             };
             Decorated {
                 idx: i as u32,
@@ -116,8 +120,12 @@ pub fn sort_indices(
         if ord != std::cmp::Ordering::Equal && spec.dirs_first {
             return ord;
         }
+        if spec.key == SortKey::Listed {
+            ord = a.idx.cmp(&b.idx);
+            return if spec.reverse { ord.reverse() } else { ord };
+        }
         ord = match spec.key {
-            SortKey::Name => std::cmp::Ordering::Equal,
+            SortKey::Name | SortKey::Listed => std::cmp::Ordering::Equal,
             SortKey::Type => a.primary_bytes.cmp(&b.primary_bytes),
             SortKey::Size => a.primary_num.cmp(&b.primary_num),
             SortKey::MTime => a.primary_i64.cmp(&b.primary_i64),
@@ -183,6 +191,22 @@ mod tests {
             names(&order, &it),
             vec!["zzz", "aaa", "file2", "file10", "#tmp", ".hidden"]
         );
+    }
+
+    #[test]
+    fn listed_keeps_the_backend_order_with_directories_first() {
+        let data = [
+            (b"zeta.jpg".to_vec(), FileKind::File, 0, Some(1), 4),
+            (b"dir".to_vec(), FileKind::Dir, 0, None, 3),
+            (b"alpha.jpg".to_vec(), FileKind::File, 0, Some(9), 5),
+            (b"mid.jpg".to_vec(), FileKind::File, 0, Some(5), 3),
+        ];
+        let it = items(&data);
+        let c = SimpleCollator;
+        let order = sort_indices(&it, &SortSpec::new(SortKey::Listed, false), &c);
+        assert_eq!(names(&order, &it), vec!["dir", "zeta.jpg", "alpha.jpg", "mid.jpg"]);
+        let order = sort_indices(&it, &SortSpec::new(SortKey::Listed, true), &c);
+        assert_eq!(names(&order, &it), vec!["dir", "mid.jpg", "alpha.jpg", "zeta.jpg"]);
     }
 
     #[test]

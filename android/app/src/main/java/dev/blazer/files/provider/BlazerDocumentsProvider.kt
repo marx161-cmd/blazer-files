@@ -307,7 +307,11 @@ class BlazerDocumentsProvider : DocumentsProvider() {
 
     /** Children of a core-served directory, listed through the core. */
     private fun coreChildren(parent: DocIds.Doc, location: ByteArray): Cursor {
-        val listing = ProviderIo.list(location, SORT_NAME, false, true)
+        // An Immich folder keeps the server's order: newest first in the
+        // timeline and albums, relevance in a search (the photo grid and any
+        // other picker show it as served); everything else by name.
+        val immich = netPlaceOrNull(parent)?.isImmich == true
+        val listing = ProviderIo.list(location, if (immich) SORT_LISTED else SORT_NAME, false, true)
         val model = listing.value
             ?: throw FileNotFoundException(
                 "cannot list: ${DocIds.encode(parent)}${listing.reason}${sessionNote(parent)}"
@@ -1277,6 +1281,8 @@ class BlazerDocumentsProvider : DocumentsProvider() {
 
         const val OCTET_STREAM = "application/octet-stream"
         const val SORT_NAME = 0
+        /** The backend's own order (`rust-jni` sort key 4). */
+        const val SORT_LISTED = 4
         const val NANOS_PER_MILLI = 1_000_000L
 
         val SLASH: Byte = '/'.code.toByte()

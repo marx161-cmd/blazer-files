@@ -178,13 +178,14 @@ pub fn encode_local_location(path: &[u8]) -> Vec<u8> {
 }
 
 /// Sort key numbers are a stable part of the Kotlin contract.
-/// 0 = name, 1 = size, 2 = mtime, 3 = type.
+/// 0 = name, 1 = size, 2 = mtime, 3 = type, 4 = as the backend listed them.
 pub fn sort_spec(key: i32, reverse: bool) -> fs_query::SortSpec {
     use fs_query::{SortKey, SortSpec};
     let key = match key {
         1 => SortKey::Size,
         2 => SortKey::MTime,
         3 => SortKey::Type,
+        4 => SortKey::Listed,
         _ => SortKey::Name,
     };
     SortSpec { key, reverse, dirs_first: true }

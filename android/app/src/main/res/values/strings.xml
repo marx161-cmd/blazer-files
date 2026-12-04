@@ -192,7 +192,7 @@
     <string name="archive_compress_to">%1$s\ninto %2$s</string>
     <!-- sorter (step 4) -->
     <string name="sorter_title">Sorter</string>
-    <string name="sorter_empty">No rules yet. A rule moves or copies matching files from one folder into another, when you run it.</string>
+    <string name="sorter_empty">No rules yet. A rule moves, copies or deletes (into the app\'s trash) matching files from one folder, when you run it or as they arrive.</string>
     <string name="sorter_new">New rule</string>
     <string name="sorter_history">History</string>
     <string name="sorter_preview">Preview</string>

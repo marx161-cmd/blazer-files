@@ -4,7 +4,9 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-03 23:59 by Claude Code (fix round + partial phone
+Last updated: 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
+discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
+that: 2026-12-03 23:59 by Claude Code (fix round + partial phone
 test on `step4-ui`, see "Fix round 2026-12-03 evening" below). Before that:
 2026-12-03 20:05 by Claude Code (step 4 on branch `step4-ui`:
 third core review + archives UI + sorter UI built and installed; SMB place
@@ -20,7 +22,104 @@ that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
 
-## Step 4 — branch `step4-ui` (2026-12-03), NOT merged to `main`
+## Step 5 — branch `step5` (2026-12-04), NOT merged to `main`
+
+Commits `8ee2d7c..` on top of `main` 162f92a (step 4 was merged into `main`
+on the owner's word). The owner decides the merge.
+
+- **SMB share discovery.** Own NDR32 DCE/RPC client
+  `rust/crates/fs-net/src/srvsvc.rs`: bind srvsvc v3.0 over NDR32 through
+  `FSCTL_PIPE_TRANSCEIVE` on `IPC$\srvsvc`, `NetrShareEnum` opnum 15 level 1,
+  reply decoded by hand (multi-fragment replies joined; hostile counts
+  refused). Unit tests compare bytes (bind, request stub) and decode replies.
+  Live against comrade's Samba (`cargo run -p fs-net --example smb_shares`,
+  reads `smb.env`): `comrade`, `pixel`, `DDRXT4` (disk) + `IPC$`.
+  Bridge: `nativeSmbShares(spec, secret)` → JSON of disk shares only.
+  Dialog: **Find shares** button (SMB only) under the share field; uses the
+  typed password, or the stored one when editing; picking a share fills the
+  field (a folder typed under the same share is kept). Typing stays possible.
+- **Sorter: Delete rules, on/off, run on arrival.**
+  - Core (`fs-sort`): `plan_to_trash` plans a Delete rule as moves into
+    `trash/<source name>/<rel>` (rename-suffix, never replaces); journal op
+    `trash`; undo restores like a move. A plain `plan` of Delete is still the
+    engine's hard delete, but the bridge refuses Delete without a trash folder.
+    `watch_rule_opts(…, trash)`; the watcher blocks with no timeout while idle.
+  - `fs-local` inotify watcher: untimed `poll` + eventfd to stop (was a 50 ms
+    poll = 20 wake-ups/s per watched folder; also helps the pane).
+  - Bridge: plan/run take the trash root (`files/sorter/trash`, Delete runs go
+    to `trash/<run id>/`); a run with nothing to do returns 0 (no job, no
+    journal run); `nativeSortWatchStart/Stop`.
+  - UI: action Move/Copy/**Delete (to the app's trash)**, **Run on arrival**
+    checkbox, rule menu **Turn on/off** (a rule that becomes a Delete rule is
+    saved OFF; turning it on asks), off rules do not run, History → **Trash…**
+    (size + Empty trash, asks; emptied runs can no longer be undone). Store
+    line v2 (v1 lines still read).
+  - `ui/SorterService` (foreground, `specialUse`, min-importance
+    notification "Watching N rules"): one Rust watcher per rule that is on and
+    on-arrival; catch-up run at service start / rule change and every 6 h
+    (picks up subfolders, files that arrived while nothing watched, and files
+    that only now reach the minimum age). Started from the browser, after
+    boot (`BOOT_COMPLETED`) and after an app update (`MY_PACKAGE_REPLACED`);
+    `START_STICKY`. Limit: the watcher sees the source folder itself, not its
+    subfolders (catch-up covers those).
+- **Thumbnails.** `Thumbnails.kt` + `logic/ThumbRules.kt`: images, videos,
+  audio covers, PDF first page (PdfRenderer), local files only (not places,
+  archives, root-daemon folders). Disk cache `cacheDir/thumbs` (webp, 192/512
+  px buckets, 64 MB cap, LRU trim to 75 %), memory LRU 1/16 heap, two
+  background threads newest-first, cancelled on rebind/recycle. Provider:
+  `openDocumentThumbnail` from the same cache, local media rows advertise
+  `FLAG_SUPPORTS_THUMBNAIL`.
+- **Found on the phone and fixed (2026-12-04 09:05-09:10):**
+  - `fs-local` statx file keys used `major<<32|minor` while `stat`/std give
+    `makedev()`; equal only for major 0 (host tmpfs). On the phone (`/data`
+    254:53) every sorter undo refused as "changed since (kept)" — this also
+    hit manual Move undo since step 4. `dev_key` now = `makedev` (`a2a4b7e`).
+    Journal lines written before still undo (their Done keys were std-encoded).
+  - Undo of an arrival rule's run put the file back and the watcher trashed it
+    again at once. Files an undo restored (same path, size, mtime) are now
+    skipped by that rule's watcher and catch-up until they change (`340f8a6`).
+- **Tests (step5 head `6c71983`):** rust workspace **396** / 47 bins
+  (`--no-fail-fast`), rust-jni **70**, gradle **297 per flavour** (1 skipped
+  each), lint 0 errors.
+- **Installed 2026-12-04 09:15:26**: `0.2-system` vc 3600, md5
+  `bbabb5cec2df7ef95c1a9cf23f120d4e`, 21,488,665 B, built from `6c71983`
+  (= branch head except this STATE/docs commit). Copy:
+  `~/tmp_flash/blazer-files/blazer-0.2-system-6c71983-bbabb5ce.apk` (earlier
+  step-5 builds there too). Way back: rebuild `4ccd098` (md5 `b653deaf…`,
+  the 12-03 23:39 build) and `BLAZER_SYSAPP_INSTALL_OK=1 adb install -r -t -d`.
+- **Phone test (hidden display, 2026-12-04 09:00-09:15) — WORKED:**
+  - Thumbnails in the pane: `photo.jpg`, `page.pdf` (first page), `clip.mp4`.
+  - Find shares (editing DDRXT4, stored password): lists `comrade`, `pixel`,
+    `DDRXT4`; picking fills the share field. Place left unchanged (cancelled).
+  - Delete rule `oldlogs` (deltest, `.log`, ≥30 d, on arrival): saved OFF with
+    the hint; preview `old.log → trash/deltest/old.log` (fresh.log too young),
+    no Run while off; Turn on asks; service started (foreground, specialUse);
+    catch-up trashed `old.log`; arrival: a pushed `.log` with an old mtime was
+    trashed within seconds, a young one stayed; History "1 to trash"; Undo
+    restored (after the two fixes) and the file stayed; Trash… showed
+    "1 files, 4 B", Empty trash asked and emptied it.
+  - After an app update the service came back by itself (MY_PACKAGE_REPLACED).
+  - Removing the last arrival rule stopped the service.
+  - Manual Move rule (sortsrc, `.jpg`, `{year}/{month}`): preview and run put
+    `midnight.jpg` (2026-07-01 01:30 CEST) in `2026/07` and `june.jpg` in
+    `2026/06`; Undo put both back with their mtimes and removed the folders.
+  - Both test rules were deleted afterwards (no rule, no service running).
+- **Not tested on the phone:** reboot (`BOOT_COMPLETED`; not rebooted on
+  purpose), the 6-hourly catch-up, `openDocumentThumbnail` from another app
+  (only our own picker exists; the flag + cache path are unit-tested), Find
+  shares with a typed password on a new place (avoided typing the password via
+  adb), Copy rules on arrival, recursive arrival (subfolders: catch-up only).
+- **Open / known limits:** the trash lives in app data (`/data`), so a Delete
+  rule copies across from `/sdcard` (slow for big files) and the trash has no
+  automatic expiry — **owner decision:** keep manual Empty trash only, or add
+  auto-empty after N days? Share discovery reads one transceive reply (64 KiB;
+  more shares than fit is an error asking to type the name). Arrival history
+  gets one run per arrived file.
+- Test files on the phone: `/sdcard/blazer-test/thumbs` (photo.jpg, clip.mp4,
+  page.pdf), `/sdcard/blazer-test/deltest` (old.log = 2026-10-01, fresh.log,
+  keep.txt), `/sdcard/blazer-test/arrive` (empty).
+
+## Step 4 — branch `step4-ui` (2026-12-03), merged to `main` 2026-12-04
 
 Commits `7638b4f..ccf2234` on top of `main` 586a825. The owner decides the
 merge after looking at it.

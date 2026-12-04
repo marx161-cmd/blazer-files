@@ -145,6 +145,8 @@ fn a_trash_inside_or_around_a_source_is_refused() {
     let src = t.path().join("inbox");
     std::fs::create_dir_all(&src).unwrap();
     let r = delete_rule(&s(&src), false);
+    // under the source but not in a .blazer-trash folder, around the source,
+    // the root, nothing: refused
     for bad in [s(&src.join(".trash")), s(t.path()), "/".to_string(), String::new()] {
         assert!(
             plan_to_trash(&r, &[], &DiskDestView, SystemTime::now(), &bad).is_err(),
@@ -221,4 +223,112 @@ fn an_arrival_rule_leaves_a_file_an_undo_put_back() {
     }
     drop(w);
     assert!(names(&src).is_empty());
+}
+
+/// Step 5b: the trash sits on the source's own volume, so a Delete is a plain
+/// rename: the file keeps its inode (no copy).
+#[test]
+fn a_volume_trash_is_a_rename_not_a_copy() {
+    use std::os::unix::fs::MetadataExt;
+    let t = tempfile::tempdir().unwrap();
+    let vol = t.path();
+    let src = vol.join("blazer-test/old");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("big.log"), vec![7u8; 1 << 20]).unwrap();
+    let ino = std::fs::metadata(src.join("big.log")).unwrap().ino();
+    let root = vol.join(TRASH_DIR);
+    prepare_trash(&root).unwrap();
+    assert!(root.join(".nomedia").exists());
+    let journal = t.path().join("j.jsonl");
+    let r = delete_rule(&s(&src), true);
+    let eng = engine();
+    let run_id = allocate_run_id(&journal);
+    let run_dir = root.join(run_id.to_string());
+    let p = plan_to_trash(&r, &listing(&r), &DiskDestView, SystemTime::now(), &s(&run_dir)).unwrap();
+    let job = execute(&eng, &r, &p, &journal, run_id).unwrap();
+    assert_eq!(wait(&eng, job), STATE_DONE);
+    let moved = run_dir.join("old/big.log");
+    assert_eq!(std::fs::metadata(&moved).unwrap().ino(), ino, "the file was copied, not renamed");
+    assert_eq!(trash_roots_from_journal(&journal), vec![root.clone()]);
+    assert_eq!(trash_usage(&[root.clone()]), (1, 1 << 20));
+    let backend = LocalBackend::new();
+    let token = CancelToken::new();
+    assert_eq!(undo(&journal, &backend, &OpCtx::new(&token), run_id).unwrap().restored, 1);
+    assert_eq!(std::fs::metadata(src.join("big.log")).unwrap().ino(), ino);
+    assert!(root.join(".nomedia").exists(), "undo removed the trash root");
+}
+
+/// A recursive rule over a whole volume never lists its own trash.
+#[test]
+fn listings_skip_the_trash_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let vol = t.path().join("vol");
+    std::fs::create_dir_all(vol.join(TRASH_DIR).join("1/x")).unwrap();
+    std::fs::write(vol.join(TRASH_DIR).join("1/x/a.log"), b"a").unwrap();
+    std::fs::write(vol.join("b.log"), b"b").unwrap();
+    let mut r = delete_rule(&s(&vol), true);
+    r.matcher.include_hidden = true;
+    let names: Vec<String> = listing(&r).into_iter().map(|f| f.rel_path).collect();
+    assert_eq!(names, ["b.log"]);
+    // and a trash run folder under that recursive source is accepted
+    assert!(plan_to_trash(&r, &[], &DiskDestView, SystemTime::now(), &s(&vol.join(TRASH_DIR).join("9"))).is_ok());
+}
+
+#[test]
+fn volume_trash_follows_the_android_volume() {
+    assert_eq!(volume_trash("/sdcard/blazer-test/x").unwrap(), Path::new("/sdcard/.blazer-trash"));
+    assert_eq!(volume_trash("/storage/emulated/0/DCIM").unwrap(), Path::new("/storage/emulated/0/.blazer-trash"));
+    assert_eq!(volume_trash("/storage/1234-ABCD/Music/a").unwrap(), Path::new("/storage/1234-ABCD/.blazer-trash"));
+    assert_eq!(volume_trash("/storage/self/primary/x").unwrap(), Path::new("/storage/self/primary/.blazer-trash"));
+    assert!(volume_trash("relative/x").is_none());
+    assert!(volume_trash("/sdcard/../etc").is_none());
+}
+
+/// Runs older than 30 days go for good; younger ones stay; Empty takes all.
+#[test]
+fn trash_expires_after_thirty_days() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join(TRASH_DIR);
+    prepare_trash(&root).unwrap();
+    let now = SystemTime::now();
+    let ms = |d: u64| now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64 - d * 24 * 3600 * 1000;
+    for (id, name) in [(ms(31), "old"), (ms(29), "young"), (ms(1), "new")] {
+        std::fs::create_dir_all(root.join(id.to_string()).join("src")).unwrap();
+        std::fs::write(root.join(id.to_string()).join("src").join(name), b"x").unwrap();
+    }
+    std::fs::create_dir_all(root.join("not-a-run")).unwrap();
+    assert_eq!(expire_trash(&[root.clone()], now, Some(TRASH_MAX_AGE)), 1);
+    assert_eq!(trash_usage(&[root.clone()]).0, 2);
+    assert!(root.join("not-a-run").exists() && root.join(".nomedia").exists());
+    assert_eq!(expire_trash(&[root.clone()], now, None), 2);
+    assert_eq!(trash_usage(&[root.clone()]).0, 0);
+    assert!(root.join(".nomedia").exists());
+}
+
+/// Migration: a run trashed into the old in-app trash is still found (its
+/// root comes from the journal) and still undoes; an emptied old trash folder
+/// is removed.
+#[test]
+fn undo_still_works_for_the_old_in_app_trash() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("inbox");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.log"), b"aa").unwrap();
+    let old_root = t.path().join("files/sorter/trash");
+    let journal = t.path().join("files/sorter/journal.jsonl");
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    let r = delete_rule(&s(&src), false);
+    let eng = engine();
+    let run_id = allocate_run_id(&journal);
+    let p = plan_to_trash(&r, &listing(&r), &DiskDestView, SystemTime::now(), &s(&old_root.join(run_id.to_string()))).unwrap();
+    assert_eq!(wait(&eng, execute(&eng, &r, &p, &journal, run_id).unwrap()), STATE_DONE);
+    let roots = trash_roots_from_journal(&journal);
+    assert_eq!(roots, vec![old_root.clone()]);
+    assert_eq!(trash_usage(&roots), (1, 2));
+    let backend = LocalBackend::new();
+    let token = CancelToken::new();
+    assert_eq!(undo(&journal, &backend, &OpCtx::new(&token), run_id).unwrap().restored, 1);
+    assert_eq!(std::fs::read(src.join("a.log")).unwrap(), b"aa");
+    expire_trash(&roots, SystemTime::now(), Some(TRASH_MAX_AGE));
+    assert!(!old_root.exists(), "the empty old in-app trash should go");
 }

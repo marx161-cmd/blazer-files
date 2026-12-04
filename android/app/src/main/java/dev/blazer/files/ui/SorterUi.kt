@@ -49,23 +49,15 @@ object SorterStore {
 
     fun journal(context: Context): File = File(File(context.filesDir, "sorter"), "journal.jsonl")
 
-    /** Where Delete rules put files (`trash/<run id>/<source>/…`); never on shared storage. */
-    fun trash(context: Context): File = File(File(context.filesDir, "sorter"), "trash")
-
-    /** Files and bytes in the trash (walks it; off the main thread). */
-    fun trashUsage(context: Context): Pair<Int, Long> {
-        var files = 0
-        var bytes = 0L
-        trash(context).walkTopDown().filter { it.isFile }.forEach { files++; bytes += it.length() }
-        return files to bytes
-    }
-
-    /** Deletes everything in the trash for good (off the main thread). */
-    fun emptyTrash(context: Context): Boolean {
-        val t = trash(context)
-        if (!t.exists()) return true
-        return t.listFiles().orEmpty().all { it.deleteRecursively() }
-    }
+    /**
+     * The sorter's trash on every volume its Delete runs used
+     * (`<volume>/.blazer-trash`, plus an old in-app trash if a journal still
+     * names one): 0 usage, 1 Empty trash (for good), 2 expiry (> 30 days).
+     * Null on error.  Blocking: off the main thread.
+     */
+    fun trash(context: Context, action: Int): Map<String, Any?>? =
+        NativeBridge.nativeSortTrash(journal(context).absolutePath.toByteArray(Charsets.UTF_8), action)
+            ?.let { MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8))) }
 
     private fun write(context: Context, list: List<SortRuleSpec>) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -78,7 +70,7 @@ object SorterStore {
  * The sorter screens, as dialogs over the browser like every other tool here:
  * the rule list, the rule editor, the preview (a dry run in Rust), the run
  * (one job in the job list, with progress and cancel) and the history with
- * undo.  Move, Copy and Delete rules (Delete = into the app's trash), run by
+ * undo.  Move, Copy and Delete rules (Delete = into the volume's hidden `.blazer-trash`), run by
  * hand or on arrival (`SorterService`); new Delete rules start off.
  */
 class SorterUi(
@@ -381,7 +373,7 @@ class SorterUi(
                 val it = MiniJson.obj(raw)
                 val src = MiniJson.str(it["src"]).substringAfterLast('/')
                 val dst = MiniJson.str(it["dst"]).let { d ->
-                    if (rule.isDelete) "trash/" + d.substringAfter("/sorter/trash/next/")
+                    if (rule.isDelete) ".blazer-trash/" + d.substringAfter("/.blazer-trash/next/")
                     else d.removePrefix(rule.dest).removePrefix("/")
                 }
                 val tag = when (MiniJson.str(it["outcome"])) {
@@ -414,7 +406,7 @@ class SorterUi(
                 } else if (job < 0) {
                     toast(error ?: ctx.getString(R.string.error_generic))
                 } else {
-                    val target = if (rule.isDelete) SorterStore.trash(ctx).absolutePath else rule.dest
+                    val target = if (rule.isDelete) rule.source else rule.dest
                     Transfers.adopt(activity, job, JobSnapshot.JOB_RUN_PLAN, PathBytes.of(target))
                     showProgress()
                 }
@@ -459,12 +451,15 @@ class SorterUi(
         }
     }
 
-    private fun trashBytes(): ByteArray = SorterStore.trash(ctx).absolutePath.toByteArray(Charsets.UTF_8)
+    /** Null = the source volume's own `.blazer-trash` (chosen in Rust). */
+    private fun trashBytes(): ByteArray? = null
 
     /** The trash's size, and Empty trash (asks first; runs in it can no longer be undone). */
     private fun showTrash() {
         Core.background {
-            val (files, bytes) = SorterStore.trashUsage(ctx)
+            val usage = SorterStore.trash(ctx, 0)
+            val files = MiniJson.long(usage?.get("files")).toInt()
+            val bytes = MiniJson.long(usage?.get("bytes"))
             Core.main {
                 if (activity.isFinishing) return@main
                 val b = AlertDialog.Builder(activity)
@@ -478,7 +473,7 @@ class SorterUi(
                             .setMessage(ctx.getString(R.string.sorter_trash_empty_message, files))
                             .setPositiveButton(R.string.sorter_trash_empty) { _, _ ->
                                 Core.background {
-                                    val ok = SorterStore.emptyTrash(ctx)
+                                    val ok = SorterStore.trash(ctx, 1)?.let { MiniJson.long(it["files"]) == 0L } ?: false
                                     Core.main {
                                         toast(if (ok) ctx.getString(R.string.sorter_trash_emptied) else ctx.getString(R.string.error_generic))
                                     }

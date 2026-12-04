@@ -183,7 +183,8 @@ object NativeBridge {
     // the sorter (a rule is fs_sort::SortRule's serde JSON, see logic/SortRules)
     /**
      * Dry run: JSON with `errors`, counts and up to 400 items; lists files (off
-     * main).  [trash] = the app's trash folder (required for a Delete rule).
+     * main).  [trash] = a trash root for a Delete rule, or null for the source
+     * volume's own `.blazer-trash` (a rename, no copy).
      */
     external fun nativeSortPlan(ctx: Long, rule: ByteArray, trash: ByteArray?): ByteArray?
 
@@ -199,6 +200,9 @@ object NativeBridge {
 
     /** Stops a watcher: 1 stopped, 0 unknown. */
     external fun nativeSortWatchStop(id: Long): Int
+
+    /** The trash: 0 usage, 1 empty, 2 expire > 30 days; JSON `{files, bytes, removed, roots}`. */
+    external fun nativeSortTrash(journal: ByteArray, action: Int): ByteArray?
 
     /** The journal's runs, newest first (JSON array). */
     external fun nativeSortHistory(journal: ByteArray): ByteArray?

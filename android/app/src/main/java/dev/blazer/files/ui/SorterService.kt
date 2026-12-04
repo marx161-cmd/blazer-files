@@ -16,6 +16,7 @@ import android.util.Log
 import dev.blazer.files.Core
 import dev.blazer.files.NativeBridge
 import dev.blazer.files.R
+import dev.blazer.files.logic.MiniJson
 import dev.blazer.files.logic.SortRuleSpec
 
 /**
@@ -24,7 +25,7 @@ import dev.blazer.files.logic.SortRuleSpec
  * (`fs_sort::watch_rule_opts`: inotify on the source folder, an untimed wait
  * while idle, so no wake-ups when nothing arrives).  A file that arrives and
  * settles is planned and run exactly like a manual run — minimum age
- * respected, journal + History → Undo, Delete rules into the app's trash.
+ * respected, journal + History → Undo, Delete rules into the volume's `.blazer-trash` (a rename).
  *
  * Catch-up: when a rule starts watching (service start, app update, boot, a
  * rule edited) and then every [CATCH_UP_MS], the rule runs once as a whole,
@@ -44,7 +45,10 @@ class SorterService : Service() {
 
     private val periodic = object : Runnable {
         override fun run() {
-            Core.background { catchUp(SorterStore.rules(this@SorterService).filter { it.watched }) }
+            Core.background {
+                expireTrash()
+                catchUp(SorterStore.rules(this@SorterService).filter { it.watched })
+            }
             handler.postDelayed(this, CATCH_UP_MS)
         }
     }
@@ -73,6 +77,7 @@ class SorterService : Service() {
 
     /** Background thread: match the running watchers to the stored rules. */
     private fun sync() {
+        expireTrash()
         val wanted = SorterStore.rules(this).filter { it.watched }.associateBy { it.id }
         for ((id, entry) in watches.entries.toList()) {
             val rule = wanted[id]
@@ -124,6 +129,13 @@ class SorterService : Service() {
         }
     }
 
+    /** Trashed runs older than 30 days go for good (service start and each sweep). */
+    private fun expireTrash() {
+        val r = SorterStore.trash(this, 2)
+        val removed = MiniJson.long(r?.get("removed"))
+        if (removed > 0) Log.i(TAG, "trash expiry removed $removed runs")
+    }
+
     private fun stopAll() {
         for ((_, entry) in watches) NativeBridge.nativeSortWatchStop(entry.second)
         watches.clear()
@@ -131,7 +143,8 @@ class SorterService : Service() {
 
     private fun journal(): ByteArray = SorterStore.journal(this).absolutePath.toByteArray(Charsets.UTF_8)
 
-    private fun trash(): ByteArray = SorterStore.trash(this).absolutePath.toByteArray(Charsets.UTF_8)
+    /** Null: Rust puts a Delete rule's files in the source volume's `.blazer-trash`. */
+    private fun trash(): ByteArray? = null
 
     private fun createChannel() {
         val manager = getSystemService(NotificationManager::class.java)

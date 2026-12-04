@@ -1046,3 +1046,18 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortWatchStop(
 ) -> jint {
     jguard(-22, || blazer_sort_watch_stop(id))
 }
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortTrash(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    journal: jbyteArray,
+    action: jint,
+) -> jbyteArray {
+    jguard(std::ptr::null_mut(), || {
+        let Some(journal) = read_byte_array(&env, journal) else {
+            return glue_error(std::ptr::null_mut(), "could not read the journal path");
+        };
+        to_jbytes(&env, blazer_sort_trash(journal.as_ptr(), journal.len(), action))
+    })
+}

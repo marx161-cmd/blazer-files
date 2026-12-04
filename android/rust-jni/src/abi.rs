@@ -1713,3 +1713,13 @@ pub extern "C" fn blazer_sort_watch_stop(id: i64) -> i32 {
         i32::from(id > 0 && crate::sorter::watch_stop(id as u64))
     })
 }
+
+/// The sorter's trash: 0 usage, 1 empty (for good), 2 expire (> 30 days).
+/// JSON `{files, bytes, removed, roots}`.  Blocking: off the main thread.
+#[no_mangle]
+pub extern "C" fn blazer_sort_trash(journal: *const u8, journal_len: usize, action: i32) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        json_blob(path_of(bytes_in(journal, journal_len)).and_then(|j| crate::sorter::trash_json(&j, action)))
+    })
+}

@@ -687,13 +687,157 @@ pub fn plan_to_trash(
     if trash.trim().is_empty() || t == "/" || has_dotdot(trash) {
         return Err(MatchError("the trash folder is not a usable path".into()));
     }
+    // A source inside the trash is never sorted.  A trash inside a source is
+    // fine only under a `.blazer-trash` folder, which listings skip.
+    let in_trash_dir = t.split('/').any(|c| c == TRASH_DIR);
     if rule.sources.iter().any(|s| {
         let src = normalize_rule_path(&s.path);
-        is_under(&t, &src) || is_under(&src, &t)
+        is_under(&src, &t) || (is_under(&t, &src) && !in_trash_dir)
     }) {
         return Err(MatchError("the trash folder overlaps a source".into()));
     }
     plan_inner(rule, listing, dest_view, now, Some(trash.trim_end_matches('/')))
+}
+
+/// The hidden trash folder at the top of each volume.
+pub const TRASH_DIR: &str = ".blazer-trash";
+
+/// Trashed runs older than this are removed for good by [`expire_trash`].
+pub const TRASH_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// The trash root for files under `source`: `<volume>/.blazer-trash`, on the
+/// same volume so a Delete is a plain rename.  The volume is recognised by its
+/// Android spelling (`/sdcard`, `/storage/self/primary`, `/storage/emulated/N`,
+/// `/storage/XXXX-XXXX`), kept in the source's own spelling; anything else is
+/// the mount point found by walking up while `st_dev` stays the same.
+pub fn volume_trash(source: &str) -> Option<PathBuf> {
+    let src = source.trim().trim_end_matches('/');
+    if !src.starts_with('/') || has_dotdot(src) {
+        return None;
+    }
+    let comps: Vec<&str> = src.split('/').filter(|c| !c.is_empty()).collect();
+    let root: Option<String> = match comps.as_slice() {
+        ["sdcard", ..] => Some("/sdcard".into()),
+        ["storage", "self", "primary", ..] => Some("/storage/self/primary".into()),
+        ["storage", "emulated", n, ..] => Some(format!("/storage/emulated/{n}")),
+        ["storage", id, ..] if *id != "emulated" && *id != "self" => Some(format!("/storage/{id}")),
+        _ => None,
+    };
+    let root = match root {
+        Some(r) => PathBuf::from(r),
+        None => {
+            use std::os::unix::fs::MetadataExt;
+            let mut cur = PathBuf::from(src);
+            let dev = std::fs::metadata(&cur).ok()?.dev();
+            while let Some(parent) = cur.parent() {
+                match std::fs::metadata(parent) {
+                    Ok(m) if m.dev() == dev => cur = parent.to_path_buf(),
+                    _ => break,
+                }
+            }
+            cur
+        }
+    };
+    if root == Path::new("/") {
+        return None;
+    }
+    Some(root.join(TRASH_DIR))
+}
+
+/// Creates a trash root with a `.nomedia` file (galleries skip the folder).
+pub fn prepare_trash(root: &Path) -> Result<(), FsError> {
+    std::fs::create_dir_all(root).map_err(|e| FsError::from_io(&e, None))?;
+    let marker = root.join(".nomedia");
+    if !marker.exists() {
+        std::fs::write(&marker, b"").map_err(|e| FsError::from_io(&e, None))?;
+    }
+    Ok(())
+}
+
+/// Every trash root a journal's trash runs used (the parent of each run's
+/// `trash/<run id>` destination), including an old in-app trash, so usage,
+/// Empty trash and expiry reach every volume and older runs stay undoable.
+pub fn trash_roots_from_journal(journal: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(journal) else {
+        return Vec::new();
+    };
+    let mut trash_runs: HashSet<u64> = HashSet::new();
+    let mut starts: Vec<(u64, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        match serde_json::from_str::<JournalLine>(line) {
+            Ok(JournalLine::Start(h)) => starts.push((h.run_id, h.dest_roots)),
+            Ok(JournalLine::Intent { run_id, op, .. }) | Ok(JournalLine::Done { run_id, op, .. }) if op == "trash" => {
+                trash_runs.insert(run_id);
+            }
+            _ => {}
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for (id, dests) in starts {
+        if !trash_runs.contains(&id) {
+            continue;
+        }
+        for d in dests {
+            let p = PathBuf::from(&d);
+            if p.file_name().map(|n| n == id.to_string().as_str()).unwrap_or(false) {
+                if let Some(parent) = p.parent() {
+                    if !roots.iter().any(|r| r == parent) {
+                        roots.push(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// Files and bytes in the given trash roots (`.nomedia` not counted).
+pub fn trash_usage(roots: &[PathBuf]) -> (u64, u64) {
+    fn walk(p: &Path, acc: &mut (u64, u64)) {
+        let Ok(rd) = std::fs::read_dir(p) else { return };
+        for e in rd.flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                walk(&e.path(), acc);
+            } else if e.file_name() != ".nomedia" {
+                acc.0 += 1;
+                acc.1 += m.len();
+            }
+        }
+    }
+    let mut acc = (0, 0);
+    for r in roots {
+        walk(r, &mut acc);
+    }
+    acc
+}
+
+/// Removes trashed runs for good: every run folder (`<run id>`, a
+/// millisecond time) older than `max_age` at `now`, or all of them when
+/// `max_age` is None (Empty trash).  The root and its `.nomedia` stay; an old
+/// in-app trash root left empty is removed.  Returns the run folders removed.
+pub fn expire_trash(roots: &[PathBuf], now: SystemTime, max_age: Option<Duration>) -> usize {
+    let now_ms = now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let mut removed = 0;
+    for root in roots {
+        let Ok(rd) = std::fs::read_dir(root) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(run_ms) = name.parse::<u64>() else { continue };
+            let old = match max_age {
+                None => true,
+                Some(age) => now_ms.saturating_sub(run_ms) > age.as_millis() as u64,
+            };
+            if old && e.path().is_dir() && std::fs::remove_dir_all(e.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        if root.file_name().map(|n| n != TRASH_DIR).unwrap_or(false) {
+            // a legacy in-app trash: gone once empty
+            let _ = std::fs::remove_dir(root);
+        }
+    }
+    removed
 }
 
 fn plan_inner(
@@ -1918,6 +2062,10 @@ pub fn list_rule_files(
                 match e.stat.kind {
                     fs_types::FileKind::Dir => {
                         if !src.recursive || depth + 1 >= src.max_depth as usize {
+                            continue;
+                        }
+                        // The trash is never sorted again, whatever the rule.
+                        if e.name == TRASH_DIR.as_bytes() {
                             continue;
                         }
                         if let Some(k) = e.stat.key {

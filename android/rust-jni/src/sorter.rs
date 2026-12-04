@@ -36,17 +36,40 @@ pub fn validate(rule: &SortRule) -> Vec<String> {
     fs_sort::validate(rule).into_iter().map(|e| e.0).collect()
 }
 
-/// A Delete rule never removes anything: the app hands a trash root and the
-/// run moves its files under `trash/<run id>/`.  Without one it is refused.
+/// A Delete rule never removes anything: its files move into a trash root,
+/// `<run id>/` below it.  With no root given the root is the source's own
+/// volume (`<volume>/.blazer-trash`, `fs_sort::volume_trash`), so the move is
+/// a plain rename; the root gets a `.nomedia` file.
 fn trash_for(rule: &SortRule, trash: Option<&Path>) -> Result<Option<PathBuf>, FsError> {
-    match (&rule.action, trash) {
-        (fs_sort::Action::Delete, Some(t)) if t.is_absolute() => Ok(Some(t.to_path_buf())),
-        (fs_sort::Action::Delete, _) => Err(FsError::with_message(
-            FsErrorKind::NotSupported,
-            "a Delete rule needs the app's trash folder",
-        )),
-        _ => Ok(None),
+    if !matches!(rule.action, fs_sort::Action::Delete) {
+        return Ok(None);
     }
+    let root = match trash {
+        Some(t) if t.is_absolute() => t.to_path_buf(),
+        Some(_) => return Err(FsError::invalid_name("the trash folder must be absolute")),
+        None => rule
+            .sources
+            .first()
+            .and_then(|s| fs_sort::volume_trash(&s.path))
+            .ok_or_else(|| FsError::with_message(FsErrorKind::NotSupported, "no trash folder for this source's volume"))?,
+    };
+    fs_sort::prepare_trash(&root)?;
+    Ok(Some(root))
+}
+
+/// The trash of every volume the journal's Delete runs used (including an
+/// old in-app trash): `action` 0 = usage, 1 = Empty trash (all runs, for
+/// good), 2 = expiry (runs older than 30 days).  JSON `{files, bytes, removed}`.
+pub fn trash_json(journal: &Path, action: i32) -> Result<Value, FsError> {
+    let roots = fs_sort::trash_roots_from_journal(journal);
+    let removed = match action {
+        0 => 0,
+        1 => fs_sort::expire_trash(&roots, SystemTime::now(), None),
+        2 => fs_sort::expire_trash(&roots, SystemTime::now(), Some(fs_sort::TRASH_MAX_AGE)),
+        _ => return Err(FsError::invalid_name("unknown trash action")),
+    };
+    let (files, bytes) = fs_sort::trash_usage(&roots);
+    Ok(json!({ "files": files, "bytes": bytes, "removed": removed, "roots": roots.len() }))
 }
 
 /// List and plan.  `trash_run` is the run's own trash folder for a Delete

@@ -166,9 +166,10 @@ fn delete_rules_go_to_the_trash_and_undo_restores_them() {
     let ctx = blazer_ctx_new(2);
     let rule = rule_json(&src, &src, "Delete", r#"{"Set":["log"]}"#, "");
 
-    // No trash folder: refused before anything is listed or run.
-    assert_ne!(blazer_blob_code(blazer_sort_plan(ctx, rule.as_ptr(), rule.len(), std::ptr::null(), 0)), 0);
-    assert!(blazer_sort_run(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), std::ptr::null(), 0) < 0);
+    // A relative trash folder is refused before anything is listed or run.
+    let rel = "trash";
+    assert_ne!(blazer_blob_code(blazer_sort_plan(ctx, rule.as_ptr(), rule.len(), rel.as_ptr(), rel.len())), 0);
+    assert!(blazer_sort_run(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), rel.as_ptr(), rel.len()) < 0);
     assert!(src.join("x.log").exists());
 
     let p = blob_json(blazer_sort_plan(ctx, rule.as_ptr(), rule.len(), trash.as_ptr(), trash.len()));
@@ -191,9 +192,15 @@ fn delete_rules_go_to_the_trash_and_undo_restores_them() {
     assert_eq!(again, 0, "{}", error_text());
     assert_eq!(blob_json(blazer_sort_history(j.as_ptr(), j.len())).as_array().unwrap().len(), 1);
 
+    // The trash call finds the root through the journal; .nomedia is there.
+    assert!(Path::new(&trash).join(".nomedia").exists());
+    let tj = blob_json(blazer_sort_trash(j.as_ptr(), j.len(), 0));
+    assert_eq!((tj["files"].as_u64(), tj["roots"].as_u64()), (Some(1), Some(1)), "{tj}");
     let u = blob_json(blazer_sort_undo(ctx, j.as_ptr(), j.len(), run_id));
     assert_eq!(u["restored"], 1, "{u}");
     assert_eq!(fs::read(src.join("x.log")).unwrap(), b"xx");
+    let tj = blob_json(blazer_sort_trash(j.as_ptr(), j.len(), 2));
+    assert_eq!(tj["files"].as_u64(), Some(0), "{tj}");
     blazer_ctx_free(ctx);
 }
 
@@ -208,9 +215,6 @@ fn an_arrival_watcher_sorts_and_stops() {
     let ctx = blazer_ctx_new(2);
     let rule = rule_json(&src, &dest, "Move", r#""Any""#, "")
         .replace(r#""on_arrival":null"#, r#""on_arrival":{"quiet_ms":150,"settle_checks":2}"#);
-    // A Delete rule cannot watch without the trash folder.
-    let del = rule_json(&src, &src, "Delete", r#""Any""#, "");
-    assert!(blazer_sort_watch_start(ctx, del.as_ptr(), del.len(), j.as_ptr(), j.len(), std::ptr::null(), 0) < 0);
     // An off rule does not watch.
     let off = rule.replace(r#""enabled":true"#, r#""enabled":false"#);
     assert!(blazer_sort_watch_start(ctx, off.as_ptr(), off.len(), j.as_ptr(), j.len(), std::ptr::null(), 0) < 0);

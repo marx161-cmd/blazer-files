@@ -192,7 +192,7 @@
     <string name="archive_compress_to">%1$s\ninto %2$s</string>
     <!-- sorter (step 4) -->
     <string name="sorter_title">Sorter</string>
-    <string name="sorter_empty">No rules yet. A rule moves, copies or deletes (into the app\'s trash) matching files from one folder, when you run it or as they arrive.</string>
+    <string name="sorter_empty">No rules yet. A rule moves, copies or deletes (into a hidden .blazer-trash) matching files from one folder, when you run it or as they arrive.</string>
     <string name="sorter_new">New rule</string>
     <string name="sorter_history">History</string>
     <string name="sorter_preview">Preview</string>
@@ -228,17 +228,17 @@
         <item quantity="one">Watching %1$d rule</item>
         <item quantity="other">Watching %1$d rules</item>
     </plurals>
-    <string name="sorter_action_delete">Delete (to the app\'s trash)</string>
+    <string name="sorter_action_delete">Delete (to the hidden .blazer-trash)</string>
     <string name="sorter_on_arrival">Run on arrival (watch the folder)</string>
     <string name="sorter_turn_on">Turn on</string>
     <string name="sorter_turn_off">Turn off</string>
     <string name="sorter_delete_starts_off">Delete rules start off. Preview it, then turn it on in the rule\'s menu.</string>
-    <string name="sorter_turn_on_delete">Turn on \"%1$s\"? Matching files will be moved to the app\'s trash%2$s. History → Undo puts them back until the trash is emptied.</string>
+    <string name="sorter_turn_on_delete">Turn on \"%1$s\"? Matching files will be moved to the hidden .blazer-trash folder of their storage%2$s. History → Undo puts them back until the trash is emptied; after 30 days they are removed for good.</string>
     <string name="sorter_turn_on_delete_arrival">, also as soon as they arrive</string>
     <string name="sorter_is_off">This rule is off. Turn it on in its menu first.</string>
     <string name="sorter_nothing_to_do">Nothing to do: no file matches right now.</string>
     <string name="sorter_trash">Trash…</string>
-    <string name="sorter_trash_info">%1$d files, %2$s in the app\'s trash.</string>
+    <string name="sorter_trash_info">%1$d files, %2$s in .blazer-trash. Runs older than 30 days are removed for good.</string>
     <string name="sorter_trash_empty">Empty trash</string>
     <string name="sorter_trash_empty_message">Delete the %1$d files in the trash for good? Their runs can no longer be undone.</string>
     <string name="sorter_trash_emptied">Trash emptied</string>

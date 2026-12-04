@@ -4,7 +4,8 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
+Last updated: 2026-12-04 12:30 by Claude Code (step 6: Immich, branch
+`step6-immich`). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
 that: 2026-12-03 23:59 by Claude Code (fix round + partial phone
@@ -22,6 +23,123 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Step 6 — Immich (2026-12-04, branch `step6-immich` from `main` 972b939, not merged, not pushed)
+
+**What it is.** Immich (comintern, 2.7.5, `http://100.109.55.11:2283`) is a
+fourth place type next to SFTP/SMB. Core: `rust/crates/fs-net/src/immich/`
+(`vfs.rs` tree + names + dates, `api.rs` REST over `ureq` 3 without TLS,
+`mod.rs` the `Backend`), `RootSpec::Immich { host, port }`, spec
+`immich://api@host:port`, the API key is the place secret (`blazer_secrets`).
+- Tree: `Timeline/<yyyy>/<mm>` (server buckets, `visibility=timeline`, so
+  **archived assets are not listed**, as in the Immich app), `Albums/<album>`,
+  `People/<name>` (named, visible people), `Search/<query>` (smart search;
+  falls back to a file-name search when the server answers 5xx). Files carry
+  the original name, EXIF byte size, `fileCreatedAt`, MIME. Same name twice in
+  one folder: later ones get ` ~<8 id chars>`; duplicate album names too.
+- 350 ms guard: a server not heard from for 20 s is TCP-probed first
+  (`probe_timeout`), so away from the tailnet a call fails in ~350 ms.
+- Originals stream (`/original`, HTTP ranges for random access; `read_at`
+  fills the buffer — see fix below). Thumbnails from `/thumbnail`
+  (WebP small / JPEG preview) into the shared `cacheDir/thumbs` cache.
+- Uploads: the job engine's temp is a local staging file
+  (`cacheDir/immich-staging`), the rename to the final name is the upload:
+  SHA-1 → `bulk-upload-check` (duplicate = nothing sent) → multipart
+  `POST /assets` with the source mtime as file date → album add when the
+  target is `Albums/<album>`. Copy of an asset into an album inside the place
+  = `copy_native` = album add only ("Add to album…" in the row menu). A new
+  folder in `Albums` = a new album. Nothing on the server is ever deleted,
+  renamed, moved or changed (backend refuses; pane refuses Delete/Rename/Move/
+  Cut on Immich sources with a toast; paste only into Timeline, Albums or an
+  album).
+- Pane: dialog type "Immich (photos)" (server URL + API key), server
+  thumbnails, Find = `Search/<query>`, row menu Open (our provider URI, streamed)
+  / Info / Copy / Add to album…; the warm-up lists `/Albums` (tests the key).
+- Provider: Immich root `net<id>` with `FLAG_SUPPORTS_SEARCH`
+  (`querySearchDocuments` = `Search/<query>`), files advertise only
+  `FLAG_SUPPORTS_THUMBNAIL` (`openDocumentThumbnail` from the server through
+  the cache), upload folders `FLAG_DIR_SUPPORTS_CREATE` only once writable.
+  `NetworkGate`: IMMICH **read-verified** (published), **not write-verified**
+  (provider create+write never ran on the phone), so the provider root
+  advertises search only (flags=8).
+- API key: the vault-stream key (`~/homelab/vault-stream/.env`) is in the app
+  (typed into the dialog on the hidden display). A dedicated "blazer-files" key
+  could not be made: that key lacks `apiKey.create` (it also lacks
+  `asset.delete`, which suits this app).
+- Commits: `a0a2046` core + bridge, `0f591d4` app, then the phone fixes
+  (Open needs published roots, provider search root id `net101:`, `/Search`
+  never cached + search runs before the tree walks to it, `read_at` fills the
+  buffer, IMMICH out of the write gate).
+- Tests: fs-net Immich unit 15 (offline), live 4 (`BLAZER_IMMICH_LIVE=1 cargo
+  test -p fs-net --test immich_live -- --test-threads=1`; read-only except the
+  test album), rust-jni +2, gradle +8 per flavour (`ImmichPlaceTest`).
+  Suite totals: see "Installed" below.
+- **Phone-tested (hidden display, 12:05-12:20)**: place added through the
+  dialog → "connected"; root shows Timeline/Albums/People/Search; Timeline
+  years; `Albums/blazer-test` lists with server thumbnails; **Open** → chooser
+  → MiXplorer image viewer showed the original; **upload**: copy of
+  `/sdcard/blazer-test/imm/blazer-phone.png` (mtime 2026-06-15 11:00) and paste
+  into `Albums/blazer-test` → asset on the server with the same SHA-1, date
+  2026-06-15 09:00Z, in the album, thumbnail in the pane; Delete on an Immich
+  file → refused with the toast; Find "blazer" → `Search/blazer` with both
+  files. Provider (as root, `content`): roots list `net101:` Immich flags=8,
+  children of the root and of `Search/blazer`, `content read` of an original
+  byte-exact (md5 match) after the `read_at` fix (before: 763 of 1642 B).
+- **Code-only / not run on the phone**: provider create+write upload (`content
+  call` cannot pass a URI extra; no probe app source left) — hence not
+  write-gated; `querySearchDocuments` through a real picker (the shell sends
+  no query arg; the children of the same folder were checked);
+  `openDocumentThumbnail` from another app (same cache code as the pane rows,
+  which work); Add to album from the pane dialog (428 albums to scroll; the
+  same `copy_native` path ran in the live test); People/Timeline months on the
+  phone (live tests on comrade); away-from-tailnet (unit test: ~instant
+  Timeout on a closed port).
+- Server facts found: smart search fails ("Failed to search smart") because
+  Immich's ML URL is `http://100.108.8.60:3014` and nothing listens there
+  (`immich-ml-baremetal.service` on comrade is disabled) — owner decision.
+  Months: `timeline/buckets` without a visibility filter counts archived
+  assets (2026-04: 5568 vs 651 on the timeline).
+- Test data on the server: album `blazer-test` (made by the live test) with
+  `blazer-test.png` (32×32, from comrade) and `blazer-phone.png` (24×24, from
+  the phone). Nothing else was added or touched. On the phone:
+  `/sdcard/blazer-test/imm/blazer-phone.png`.
+- Known limits: the Immich root row shares the pane path `/` with Device root /
+  Root (uid 0), so their chevrons show expanded together and the first tap on
+  the Immich row may only collapse (tap again); year/month folder times show
+  01:00 (UTC midnight in local time); a file pasted under a name that the
+  server already holds by checksum shows under the server's original name; a
+  stalled original stream fails only after the 30 s read timeout.
+- **Suites on `10eea0a`**: rust workspace **421** (`--no-fail-fast`, the 4
+  live tests print SKIPPED without the env var), rust-jni **72**, gradle **305
+  per flavour** (1 skipped each), lint 0 errors.
+- **Installed 2026-12-04 12:22:07**: `0.2-system` vc 3600, md5
+  `b22205296c0820bd92ea121f68faa18e`, 22,229,421 B, built from `10eea0a`;
+  copy `~/tmp_flash/blazer-files/blazer-0.2-system-10eea0a-b2220529.apk`. After
+  install: `content read` of an Immich original byte-exact again. Way back:
+  `blazer-0.2-system-b43c3c0-b0a9ab26.apk` there (step 5b, 11:22) and
+  `BLAZER_SYSAPP_INSTALL_OK=1 adb install -r -t -d`. The Immich place (id 101)
+  stays in the app's store (an older build drops the unknown line on its next save of places).
+- Hidden-display note: closing a `pixel-vscreen` session crashed SystemUI once
+  at 12:12:29 (crDroid battery bar on the decorated hidden display); the tool
+  now starts scrcpy with `--no-vd-system-decorations`, the app launches fine
+  without decorations, and a stop with it left `logcat -b crash` empty.
+
+**Open questions for the owner (step 6):**
+1. Delete in Immich: off on purpose (backend refuses). Want "remove from
+   album" (no asset delete) and/or a real delete to Immich's trash later?
+2. A dedicated API key: the vault-stream key in the app cannot create keys;
+   make a "blazer-files" key in the Immich UI (asset read/upload/download,
+   album read/create, albumAsset.create, person.read, timeline.read) and swap
+   it in via the place's edit dialog?
+3. Smart search needs Immich's ML (`100.108.8.60:3014`, the disabled
+   `immich-ml-baremetal.service` on comrade). Start it, or keep the file-name
+   fallback?
+4. Image picks: should `GET_CONTENT image/*` keep going to the Immich photo
+   picker (`codes.dreaming.cloudmedia`), or through Blazer's picker, which now
+   offers the Immich root (read-only for other apps)?
+5. Archived assets are hidden in Timeline (as in Immich). Add an
+   `Archive` folder?
+6. Merge `step6-immich` into `main`?
 
 ## Step 5b — volume trash (2026-12-04 11:20, branch `step5`; `main` = bb70e39)
 

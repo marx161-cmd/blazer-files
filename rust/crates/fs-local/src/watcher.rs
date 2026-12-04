@@ -7,6 +7,10 @@
 //! re-list (transient EACCES/EIO/FUSE hiccup) is reported as `overflow = true`
 //! and the watcher keeps running: the next event retries.  Deleting the watched
 //! directory itself sends one final diff with `ended = true` and stops.
+//!
+//! The thread sleeps in `poll` with no timeout (an eventfd wakes it to stop),
+//! so an idle watcher costs no wake-ups: the sorter's on-arrival watchers run
+//! for days in the background.
 
 use std::collections::{HashMap, HashSet};
 use std::mem::MaybeUninit;
@@ -23,7 +27,6 @@ use rustix::io::Errno;
 use crate::fsutil::errno_err;
 use crate::local::LocalBackend;
 
-const POLL_NS: i64 = 50_000_000;
 const QUIET_NS: i64 = 20_000_000;
 const MAX_DRAINS: usize = 50;
 
@@ -54,6 +57,11 @@ pub fn start(
     let dir_bytes = dir.to_bytes();
     let wd = inotify::add_watch(&inot, dir_bytes.as_slice(), flags)
         .map_err(|e| errno_err(e, &dir))?;
+    let wake = Arc::new(
+        rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK)
+            .map_err(|e| errno_err(e, &dir))?,
+    );
+    let wake_thread = Arc::clone(&wake);
 
     let baseline = backend.list_entries(&dir, &cx)?;
 
@@ -67,7 +75,7 @@ pub fn start(
         .name("blazer-inotify".into())
         .spawn(move || {
             *thread_id_writer.lock().unwrap() = Some(std::thread::current().id());
-            run(inot, wd, backend2, dir2, baseline, sink, stop_thread);
+            run(inot, wd, &wake_thread, backend2, dir2, baseline, sink, stop_thread);
         })
         .map_err(|e| FsError::with_message(fs_types::FsErrorKind::Io { errno: 0 }, e.to_string()))?;
 
@@ -81,11 +89,13 @@ pub fn start(
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 
-    Ok(Box::new(InotifyWatcher { stop, handle: Some(handle), thread_id: id }))
+    Ok(Box::new(InotifyWatcher { stop, wake, handle: Some(handle), thread_id: id }))
 }
 
 struct InotifyWatcher {
     stop: Arc<AtomicBool>,
+    /// Written once on stop so the thread leaves its untimed `poll`.
+    wake: Arc<rustix::fd::OwnedFd>,
     handle: Option<JoinHandle<()>>,
     thread_id: Option<ThreadId>,
 }
@@ -93,6 +103,7 @@ struct InotifyWatcher {
 impl WatchGuard for InotifyWatcher {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
         let self_join = self
             .thread_id
             .map(|id| id == std::thread::current().id())
@@ -102,7 +113,7 @@ impl WatchGuard for InotifyWatcher {
                 let _ = h.join();
             }
             // When dropped from inside the sink callback, the thread is us:
-            // detaching is correct (it exits at the next poll, <= 50 ms).
+            // detaching is correct (it sees the flag when the sink returns).
         }
     }
 }
@@ -149,9 +160,11 @@ fn diff(old: &[DirEntry], new: &[DirEntry], overflow: bool, ended: bool) -> Watc
     WatchDiff { added, removed, changed, overflow, ended }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     inot: rustix::fd::OwnedFd,
     wd: i32,
+    wake: &rustix::fd::OwnedFd,
     backend: LocalBackend,
     dir: BPath,
     mut baseline: Vec<DirEntry>,
@@ -166,9 +179,15 @@ fn run(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let mut fds = [PollFd::new(&inot, PollFlags::IN)];
-        let timeout = Timespec { tv_sec: 0, tv_nsec: POLL_NS };
-        let _ = poll(&mut fds, Some(&timeout));
+        {
+            let mut fds = [PollFd::new(&inot, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
+            // No timeout: an idle watcher must not wake the CPU.  Stop writes
+            // the eventfd; EINTR just loops.
+            let _ = poll(&mut fds, None::<&Timespec>);
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
 
         let mut events = 0usize;
         let mut overflow = false;
@@ -258,6 +277,45 @@ mod tests {
     fn recv_diff(rx: &mpsc::Receiver<WatchDiff>) -> WatchDiff {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("watcher must deliver a diff within 5s")
+    }
+
+    /// The thread sleeps in an untimed poll: it must still stop at once, and
+    /// an idle watcher must not burn CPU (no periodic wake-ups).
+    #[test]
+    fn an_idle_watcher_sleeps_and_stops_promptly() {
+        let tmp = tempfile::Builder::new()
+            .prefix("blazer-watch-idle-")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let backend = LocalBackend::new();
+        let mut guard = backend.watch(&bp(tmp.path()), Box::new(|_| {})).unwrap();
+        // The watcher thread's schedstat run count must not grow while idle.
+        let task = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| {
+                std::fs::read_to_string(e.path().join("comm"))
+                    .map(|c| c.trim() == "blazer-inotify")
+                    .unwrap_or(false)
+            });
+        if let Some(task) = task {
+            let switches = |p: &std::path::Path| -> u64 {
+                std::fs::read_to_string(p.join("status"))
+                    .unwrap()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap()
+            };
+            std::thread::sleep(Duration::from_millis(100));
+            let a = switches(&task.path());
+            std::thread::sleep(Duration::from_millis(600));
+            let b = switches(&task.path());
+            assert!(b - a <= 3, "idle watcher woke {} times in 600 ms", b - a);
+        }
+        let t = std::time::Instant::now();
+        guard.stop();
+        assert!(t.elapsed() < Duration::from_millis(500), "stop took {:?}", t.elapsed());
     }
 
     #[test]

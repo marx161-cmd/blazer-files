@@ -287,31 +287,42 @@ mod tests {
             .prefix("blazer-watch-idle-")
             .tempdir_in(std::env::temp_dir())
             .unwrap();
+        // Other tests run watchers in parallel: ours is the one thread named
+        // blazer-inotify that appears with it (skip the count if unclear).
+        let inotify_tids = || -> std::collections::HashSet<String> {
+            std::fs::read_dir("/proc/self/task")
+                .map(|r| {
+                    r.filter_map(|e| e.ok())
+                        .filter(|e| {
+                            std::fs::read_to_string(e.path().join("comm"))
+                                .map(|c| c.trim() == "blazer-inotify")
+                                .unwrap_or(false)
+                        })
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let before = inotify_tids();
         let backend = LocalBackend::new();
         let mut guard = backend.watch(&bp(tmp.path()), Box::new(|_| {})).unwrap();
-        // The watcher thread's schedstat run count must not grow while idle.
-        let task = std::fs::read_dir("/proc/self/task")
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .find(|e| {
-                std::fs::read_to_string(e.path().join("comm"))
-                    .map(|c| c.trim() == "blazer-inotify")
-                    .unwrap_or(false)
-            });
-        if let Some(task) = task {
-            let switches = |p: &std::path::Path| -> u64 {
-                std::fs::read_to_string(p.join("status"))
-                    .unwrap()
-                    .lines()
-                    .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
-                    .map(|v| v.trim().parse().unwrap())
-                    .unwrap()
-            };
+        let new: Vec<String> = inotify_tids().difference(&before).cloned().collect();
+        let switches = |tid: &str| -> Option<u64> {
+            std::fs::read_to_string(format!("/proc/self/task/{tid}/status"))
+                .ok()?
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                .and_then(|v| v.trim().parse().ok())
+        };
+        if let [tid] = new.as_slice() {
             std::thread::sleep(Duration::from_millis(100));
-            let a = switches(&task.path());
-            std::thread::sleep(Duration::from_millis(600));
-            let b = switches(&task.path());
-            assert!(b - a <= 3, "idle watcher woke {} times in 600 ms", b - a);
+            if let (Some(a), Some(b)) = (switches(tid), {
+                std::thread::sleep(Duration::from_millis(600));
+                switches(tid)
+            }) {
+                // The old 50 ms poll made about 12 switches here.
+                assert!(b - a <= 2, "idle watcher woke {} times in 600 ms", b - a);
+            }
         }
         let t = std::time::Instant::now();
         guard.stop();

@@ -46,6 +46,12 @@ class TreeAdapter(
      */
     var thumbFile: ((Row) -> java.io.File?)? = null
 
+    /** A file whose thumbnail a server makes (Immich): its cache key and fetch. */
+    class RemoteThumb(val key: String, val fetch: (large: Boolean) -> ByteArray?)
+
+    /** Rows of a server that makes thumbnails (an Immich place), or null. */
+    var remoteThumb: ((Row) -> RemoteThumb?)? = null
+
     private var rows: List<Row> = emptyList()
     private var checked: Selection = Selection()
     private var currentPath: PathBytes? = null
@@ -188,13 +194,19 @@ class TreeAdapter(
         if (dir || row.isRootRow) return
         val mime = row.mimeString()
         if (!Thumbnails.canThumb(mime)) return
-        val file = thumbFile?.invoke(row) ?: return
         val size = row.size()
         val mtimeMs = (row.mtimeNs() ?: 0L) / 1_000_000L
         val show = { bmp: android.graphics.Bitmap ->
             holder.icon.clearColorFilter()
             holder.icon.scaleType = ImageView.ScaleType.CENTER_CROP
             holder.icon.setImageBitmap(bmp)
+        }
+        val file = thumbFile?.invoke(row)
+        if (file == null) {
+            val remote = remoteThumb?.invoke(row) ?: return
+            Thumbnails.cachedRemote(remote.key, size, mtimeMs, iconPx)?.let { show(it); return }
+            Thumbnails.requestRemote(holder.icon, remote.key, size, mtimeMs, iconPx, remote.fetch, show)
+            return
         }
         Thumbnails.cached(file, size, mtimeMs, iconPx)?.let { show(it); return }
         Thumbnails.request(holder.icon, file, size, mtimeMs, mime, iconPx, show)

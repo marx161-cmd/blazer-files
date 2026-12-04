@@ -49,6 +49,12 @@ object NativeBridge {
      */
     external fun nativeSmbShares(spec: ByteArray, secret: ByteArray?): ByteArray?
 
+    /** The app's cache folder: Immich uploads are staged under it. */
+    external fun nativeSetCacheDir(ctx: Long, path: ByteArray): Int
+
+    /** An Immich asset's server thumbnail (WebP; [large] = JPEG preview), or null. */
+    external fun nativeImmichThumb(ctx: Long, location: ByteArray, large: Boolean): ByteArray?
+
     // listings
     external fun nativeList(
         ctx: Long,

@@ -10,6 +10,7 @@ import android.provider.DocumentsContract.Document
 import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
 import android.webkit.MimeTypeMap
+import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
@@ -122,6 +123,8 @@ class BlazerDocumentsProvider : DocumentsProvider() {
     private fun rootFlagsOf(root: DocIds.Root): Int {
         if (root.kind != DocIds.Kind.NETWORK) return DocumentOps.rootFlags(root.kind)
         val place = netPlaces[root.id] ?: return DocumentOps.rootFlags(root.kind, netWrites = false)
+        // Immich: smart search on top of the place's own create answer.
+        if (place.isImmich) return ImmichRules.rootFlags(NetworkGate.allows(place))
         return DocumentOps.rootFlags(root.kind, netWrites = NetworkGate.allows(place))
     }
 
@@ -422,6 +425,9 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         signal: CancellationSignal?,
     ): AssetFileDescriptor {
         val doc = published(documentId)
+        netPlaceOrNull(doc)?.takeIf { it.isImmich }?.let { place ->
+            return immichThumbnail(doc, place, sizeHint, signal)
+        }
         if (kindOf(doc) != DocIds.Kind.LOCAL) throw FileNotFoundException("no thumbnail: $documentId")
         val file = fileFor(doc)
         if (!file.isFile) throw FileNotFoundException("no thumbnail: $documentId")
@@ -434,6 +440,51 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         } ?: throw FileNotFoundException("no thumbnail: $documentId")
         val fd = ParcelFileDescriptor.open(thumb, ParcelFileDescriptor.MODE_READ_ONLY)
         return AssetFileDescriptor(fd, 0, AssetFileDescriptor.UNKNOWN_LENGTH)
+    }
+
+    /**
+     * An Immich asset's thumbnail: the server's own (small WebP, or the large
+     * preview for a big [sizeHint]), kept in the shared thumbnail cache.
+     */
+    private fun immichThumbnail(
+        doc: DocIds.Doc,
+        place: Place,
+        sizeHint: Point?,
+        signal: CancellationSignal?,
+    ): AssetFileDescriptor {
+        val context = context ?: throw FileNotFoundException("provider not attached")
+        val px = sizeHint?.let { maxOf(it.x, it.y) } ?: ThumbRules.SMALL
+        val location = netLocation(doc)
+        val stat = ProviderIo.stat(location).value
+            ?: throw FileNotFoundException("no thumbnail: ${DocIds.encode(doc)}")
+        val key = place.spec(0) + String(DocumentOps.netPathOf(place, doc.rel).bytes, Charsets.UTF_8)
+        val file = Thumbnails.remoteDisk(
+            context,
+            key,
+            stat.entry.size,
+            (stat.entry.mtimeNs ?: 0L) / NANOS_PER_MILLI,
+            px,
+            signal,
+        ) { large -> ProviderIo.immichThumb(location, large) }
+            ?: throw FileNotFoundException("no thumbnail: ${DocIds.encode(doc)}")
+        val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        return AssetFileDescriptor(fd, 0, AssetFileDescriptor.UNKNOWN_LENGTH)
+    }
+
+    /**
+     * Search in an Immich root: the place's `/Search/<query>` folder, which
+     * the server fills with its smart (CLIP) search results.  Other roots do
+     * not advertise search.
+     */
+    override fun querySearchDocuments(rootId: String, query: String, projection: Array<out String>?): Cursor {
+        ensurePlaces()
+        val place = netPlaces[rootId]?.takeIf { it.isImmich }
+            ?: throw UnsupportedOperationException("search is not supported in $rootId")
+        val path = ImmichRules.searchPath(query) ?: return MatrixCursor(DOCUMENT_COLUMNS, 0)
+        val encoded = DocUri.netDocumentIdAt(place, path.toByteArray(Charsets.UTF_8))
+            ?: throw FileNotFoundException("cannot address the search for '$query'")
+        val folder = published(encoded)
+        return coreChildren(folder, netLocation(folder))
     }
 
     /**
@@ -1139,7 +1190,23 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         // Named arguments on purpose: `mtimeMs` and `size` are both `Long?`, and
         // swapping them would compile and silently mis-fill two columns.
         val kind = kindOf(doc)
-        val netWrites = netPlaceOrNull(doc)?.let { NetworkGate.allows(it) } == true
+        val place = netPlaceOrNull(doc)
+        val netWrites = place?.let { NetworkGate.allows(it) } == true
+        if (place != null && place.isImmich) {
+            // Immich: thumbnails on files, uploads/albums into folders; never a
+            // change to what is on the server.
+            val path = String(DocumentOps.netPathOf(place, doc.rel).bytes, Charsets.UTF_8)
+            val values = documentRowValues(
+                documentId = DocIds.encode(doc),
+                displayName = displayName,
+                mime = mime,
+                mtimeMs = mtimeMs,
+                size = size,
+                flags = ImmichRules.documentFlags(mime == Document.MIME_TYPE_DIR, path, netWrites),
+            )
+            for (value in values) row.add(value)
+            return
+        }
         val values = documentRowValues(
             documentId = DocIds.encode(doc),
             displayName = displayName,

@@ -38,7 +38,10 @@ import dev.blazer.files.logic.EntryNames
 import dev.blazer.files.logic.FileClipboard
 import dev.blazer.files.logic.GlassPalette
 import dev.blazer.files.logic.IconTable
+import dev.blazer.files.logic.ImmichRules
+import dev.blazer.files.logic.PaneLocation
 import dev.blazer.files.logic.NetStates
+import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
@@ -373,6 +376,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             return
         }
         if (move && refuseArchiveSources(targets)) return
+        if (move && refuseImmichSources(source, targets)) return
         source.jobSourcesAsync(targets) { sources ->
             if (sources == null) return@jobSourcesAsync
             FileClipboard.put(targets, sources, move)
@@ -403,7 +407,14 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             getString(R.string.action_new_folder),
             getString(R.string.action_new_file),
         )
-        if (source.currentLocation().isReadOnly) {
+        val here = source.currentLocation()
+        if (here.isImmich) {
+            // Immich: a folder in Albums is a new album; files arrive by copy.
+            if (ImmichRules.acceptsFolders(here.path.display)) promptNewEntry(source, directory = true)
+            else toast(ImmichRules.NO_PASTE_HERE)
+            return
+        }
+        if (here.isReadOnly) {
             toast(getString(R.string.archive_read_only))
             return
         }
@@ -490,6 +501,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             return
         }
         if (refuseArchiveSources(targets)) return
+        if (refuseImmichSources(source, targets)) return
         val target = targets[0]
         val input = EditText(this)
         input.setText(target.name)
@@ -536,6 +548,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             return
         }
         if (refuseArchiveSources(targets)) return
+        if (refuseImmichSources(source, targets)) return
         confirmDestructive(R.string.action_delete, targets) { startDelete(source, targets) }
     }
 
@@ -645,6 +658,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             return
         }
         if (move && refuseArchiveSources(source.selectedItems())) return
+        if (move && refuseImmichSources(source, source.selectedItems())) return
         destinationMode = true
         destinationMove = move
         destinationSource = source
@@ -670,7 +684,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             // one value with its own kind (review R3).
             val destPane = activeFragment()
             if (destPane.currentLocation().isReadOnly) {
-                toast(getString(R.string.archive_read_only))
+                toast(readOnlyText(destPane.currentLocation()))
                 return@setOnClickListener
             }
             destinationMode = false
@@ -783,7 +797,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         }
         val place = dest.currentLocation()
         if (place.isReadOnly) {
-            toast(getString(R.string.archive_read_only)); return
+            toast(readOnlyText(place)); return
         }
         if (snap.move && FileClipboard.allLiveIn(place.path)) {
             toast(getString(R.string.clipboard_already_here)); return
@@ -857,6 +871,91 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         toast(getString(R.string.archive_read_only))
         return true
     }
+
+    // ------------------------------------------------------------------
+    // Immich
+
+    /**
+     * Open an Immich original in another app: a `content://` URI of our own
+     * provider, which streams it from the server (ranged reads), with a read
+     * grant for the app that opens it.
+     */
+    override fun onOpenRequested(source: PaneFragment, row: Row) {
+        val place = source.placeAt(row.parentPath)
+        val docId = place?.let { DocUri.netDocumentIdAt(it, row.pathBytes.bytes) }
+        if (place == null || docId == null || !NetworkGate.publishes(place)) {
+            toast(getString(R.string.error_generic))
+            return
+        }
+        val uri = android.provider.DocumentsContract.buildDocumentUri(DocUri.authority(packageName), docId)
+        val mime = row.mimeString() ?: "application/octet-stream"
+        val view = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(Intent.createChooser(view, row.name()))
+        } catch (e: android.content.ActivityNotFoundException) {
+            toast(getString(R.string.error_generic))
+        }
+    }
+
+    /**
+     * Copy the ticked Immich files into an album the owner picks from the
+     * server's list.  Inside one server this is no transfer at all: the core
+     * only tells Immich the album (`copy_native`), and an asset already in
+     * the album stays as it is.
+     */
+    override fun onAddToAlbumRequested(source: PaneFragment) {
+        val targets = source.selectedItems().filter { !it.isDir }
+        if (targets.isEmpty()) {
+            toast(getString(R.string.picker_none))
+            return
+        }
+        val here = source.locationAt(targets.first().parent)
+        if (!here.isImmich) return
+        val albums = PaneLocation(Core.KIND_NET, PathBytes.of(ImmichRules.ALBUMS), here.netSpec)
+        Core.net {
+            val id = NativeBridge.nativeList(Core.ctx, albums.toBridge(), 0, false, false)
+            val bytes = if (id > 0) NativeBridge.nativeListBytes(Core.ctx, id) else null
+            if (id > 0) NativeBridge.nativeListFree(Core.ctx, id)
+            val error = if (bytes == null) Core.lastError() else null
+            val names = bytes?.let { b ->
+                val model = dev.blazer.files.wire.ListingModel(b)
+                (0 until model.positions).mapNotNull { pos ->
+                    val e = model.entryIndexAt(pos)
+                    if (e >= 0 && model.isDir(e)) model.nameBytes(e) else null
+                }
+            }
+            Core.main {
+                if (isFinishing) return@main
+                when {
+                    names == null -> toast(error ?: getString(R.string.error_generic))
+                    names.isEmpty() -> toast(getString(R.string.immich_no_albums))
+                    else -> AlertDialog.Builder(this)
+                        .setTitle(R.string.immich_albums_title)
+                        .setItems(names.map { String(it, Charsets.UTF_8) }.toTypedArray()) { _, which ->
+                            startTransfer(source, targets, albums.child(names[which]), false)
+                        }
+                        .setNegativeButton(R.string.action_cancel, null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    /**
+     * True (and told) when any of [targets] is on an Immich place: nothing on
+     * the server is deleted, renamed or moved from this app.
+     */
+    private fun refuseImmichSources(source: PaneFragment, targets: List<SelectionEntry>): Boolean {
+        if (targets.none { it.kind == Core.KIND_NET && source.locationAt(it.parent).isImmich }) return false
+        toast(ImmichRules.NO_CHANGES)
+        return true
+    }
+
+    /** The refusal text for a read-only destination. */
+    private fun readOnlyText(location: PaneLocation): String =
+        if (location.isImmich) ImmichRules.NO_PASTE_HERE else getString(R.string.archive_read_only)
 
     private fun isArchiveLocation(bytes: ByteArray): Boolean =
         bytes.isNotEmpty() && bytes[0].toInt() == Core.KIND_ARCHIVE
@@ -1188,7 +1287,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private fun showPlaceDialog(existing: Place? = null) {
         // The picker has no network place editor (see the menu guard in onCreate).
         if (isPicker()) return
-        val protos = arrayOf(Proto.SFTP, Proto.SMB)
+        val protos = arrayOf(Proto.SFTP, Proto.SMB, Proto.IMMICH)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(12), dp(24), dp(4))
@@ -1197,7 +1296,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             adapter = ArrayAdapter(
                 this@PaneActivity,
                 android.R.layout.simple_spinner_dropdown_item,
-                listOf(getString(R.string.net_proto_sftp), getString(R.string.net_proto_smb)),
+                listOf(
+                    getString(R.string.net_proto_sftp),
+                    getString(R.string.net_proto_smb),
+                    getString(R.string.net_proto_immich),
+                ),
             )
             setSelection(protos.indexOf(existing?.proto ?: Proto.SFTP).coerceAtLeast(0))
         }
@@ -1245,6 +1348,18 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         fun syncFields() {
             val proto = protos[protoSpinner.selectedItemPosition]
             val smb = proto == Proto.SMB
+            val immich = proto == Proto.IMMICH
+            // Immich: a server URL and an API key; no user, no folder.
+            address.hint = getString(if (immich) R.string.net_place_immich_address else R.string.net_place_address)
+            password.hint = getString(
+                when {
+                    immich && existing != null -> R.string.net_place_api_key_keep
+                    immich -> R.string.net_place_api_key
+                    existing == null -> R.string.net_place_password
+                    else -> R.string.net_place_password_keep
+                }
+            )
+            start.visibility = if (immich) View.GONE else View.VISIBLE
             if (!smb) {
                 // Hide AND clear: a hidden field must not travel.  A leftover SMB
                 // domain reached the parser and refused the very address on
@@ -1378,7 +1493,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     /** A place's address as the dialog edits it: `user@host:port`, no domain. */
     private fun authorityText(place: Place): String =
-        place.user + "@" + place.hosts.first() + ":" + place.port
+        if (place.isImmich) "http://" + place.hosts.first() + ":" + place.port
+        else place.user + "@" + place.hosts.first() + ":" + place.port
 
     /**
      * A place row's long press: edit its authority or remove it.  Only a place

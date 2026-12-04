@@ -44,6 +44,10 @@ object Core {
     @Volatile
     private var handle = 0L
 
+    /** Set by the app before the first native call (Immich upload staging). */
+    @Volatile
+    var cacheDir: String? = null
+
     val ctx: Long
         get() {
             if (handle == 0L) {
@@ -51,6 +55,7 @@ object Core {
                     if (handle == 0L) {
                         val h = NativeBridge.nativeContextNew(2)
                         if (h == 0L) error("native context could not be created")
+                        cacheDir?.let { NativeBridge.nativeSetCacheDir(h, it.toByteArray(Charsets.UTF_8)) }
                         handle = h
                     }
                 }

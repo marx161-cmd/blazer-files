@@ -27,13 +27,20 @@ class PaneLocation(
     val isNet: Boolean get() = kind == KIND_NET
     val isArchive: Boolean get() = kind == KIND_ARCHIVE
 
-    /** Archives are read-only: nothing may be created, moved or pasted into one. */
-    val isReadOnly: Boolean get() = isArchive
+    /** An Immich place (`immich://` spec). */
+    val isImmich: Boolean get() = isNet && netSpec?.startsWith("immich://") == true
+
+    /**
+     * Archives are read-only: nothing may be created, moved or pasted into one.
+     * An Immich place takes copies only where they become uploads or albums
+     * ([ImmichRules.acceptsPaste]).
+     */
+    val isReadOnly: Boolean get() = isArchive || (isImmich && !ImmichRules.acceptsPaste(path.display))
 
     /** Display form; root locations are marked so a dialog can never hide it. */
     fun label(): String = when {
         isRoot -> "root:${path.display}"
-        isNet -> (netSpec ?: "sftp").removePrefix("sftp://") + path.display
+        isNet -> (netSpec ?: "sftp").removePrefix("sftp://").removePrefix("immich://api@") + path.display
         else -> path.display
     }
 

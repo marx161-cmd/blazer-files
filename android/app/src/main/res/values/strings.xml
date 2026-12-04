@@ -150,6 +150,13 @@
     <string name="net_place_protocol">Type</string>
     <string name="net_proto_sftp">SFTP (SSH)</string>
     <string name="net_proto_smb">SMB (Windows share)</string>
+    <string name="net_proto_immich">Immich (photos)</string>
+    <string name="net_place_immich_address">Server (http://host:2283)</string>
+    <string name="net_place_api_key">API key</string>
+    <string name="net_place_api_key_keep">API key (leave empty to keep)</string>
+    <string name="action_add_to_album">Add to album…</string>
+    <string name="immich_albums_title">Add to album</string>
+    <string name="immich_no_albums">No albums found</string>
     <string name="net_place_address">Address (user@host[:port])</string>
     <string name="net_place_domain">Domain (SMB only, optional)</string>
     <string name="net_place_password">Password</string>

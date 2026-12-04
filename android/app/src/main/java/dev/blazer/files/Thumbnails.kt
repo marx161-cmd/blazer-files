@@ -216,6 +216,98 @@ object Thumbnails {
         }
     }
 
+    // ------------------------------------------------------------------
+    // server thumbnails (Immich): fetched bytes, cached as they come
+
+    /** A bitmap of a server thumbnail already in memory, or null. */
+    fun cachedRemote(key: String, size: Long, mtimeMs: Long, px: Int): Bitmap? =
+        mem.get(remoteMemKey(key, size, mtimeMs, ThumbRules.bucket(px)))
+
+    private fun remoteMemKey(key: String, size: Long, mtimeMs: Long, bucket: Int) = "remote|$key|$size|$mtimeMs|$bucket"
+
+    /**
+     * Like [request], for a file whose thumbnail a server makes: [fetch] gets
+     * the image bytes (`large` for the big bucket) on a thumbnail thread.
+     */
+    fun requestRemote(
+        view: ImageView,
+        key: String,
+        size: Long,
+        mtimeMs: Long,
+        px: Int,
+        fetch: (large: Boolean) -> ByteArray?,
+        onLoaded: (Bitmap) -> Unit,
+    ) {
+        cancel(view)
+        val bucket = ThumbRules.bucket(px)
+        val mkey = remoteMemKey(key, size, mtimeMs, bucket)
+        mem.get(mkey)?.let { onLoaded(it); return }
+        val req = Request(mkey, CancellationSignal())
+        view.setTag(R.id.thumb_request, req)
+        val context = view.context.applicationContext
+        req.future = pool.submit {
+            if (req.signal.isCanceled) return@submit
+            val bmp = try {
+                remoteDisk(context, key, size, mtimeMs, bucket, req.signal, fetch)?.let { decodeScaled(it, bucket) }
+            } catch (e: Exception) {
+                null
+            } ?: return@submit
+            mem.put(mkey, bmp)
+            main.post {
+                if (view.getTag(R.id.thumb_request) === req && !req.signal.isCanceled) {
+                    view.setTag(R.id.thumb_request, null)
+                    onLoaded(bmp)
+                }
+            }
+        }
+    }
+
+    /** Decode a cached server image, subsampled down to about [px]. */
+    private fun decodeScaled(file: File, px: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= px) sample *= 2
+        return BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
+    /**
+     * Blocking: the cache file holding a server thumbnail for [key] (a place
+     * spec plus path) at [px]'s bucket, fetched now if needed; null when the
+     * server has none.  A failed fetch (server away) is not remembered, so
+     * the next look tries again.
+     */
+    fun remoteDisk(
+        context: Context,
+        key: String,
+        size: Long,
+        mtimeMs: Long,
+        px: Int,
+        signal: CancellationSignal?,
+        fetch: (large: Boolean) -> ByteArray?,
+    ): File? {
+        val bucket = ThumbRules.bucket(px)
+        val cacheDir = dir(context)
+        val out = File(cacheDir, ThumbRules.key("remote:$key", size, mtimeMs, bucket) + ".img")
+        if (out.exists() && out.length() > 0) {
+            out.setLastModified(System.currentTimeMillis())
+            return out
+        }
+        signal?.throwIfCanceled()
+        val bytes = fetch(bucket > ThumbRules.SMALL) ?: return null
+        signal?.throwIfCanceled()
+        val tmp = File(cacheDir, out.name + ".tmp-" + Thread.currentThread().id)
+        try {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(out)) tmp.delete()
+        } catch (e: Exception) {
+            tmp.delete()
+            return null
+        }
+        if (writes.incrementAndGet() % 25 == 0) trim(cacheDir)
+        return out.takeIf { it.length() > 0 }
+    }
+
     /** Keeps the disk cache under its cap (least recently used first). */
     private fun trim(cacheDir: File) {
         val files = cacheDir.listFiles().orEmpty()

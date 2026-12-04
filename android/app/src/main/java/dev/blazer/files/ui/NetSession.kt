@@ -238,9 +238,12 @@ object NetSession {
         // Probe answers "something listens"; the listing is the real test.
         // The folder is the place's pane path (`/share[/path]` for SMB), never
         // the stored share-relative text, which no backend can list.
+        // An Immich place's top folder is local to the core; its album list
+        // is the first call that needs the server and the API key.
+        val probePath = if (place.isImmich) dev.blazer.files.logic.ImmichRules.ALBUMS else place.panePath()
         val id = NativeBridge.nativeList(
             Core.ctx,
-            Core.netLocation(place.spec(hostIndex), PathBytes.of(place.panePath())),
+            Core.netLocation(place.spec(hostIndex), PathBytes.of(probePath)),
             0,
             false,
             false,

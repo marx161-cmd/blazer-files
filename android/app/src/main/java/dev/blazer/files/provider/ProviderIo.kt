@@ -279,6 +279,19 @@ object ProviderIo {
     }
 
     /**
+     * The server's thumbnail of an Immich asset ([large]: the preview), or
+     * null.  Blocking: a binder thread.
+     */
+    fun immichThumb(location: ByteArray, large: Boolean): ByteArray? {
+        val ctx = try {
+            nativeContext()
+        } catch (t: Throwable) {
+            return null
+        }
+        return NativeBridge.nativeImmichThumb(ctx, location, large)?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
      * Make this provider's session for [location]'s transport live before a
      * **change** (task 6).
      *
@@ -567,6 +580,8 @@ object ProviderIo {
             if (created == 0L) {
                 throw FileNotFoundException("the native context could not be created")
             }
+            // Immich uploads (a created document) are staged in the cache.
+            NativeBridge.nativeSetCacheDir(created, appContext!!.cacheDir.absolutePath.toByteArray(Charsets.UTF_8))
             handle = created
         }
         return handle

@@ -27,6 +27,7 @@ import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.host.HostSource
 import dev.blazer.files.logic.ArchiveFormats
 import dev.blazer.files.logic.IconTable
+import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.JobSources
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.NetStates
@@ -72,6 +73,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         fun onCompressRequested(source: PaneFragment)
         /** Extract the archive [entry] into a folder next to it, or into the other pane. */
         fun onExtractRequested(source: PaneFragment, entry: SelectionEntry, toOtherPane: Boolean)
+        /** Immich: copy the selection (or [row] alone) into an album the owner picks. */
+        fun onAddToAlbumRequested(source: PaneFragment) {}
+        /** Open one file in another app (an Immich original, streamed by the provider). */
+        fun onOpenRequested(source: PaneFragment, row: Row) {}
     }
 
     /** Picker face hook: return true from onFile to consume the click. */
@@ -279,6 +284,16 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             if (row.isSearchRow || kindOfSelection(row) != Core.KIND_LOCAL) null
             else row.pathBytes.display.takeIf { it.toByteArray(Charsets.UTF_8).contentEquals(row.pathBytes.bytes) }
                 ?.let { java.io.File(it) }
+        }
+        // Immich rows: the server makes the thumbnail.
+        adapter.remoteThumb = remote@{ row ->
+            if (kindOfSelection(row) != Core.KIND_NET) return@remote null
+            val place = placeFor(row.parentPath)?.takeIf { it.isImmich } ?: return@remote null
+            val spec = NetSession.specFor(place)
+            val location = PathBytes.netLocationOf(spec, row.pathBytes)
+            TreeAdapter.RemoteThumb(spec + row.pathBytes.display) { large ->
+                NativeBridge.nativeImmichThumb(Core.ctx, location, large)?.takeIf { it.isNotEmpty() }
+            }
         }
         list.layoutManager = LinearLayoutManager(requireContext())
         list.adapter = adapter
@@ -639,7 +654,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private fun openRoot(root: RootItem) {
         val key = root.pathBytes
         val previous = openedRootKind[key]
-        if (previous != null && previous != root.kind || dirs[key]?.kind != null && dirs[key]?.kind != root.kind) {
+        // Two places can share paths (an Immich place and an SFTP server both
+        // have `/`): another place means other listings, like another kind.
+        val otherPlace = root.kind == Core.KIND_NET && netPlace != null && netPlace?.id != root.placeId
+        if (previous != null && previous != root.kind || dirs[key]?.kind != null && dirs[key]?.kind != root.kind || otherPlace) {
             resetTree()
         }
         openedRootKind.clear()
@@ -1195,6 +1213,25 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 .show()
             return
         }
+        // Immich: reading actions, plus "add to album" (a copy into one).
+        // Nothing on the server is deleted, renamed or moved from here.
+        if (kindOfSelection(row) == Core.KIND_NET && placeFor(row.parentPath)?.isImmich == true) {
+            val actions = ArrayList<Pair<String, () -> Unit>>()
+            if (!row.isDir()) actions.add(getString(R.string.action_open) to { host.onOpenRequested(this, row) })
+            actions.add(getString(R.string.action_properties) to { selectOnly(row); host.onPropertiesRequested(this) })
+            actions.add(getString(R.string.action_copy) to { selectOnly(row); host.onCopyRequested(this, false) })
+            if (!row.isDir()) {
+                actions.add(getString(R.string.action_add_to_album) to {
+                    if (!selection.contains(row.parentPath, row.rawName)) selectOnly(row)
+                    host.onAddToAlbumRequested(this)
+                })
+            }
+            AlertDialog.Builder(requireContext())
+                .setTitle(row.name())
+                .setItems(actions.map { it.first }.toTypedArray()) { _, which -> actions[which].second() }
+                .show()
+            return
+        }
         // Inside an archive only reading actions exist: Copy is how entries
         // are taken out (the archive itself is never changed).
         val inArchive = kindOfSelection(row) == Core.KIND_ARCHIVE
@@ -1701,6 +1738,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     // search
 
     fun startSearch(query: String) {
+        // Immich: the server searches (smart search); its results are the
+        // place's `/Search/<query>` folder.
+        if (currentKind() == Core.KIND_NET && placeFor(currentDir)?.isImmich == true) {
+            val path = ImmichRules.searchPath(query) ?: return
+            goTo(PathBytes.of(path))
+            return
+        }
         cancelSearch()
         // The list switches to hits only; ticked rows would no longer be shown
         // (review F4).

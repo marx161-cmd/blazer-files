@@ -57,7 +57,7 @@ object NetworkGate {
      *   back → rename → move → delete); append was refused and left the file
      *   intact.
      */
-    private val WRITE_VERIFIED: Set<Proto> = setOf(Proto.SFTP, Proto.SMB)
+    private val WRITE_VERIFIED: Set<Proto> = setOf(Proto.SFTP, Proto.SMB, Proto.IMMICH)
 
     /**
      * The transports whose provider **read** round-trip has passed.
@@ -68,7 +68,7 @@ object NetworkGate {
      * - **SMB** — 2026-12-01, DDRXT4: the write round-trip's reads, plus the
      *   pane's own listing of the share.  An SMB place is published now.
      */
-    private val READ_VERIFIED: Set<Proto> = setOf(Proto.SFTP, Proto.SMB)
+    private val READ_VERIFIED: Set<Proto> = setOf(Proto.SFTP, Proto.SMB, Proto.IMMICH)
 
     /** True when [proto]'s provider read round-trip has passed. */
     fun readVerified(proto: Proto): Boolean = proto in READ_VERIFIED

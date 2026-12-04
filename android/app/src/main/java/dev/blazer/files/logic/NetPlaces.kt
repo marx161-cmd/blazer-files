@@ -1,7 +1,11 @@
 package dev.blazer.files.logic
 
-/** The transports a place can speak; both are ported backends in `fs-net`. */
-enum class Proto { SFTP, SMB }
+/**
+ * The transports a place can speak, all backends in `fs-net`.  `IMMICH` is a
+ * photo server browsed as virtual folders (`fs_net::immich`); its secret is
+ * the API key.
+ */
+enum class Proto { SFTP, SMB, IMMICH }
 
 /**
  * One network place: the authority (protocol, user, hosts, port, SMB domain)
@@ -37,7 +41,10 @@ data class Place(
     fun spec(hostIndex: Int = 0): String = when (proto) {
         Proto.SFTP -> "sftp://" + authority(null, user, host(hostIndex), port)
         Proto.SMB -> "smb://" + authority(domain, user, host(hostIndex), port)
+        Proto.IMMICH -> "immich://" + authority(null, NetPlaces.IMMICH_USER, host(hostIndex), port)
     }
+
+    val isImmich: Boolean get() = proto == Proto.IMMICH
 
     /**
      * The backend path this place's provider root is.  SFTP reaches the whole
@@ -45,7 +52,7 @@ data class Place(
      * the root.
      */
     fun providerRootPath(): String = when (proto) {
-        Proto.SFTP -> "/"
+        Proto.SFTP, Proto.IMMICH -> "/"
         Proto.SMB -> {
             val share = relativePath.trim().trim('/').substringBefore('/')
             if (share.isEmpty()) "/" else "/$share"
@@ -65,6 +72,7 @@ data class Place(
      */
     fun panePath(): String = when (proto) {
         Proto.SFTP -> relativePath
+        Proto.IMMICH -> "/"
         Proto.SMB -> {
             val rel = relativePath.trim().trim('/')
             if (rel.isEmpty()) providerRootPath() else "/$rel"
@@ -105,9 +113,17 @@ object NetPlaces {
 
     const val SFTP_PORT = 22
     const val SMB_PORT = 445
+    const val IMMICH_PORT = 2283
+
+    /** The fixed user part of an Immich spec: the API key is the secret. */
+    const val IMMICH_USER = "api"
 
     /** The port a place of [proto] gets when the dialog names none. */
-    fun defaultPort(proto: Proto): Int = if (proto == Proto.SMB) SMB_PORT else SFTP_PORT
+    fun defaultPort(proto: Proto): Int = when (proto) {
+        Proto.SMB -> SMB_PORT
+        Proto.SFTP -> SFTP_PORT
+        Proto.IMMICH -> IMMICH_PORT
+    }
 
     /**
      * The address the edit dialog shows after its protocol is switched from
@@ -122,6 +138,8 @@ object NetPlaces {
     fun addressForSwitch(address: String, from: Proto, to: Proto): String {
         val text = address.trim()
         if (text.isEmpty()) return address
+        // An Immich address is a URL, the others are user@host: nothing carries over.
+        if ((from == Proto.IMMICH) != (to == Proto.IMMICH)) return ""
         val at = text.lastIndexOf('@')
         if (at <= 0) return address
         val user = text.substring(0, at)
@@ -181,6 +199,7 @@ object NetPlaces {
     ): Result<Place> {
         // A store line is pipe-separated: a separator or a line break inside a
         // free-text field would silently lose the place on the next start.
+        if (proto == Proto.IMMICH) return parseImmich(label, address, id)
         val dom = domain?.trim()?.takeIf { it.isNotEmpty() }
         when {
             breaks(label) -> return Result.failure(PlaceError(PlaceField.NAME, "No | in a name"))
@@ -226,6 +245,7 @@ object NetPlaces {
             // share-relative: a pasted `/share/x` would become `//share/x` once
             // [panePath] joins it to the server root, so the slashes are dropped.
             Proto.SMB -> path.trim('/').trim()
+            Proto.IMMICH -> "/" // handled by parseImmich above
         }
         if (proto == Proto.SFTP) {
             if (!relativePath.startsWith("/")) {
@@ -252,6 +272,40 @@ object NetPlaces {
                 domain = auth.domain,
                 relativePath = relativePath,
                 subtitle = subtitleOf(proto),
+            )
+        )
+    }
+
+    /**
+     * An Immich place from the dialog: the server's address as
+     * `http://host[:port]` (or just `host[:port]`), no user and no folder.
+     * Only plain HTTP: the server is reached inside the tailnet.
+     */
+    private fun parseImmich(label: String, address: String, id: Int): Result<Place> {
+        if (breaks(label)) return Result.failure(PlaceError(PlaceField.NAME, "No | in a name"))
+        if (breaks(address)) return Result.failure(PlaceError(PlaceField.ADDRESS, "No | in an address"))
+        var raw = address.trim()
+        if (raw.startsWith("https://", ignoreCase = true)) {
+            return Result.failure(PlaceError(PlaceField.ADDRESS, "Use http:// (the server is reached inside the tailnet)"))
+        }
+        raw = raw.removePrefix("http://").removePrefix("immich://").trimEnd('/')
+        raw = raw.removeSuffix("/api").trimEnd('/')
+        raw = raw.substringAfter('@')
+        if (raw.isEmpty()) return Result.failure(PlaceError(PlaceField.ADDRESS, "Enter http://host:2283"))
+        val auth = parseAuthority("$IMMICH_USER@$raw", IMMICH_PORT, Proto.IMMICH)
+            ?: return Result.failure(PlaceError(PlaceField.ADDRESS, "Use http://host[:port]"))
+        if (auth.hosts.size != 1) return Result.failure(PlaceError(PlaceField.ADDRESS, "One host per place"))
+        return Result.success(
+            Place(
+                id = id,
+                label = label.trim().ifEmpty { "Immich" },
+                proto = Proto.IMMICH,
+                user = IMMICH_USER,
+                hosts = auth.hosts,
+                port = auth.port,
+                domain = null,
+                relativePath = "/",
+                subtitle = subtitleOf(Proto.IMMICH),
             )
         )
     }
@@ -331,6 +385,7 @@ object NetPlaces {
         val proto = when (protoText.trim().lowercase()) {
             "sftp" -> Proto.SFTP
             "smb" -> Proto.SMB
+            "immich" -> Proto.IMMICH
             else -> return null
         }
         val fallbackPort = defaultPort(proto)
@@ -339,6 +394,7 @@ object NetPlaces {
         val pathOk = when (proto) {
             Proto.SFTP -> relativePath.startsWith("/")
             Proto.SMB -> relativePath.isNotEmpty()
+            Proto.IMMICH -> relativePath == "/"
         }
         if (!pathOk) return null
         return Place(
@@ -390,11 +446,13 @@ object NetPlaces {
     private fun scheme(proto: Proto): String = when (proto) {
         Proto.SFTP -> "sftp"
         Proto.SMB -> "smb"
+        Proto.IMMICH -> "immich"
     }
 
     private fun subtitleOf(proto: Proto): String = when (proto) {
         Proto.SFTP -> "SFTP"
         Proto.SMB -> "SMB"
+        Proto.IMMICH -> "Immich"
     }
 
     // ------------------------------------------------------------------

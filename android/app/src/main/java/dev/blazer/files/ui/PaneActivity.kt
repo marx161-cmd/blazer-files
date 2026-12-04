@@ -98,6 +98,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         // Network places restore from the store before the panes build their
         // roots list; the warm-up runs on its own pool (never the main thread).
         NetSession.load(this)
+        // Sort-on-arrival rules: (re)start their watcher service if any exist.
+        if (!isPicker()) SorterService.sync(this)
 
         toolbar = findViewById(R.id.toolbar)
         setSupportActionBar(toolbar)

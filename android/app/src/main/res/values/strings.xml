@@ -222,4 +222,24 @@
     <string name="sorter_undo">Undo run</string>
     <string name="sorter_undo_message">Put back the %1$d files of “%2$s”?</string>
     <string name="sorter_undo_report">Restored %1$d · removed copies %2$d · changed since (kept) %3$d · failed %4$d</string>
+    <string name="sorter_service_channel">Sorter on arrival</string>
+    <string name="sorter_service_failed">%1$d cannot watch</string>
+    <plurals name="sorter_service_watching">
+        <item quantity="one">Watching %1$d rule</item>
+        <item quantity="other">Watching %1$d rules</item>
+    </plurals>
+    <string name="sorter_action_delete">Delete (to the app\'s trash)</string>
+    <string name="sorter_on_arrival">Run on arrival (watch the folder)</string>
+    <string name="sorter_turn_on">Turn on</string>
+    <string name="sorter_turn_off">Turn off</string>
+    <string name="sorter_delete_starts_off">Delete rules start off. Preview it, then turn it on in the rule\'s menu.</string>
+    <string name="sorter_turn_on_delete">Turn on \"%1$s\"? Matching files will be moved to the app\'s trash%2$s. History → Undo puts them back until the trash is emptied.</string>
+    <string name="sorter_turn_on_delete_arrival">, also as soon as they arrive</string>
+    <string name="sorter_is_off">This rule is off. Turn it on in its menu first.</string>
+    <string name="sorter_nothing_to_do">Nothing to do: no file matches right now.</string>
+    <string name="sorter_trash">Trash…</string>
+    <string name="sorter_trash_info">%1$d files, %2$s in the app\'s trash.</string>
+    <string name="sorter_trash_empty">Empty trash</string>
+    <string name="sorter_trash_empty_message">Delete the %1$d files in the trash for good? Their runs can no longer be undone.</string>
+    <string name="sorter_trash_emptied">Trash emptied</string>
 </resources>

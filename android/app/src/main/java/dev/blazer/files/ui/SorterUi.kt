@@ -49,6 +49,24 @@ object SorterStore {
 
     fun journal(context: Context): File = File(File(context.filesDir, "sorter"), "journal.jsonl")
 
+    /** Where Delete rules put files (`trash/<run id>/<source>/…`); never on shared storage. */
+    fun trash(context: Context): File = File(File(context.filesDir, "sorter"), "trash")
+
+    /** Files and bytes in the trash (walks it; off the main thread). */
+    fun trashUsage(context: Context): Pair<Int, Long> {
+        var files = 0
+        var bytes = 0L
+        trash(context).walkTopDown().filter { it.isFile }.forEach { files++; bytes += it.length() }
+        return files to bytes
+    }
+
+    /** Deletes everything in the trash for good (off the main thread). */
+    fun emptyTrash(context: Context): Boolean {
+        val t = trash(context)
+        if (!t.exists()) return true
+        return t.listFiles().orEmpty().all { it.deleteRecursively() }
+    }
+
     private fun write(context: Context, list: List<SortRuleSpec>) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY, list.joinToString("\n") { it.encode() })
@@ -60,7 +78,8 @@ object SorterStore {
  * The sorter screens, as dialogs over the browser like every other tool here:
  * the rule list, the rule editor, the preview (a dry run in Rust), the run
  * (one job in the job list, with progress and cancel) and the history with
- * undo.  Move and Copy rules, run by hand; nothing runs by itself.
+ * undo.  Move, Copy and Delete rules (Delete = into the app's trash), run by
+ * hand or on arrival (`SorterService`); new Delete rules start off.
  */
 class SorterUi(
     private val activity: PaneActivity,
@@ -96,6 +115,7 @@ class SorterUi(
         val items = arrayOf(
             ctx.getString(R.string.sorter_preview),
             ctx.getString(R.string.sorter_run),
+            ctx.getString(if (rule.enabled) R.string.sorter_turn_off else R.string.sorter_turn_on),
             ctx.getString(R.string.sorter_edit),
             ctx.getString(R.string.sorter_delete),
         )
@@ -104,19 +124,41 @@ class SorterUi(
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> preview(rule)
-                    1 -> preview(rule, runAfter = true)
-                    2 -> showEditor(rule)
-                    3 -> AlertDialog.Builder(activity)
+                    1 -> if (rule.enabled) preview(rule, runAfter = true) else toast(ctx.getString(R.string.sorter_is_off))
+                    2 -> toggle(rule)
+                    3 -> showEditor(rule)
+                    4 -> AlertDialog.Builder(activity)
                         .setTitle(R.string.sorter_delete)
                         .setMessage(ctx.getString(R.string.sorter_delete_message, rule.name))
                         .setPositiveButton(R.string.sorter_delete) { _, _ ->
                             SorterStore.remove(ctx, rule.id)
+                            SorterService.sync(ctx)
                             showRules()
                         }
                         .setNegativeButton(R.string.action_cancel, null)
                         .show()
                 }
             }
+            .setNegativeButton(R.string.action_cancel) { _, _ -> showRules() }
+            .show()
+    }
+
+    /** On/off.  Turning a Delete rule on always asks first. */
+    private fun toggle(rule: SortRuleSpec) {
+        fun apply(on: Boolean) {
+            SorterStore.save(ctx, rule.copy(enabled = on))
+            SorterService.sync(ctx)
+            showRules()
+        }
+        if (rule.enabled || !rule.isDelete) {
+            apply(!rule.enabled)
+            return
+        }
+        val arrival = if (rule.onArrival) ctx.getString(R.string.sorter_turn_on_delete_arrival) else ""
+        AlertDialog.Builder(activity)
+            .setTitle(R.string.sorter_turn_on)
+            .setMessage(ctx.getString(R.string.sorter_turn_on_delete, rule.name, arrival))
+            .setPositiveButton(R.string.sorter_turn_on) { _, _ -> apply(true) }
             .setNegativeButton(R.string.action_cancel) { _, _ -> showRules() }
             .show()
     }
@@ -153,10 +195,19 @@ class SorterUi(
             text = ctx.getString(R.string.sorter_recursive)
             isChecked = existing?.recursive ?: false
         }
+        val acts = SortRuleSpec.Act.values()
         val actionSpinner = spinner(
-            listOf(ctx.getString(R.string.action_move), ctx.getString(R.string.action_copy)),
-            if (existing?.copy == true) 1 else 0,
+            listOf(
+                ctx.getString(R.string.action_move),
+                ctx.getString(R.string.action_copy),
+                ctx.getString(R.string.sorter_action_delete),
+            ),
+            acts.indexOf(existing?.action ?: SortRuleSpec.Act.MOVE),
         )
+        val onArrival = CheckBox(activity).apply {
+            text = ctx.getString(R.string.sorter_on_arrival)
+            isChecked = existing?.onArrival ?: false
+        }
         val dest = EditText(activity).apply {
             hint = ctx.getString(R.string.sorter_dest)
             setSingleLine(true)
@@ -186,16 +237,30 @@ class SorterUi(
         box.addView(recursive)
         box.addView(label(R.string.sorter_action))
         box.addView(actionSpinner)
-        box.addView(label(R.string.sorter_dest))
+        val destLabel = label(R.string.sorter_dest)
+        val layoutLabel = label(R.string.sorter_layout)
+        box.addView(destLabel)
         box.addView(dest)
-        box.addView(label(R.string.sorter_layout))
+        box.addView(layoutLabel)
         box.addView(template)
         box.addView(label(R.string.sorter_types))
         box.addView(kind)
         box.addView(exts)
         box.addView(label(R.string.sorter_conflict))
+        val conflictLabel = box.getChildAt(box.childCount - 1)
         box.addView(conflict)
         box.addView(minAge)
+        box.addView(onArrival)
+        actionSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                // A Delete rule has no destination, layout or conflict: its
+                // files go to the trash and never replace anything there.
+                val vis = if (acts[position] == SortRuleSpec.Act.DELETE) View.GONE else View.VISIBLE
+                for (v in listOf(destLabel, dest, layoutLabel, template, conflictLabel, conflict)) v.visibility = vis
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
         kind.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 // A kind and an extension list together would be an AND the
@@ -220,19 +285,21 @@ class SorterUi(
                     exts.error = ctx.getString(R.string.sorter_bad_extensions)
                     return@setOnClickListener
                 }
-                val rule = SortRuleSpec(
+                val edited = SortRuleSpec(
                     id = existing?.id ?: SorterStore.nextId(ctx),
                     name = name.text.toString().trim(),
                     source = source.text.toString().trim().trimEnd('/').ifEmpty { "/" },
                     recursive = recursive.isChecked,
-                    copy = actionSpinner.selectedItemPosition == 1,
+                    action = acts[actionSpinner.selectedItemPosition],
                     dest = dest.text.toString().trim().trimEnd('/').ifEmpty { "/" },
                     template = SortRuleSpec.TEMPLATES[template.selectedItemPosition],
                     extensions = extensions,
                     kinds = if (kindPos == 0) emptyList() else listOf(SortRuleSpec.KINDS[kindPos - 1]),
                     conflict = SortRuleSpec.Conflict.values()[conflict.selectedItemPosition],
                     minAgeDays = minAge.text.toString().trim().toIntOrNull(),
+                    onArrival = onArrival.isChecked,
                 )
+                val rule = SortRuleSpec.forSave(edited, existing)
                 val local = SortRuleSpec.localProblems(rule)
                 if (local.isNotEmpty()) {
                     name.error = local.joinToString("\n")
@@ -241,7 +308,7 @@ class SorterUi(
                 // Rust is the validator: ask it before saving.
                 Core.background {
                     val answer = runCatching {
-                        NativeBridge.nativeSortPlan(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8))
+                        NativeBridge.nativeSortPlan(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), trashBytes())
                     }.getOrNull()
                     val errors = answer?.let { MiniJson.arr(MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8)))["errors"]) }
                     Core.main {
@@ -251,6 +318,10 @@ class SorterUi(
                             name.error = errors.joinToString("\n") { MiniJson.str(it) }
                         } else {
                             SorterStore.save(ctx, rule)
+                            SorterService.sync(ctx)
+                            if (rule.isDelete && !rule.enabled && existing?.isDelete != true) {
+                                toast(ctx.getString(R.string.sorter_delete_starts_off))
+                            }
                             dialog.dismiss()
                             showRules()
                         }
@@ -269,7 +340,7 @@ class SorterUi(
         toast(ctx.getString(R.string.sorter_planning))
         Core.background {
             val bytes = runCatching {
-                NativeBridge.nativeSortPlan(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8))
+                NativeBridge.nativeSortPlan(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), trashBytes())
             }.getOrNull()
             val error = if (bytes == null) Core.lastError() else null
             Core.main {
@@ -301,7 +372,7 @@ class SorterUi(
         val skip = MiniJson.long(plan["skip"])
         val rejected = MiniJson.long(plan["rejected"])
         val text = buildString {
-            append(ctx.getString(R.string.sorter_plan_counts, proceed, if (rule.copy) "copy" else "move", replace, skip, rejected))
+            append(ctx.getString(R.string.sorter_plan_counts, proceed, rule.action.verb, replace, skip, rejected))
             val warnings = MiniJson.arr(plan["warnings"])
             if (warnings.isNotEmpty()) append("\n").append(warnings.size).append(" warnings")
             val items = MiniJson.arr(plan["items"])
@@ -309,7 +380,10 @@ class SorterUi(
             for (raw in items.take(60)) {
                 val it = MiniJson.obj(raw)
                 val src = MiniJson.str(it["src"]).substringAfterLast('/')
-                val dst = MiniJson.str(it["dst"]).removePrefix(rule.dest).removePrefix("/")
+                val dst = MiniJson.str(it["dst"]).let { d ->
+                    if (rule.isDelete) "trash/" + d.substringAfter("/sorter/trash/next/")
+                    else d.removePrefix(rule.dest).removePrefix("/")
+                }
                 val tag = when (MiniJson.str(it["outcome"])) {
                     "skip" -> "  (skip)"
                     "replace" -> "  (replace)"
@@ -323,7 +397,7 @@ class SorterUi(
             .setTitle(ctx.getString(R.string.sorter_preview_title, rule.name))
             .setMessage(text)
             .setNegativeButton(R.string.action_cancel, null)
-        if (proceed + replace > 0) {
+        if (proceed + replace > 0 && rule.enabled) {
             builder.setPositiveButton(R.string.sorter_run) { _, _ -> run(rule) }
         }
         builder.show()
@@ -332,13 +406,16 @@ class SorterUi(
     private fun run(rule: SortRuleSpec) {
         val journal = SorterStore.journal(ctx).absolutePath.toByteArray(Charsets.UTF_8)
         Core.background {
-            val job = NativeBridge.nativeSortRun(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), journal)
-            val error = if (job <= 0) Core.lastError() else null
+            val job = NativeBridge.nativeSortRun(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), journal, trashBytes())
+            val error = if (job < 0) Core.lastError() else null
             Core.main {
-                if (job <= 0) {
+                if (job == 0L) {
+                    toast(ctx.getString(R.string.sorter_nothing_to_do))
+                } else if (job < 0) {
                     toast(error ?: ctx.getString(R.string.error_generic))
                 } else {
-                    Transfers.adopt(activity, job, JobSnapshot.JOB_RUN_PLAN, PathBytes.of(rule.dest))
+                    val target = if (rule.isDelete) SorterStore.trash(ctx).absolutePath else rule.dest
+                    Transfers.adopt(activity, job, JobSnapshot.JOB_RUN_PLAN, PathBytes.of(target))
                     showProgress()
                 }
             }
@@ -368,14 +445,50 @@ class SorterUi(
                         buildString {
                             append(MiniJson.str(r["rule_name"]).ifEmpty { "run" })
                             append(" · ").append(Format.date(id * 1_000_000L))
-                            append("\n").append(done).append(' ').append(MiniJson.str(r["op"]).ifEmpty { "done" })
+                            val op = MiniJson.str(r["op"]).let { if (it == "trash") "to trash" else it.ifEmpty { "done" } }
+                            append("\n").append(done).append(' ').append(op)
                             if (failed > 0) append(" · ").append(failed).append(" failed")
                             if (undone > 0) append(" · undone ").append(undone)
                         }
                     }.toTypedArray()
                     builder.setItems(labels) { _, which -> confirmUndo(runs[which]) }
                 }
+                builder.setNeutralButton(R.string.sorter_trash) { _, _ -> showTrash() }
                 builder.setNegativeButton(R.string.action_cancel) { _, _ -> showRules() }.show()
+            }
+        }
+    }
+
+    private fun trashBytes(): ByteArray = SorterStore.trash(ctx).absolutePath.toByteArray(Charsets.UTF_8)
+
+    /** The trash's size, and Empty trash (asks first; runs in it can no longer be undone). */
+    private fun showTrash() {
+        Core.background {
+            val (files, bytes) = SorterStore.trashUsage(ctx)
+            Core.main {
+                if (activity.isFinishing) return@main
+                val b = AlertDialog.Builder(activity)
+                    .setTitle(R.string.sorter_trash)
+                    .setMessage(ctx.getString(R.string.sorter_trash_info, files, Format.size(bytes)))
+                    .setNegativeButton(R.string.action_cancel) { _, _ -> showHistory() }
+                if (files > 0) {
+                    b.setPositiveButton(R.string.sorter_trash_empty) { _, _ ->
+                        AlertDialog.Builder(activity)
+                            .setTitle(R.string.sorter_trash_empty)
+                            .setMessage(ctx.getString(R.string.sorter_trash_empty_message, files))
+                            .setPositiveButton(R.string.sorter_trash_empty) { _, _ ->
+                                Core.background {
+                                    val ok = SorterStore.emptyTrash(ctx)
+                                    Core.main {
+                                        toast(if (ok) ctx.getString(R.string.sorter_trash_emptied) else ctx.getString(R.string.error_generic))
+                                    }
+                                }
+                            }
+                            .setNegativeButton(R.string.action_cancel, null)
+                            .show()
+                    }
+                }
+                b.show()
             }
         }
     }

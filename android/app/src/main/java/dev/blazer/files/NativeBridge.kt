@@ -181,11 +181,24 @@ object NativeBridge {
     external fun nativeArchiveForget(ctx: Long, location: ByteArray): Int
 
     // the sorter (a rule is fs_sort::SortRule's serde JSON, see logic/SortRules)
-    /** Dry run: JSON with `errors`, counts and up to 400 items; lists files (off main). */
-    external fun nativeSortPlan(ctx: Long, rule: ByteArray): ByteArray?
+    /**
+     * Dry run: JSON with `errors`, counts and up to 400 items; lists files (off
+     * main).  [trash] = the app's trash folder (required for a Delete rule).
+     */
+    external fun nativeSortPlan(ctx: Long, rule: ByteArray, trash: ByteArray?): ByteArray?
 
-    /** Plans afresh and starts the run as one job: job id, or a negative typed code. */
-    external fun nativeSortRun(ctx: Long, rule: ByteArray, journal: ByteArray): Long
+    /**
+     * Plans afresh and starts the run as one job: job id, 0 when there is
+     * nothing to do (no job, no journal run), or a negative typed code.  A
+     * Delete rule moves into `trash/<run id>/`.
+     */
+    external fun nativeSortRun(ctx: Long, rule: ByteArray, journal: ByteArray, trash: ByteArray?): Long
+
+    /** Starts a sort-on-arrival watcher for one rule: a watch id (> 0) or a negative code. */
+    external fun nativeSortWatchStart(ctx: Long, rule: ByteArray, journal: ByteArray, trash: ByteArray?): Long
+
+    /** Stops a watcher: 1 stopped, 0 unknown. */
+    external fun nativeSortWatchStop(id: Long): Int
 
     /** The journal's runs, newest first (JSON array). */
     external fun nativeSortHistory(journal: ByteArray): ByteArray?

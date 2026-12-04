@@ -24,7 +24,7 @@ class SorterUiTest {
         name = name,
         source = src,
         recursive = true,
-        copy = false,
+        action = SortRuleSpec.Act.MOVE,
         dest = dest,
         template = "{kind}",
         extensions = listOf("jpg"),
@@ -87,7 +87,7 @@ class SorterUiTest {
         val json = r.toJson().toByteArray(Charsets.UTF_8)
 
         // Preview: Rust accepts the editor's JSON, two matches, nothing moved.
-        val plan = MiniJson.obj(MiniJson.parse(String(NativeBridge.nativeSortPlan(ctx, json)!!)))
+        val plan = MiniJson.obj(MiniJson.parse(String(NativeBridge.nativeSortPlan(ctx, json, null)!!)))
         assertEquals(plan.toString(), 0, MiniJson.arr(plan["errors"]).size)
         assertEquals(2L, MiniJson.long(plan["proceed"]))
         assertEquals(1L, MiniJson.long(plan["rejected"]))
@@ -97,12 +97,12 @@ class SorterUiTest {
 
         // An invalid rule comes back as errors, not as a plan.
         val bad = r.copy(dest = File(src, "inside").absolutePath)
-        val badPlan = MiniJson.obj(MiniJson.parse(String(NativeBridge.nativeSortPlan(ctx, bad.toJson().toByteArray())!!)))
+        val badPlan = MiniJson.obj(MiniJson.parse(String(NativeBridge.nativeSortPlan(ctx, bad.toJson().toByteArray(), null)!!)))
         assertTrue(MiniJson.arr(badPlan["errors"]).isNotEmpty())
 
         // Run: one job; the files move.
         val journal = File(root, "sorter/journal.jsonl").absolutePath.toByteArray()
-        val job = NativeBridge.nativeSortRun(ctx, json, journal)
+        val job = NativeBridge.nativeSortRun(ctx, json, journal, null)
         assertTrue("run: ${NativeBridge.nativeLastError()}", job > 0)
         assertEquals(JobSnapshot.STATE_DONE, HostTestSupport.waitFinished(ctx, job).state)
         assertTrue(File(dest, "image/a.jpg").exists())
@@ -117,5 +117,74 @@ class SorterUiTest {
         val report = MiniJson.obj(MiniJson.parse(String(NativeBridge.nativeSortUndo(ctx, journal, MiniJson.long(run["run_id"]))!!)))
         assertEquals(2L, MiniJson.long(report["restored"]))
         assertEquals("bb", File(src, "sub/b.jpg").readText())
+    }
+
+    // ---- step 5: Delete rules (into the trash), on/off, run on arrival
+
+    @Test
+    fun versionOneLinesStillDecodeAndVersionTwoRoundTrips() {
+        val v1 = listOf("1", "4", "old", "/sd/a", "0", "1", "/sd/b", "", "jpg", "", "SKIP", "")
+            .joinToString("\t") { java.net.URLEncoder.encode(it, "UTF-8") }
+        val r = SortRuleSpec.decode(v1)!!
+        assertEquals(SortRuleSpec.Act.COPY, r.action)
+        assertTrue(r.enabled)
+        assertFalse(r.onArrival)
+        val d = rule("/sd/x", "").copy(action = SortRuleSpec.Act.DELETE, enabled = false, onArrival = true, minAgeDays = 30)
+        assertEquals(d, SortRuleSpec.decode(d.encode()))
+        assertTrue(d.summary().startsWith("(off) delete"))
+        assertTrue(d.summary(), d.summary().contains("→ trash") && d.summary().contains("on arrival"))
+    }
+
+    @Test
+    fun aRuleThatBecomesADeleteRuleIsSavedOff() {
+        val move = rule("/sd/a", "/sd/b")
+        val newDelete = SortRuleSpec.forSave(move.copy(action = SortRuleSpec.Act.DELETE), null)
+        assertFalse(newDelete.enabled)
+        assertEquals("", newDelete.dest)
+        // switched from Move to Delete: off again
+        assertFalse(SortRuleSpec.forSave(move.copy(action = SortRuleSpec.Act.DELETE), move).enabled)
+        // an existing Delete rule that is on stays on when edited
+        val onDelete = newDelete.copy(enabled = true)
+        assertTrue(SortRuleSpec.forSave(onDelete.copy(name = "x"), onDelete).enabled)
+        // Move/Copy rules are saved on
+        assertTrue(SortRuleSpec.forSave(move, null).enabled)
+        assertTrue(SortRuleSpec.localProblems(newDelete).isEmpty())
+    }
+
+    @Test
+    fun deleteAndArrivalJsonIsTheCoreRule() {
+        HostTestSupport.requireLibrary()
+        val ctx = HostTestSupport.context()
+        val root = HostTestSupport.workDir("sorter-ui-trash")
+        val src = File(root, "old").apply { mkdirs() }
+        File(src, "x.jpg").writeText("x")
+        val trash = File(root, "files/sorter/trash").absolutePath.toByteArray()
+        val journal = File(root, "files/sorter/journal.jsonl").absolutePath.toByteArray()
+        val off = SortRuleSpec.forSave(rule(src.absolutePath, "").copy(action = SortRuleSpec.Act.DELETE), null)
+        val on = off.copy(enabled = true)
+        assertTrue(on.toJson().contains("\"action\":\"Delete\""))
+
+        // Preview names the trash; nothing moves.
+        val plan = MiniJson.obj(MiniJson.parse(String(NativeBridge.nativeSortPlan(ctx, on.toJson().toByteArray(), trash)!!)))
+        assertEquals(plan.toString(), 1L, MiniJson.long(plan["proceed"]))
+        assertEquals("trash", MiniJson.str(MiniJson.obj(MiniJson.arr(plan["items"])[0])["outcome"]))
+        assertTrue(File(src, "x.jpg").exists())
+        // An off rule cannot watch; an on rule with arrival can, and stops.
+        assertTrue(NativeBridge.nativeSortWatchStart(ctx, off.toJson().toByteArray(), journal, trash) < 0)
+        val w = NativeBridge.nativeSortWatchStart(ctx, on.copy(onArrival = true).toJson().toByteArray(), journal, trash)
+        assertTrue("watch: ${NativeBridge.nativeLastError()}", w > 0)
+        assertEquals(1, NativeBridge.nativeSortWatchStop(w))
+
+        // Run: to the trash; again = nothing to do (0); undo restores.
+        val job = NativeBridge.nativeSortRun(ctx, on.toJson().toByteArray(), journal, trash)
+        assertTrue("run: ${NativeBridge.nativeLastError()}", job > 0)
+        assertEquals(JobSnapshot.STATE_DONE, HostTestSupport.waitFinished(ctx, job).state)
+        assertFalse(File(src, "x.jpg").exists())
+        assertEquals(0L, NativeBridge.nativeSortRun(ctx, on.toJson().toByteArray(), journal, trash))
+        val run = MiniJson.obj(MiniJson.arr(MiniJson.parse(String(NativeBridge.nativeSortHistory(journal)!!)))[0])
+        assertEquals("trash", MiniJson.str(run["op"]))
+        val report = MiniJson.obj(MiniJson.parse(String(NativeBridge.nativeSortUndo(ctx, journal, MiniJson.long(run["run_id"]))!!)))
+        assertEquals(1L, MiniJson.long(report["restored"]))
+        assertEquals("x", File(src, "x.jpg").readText())
     }
 }

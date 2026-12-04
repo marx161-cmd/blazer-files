@@ -58,6 +58,8 @@ const MAX_CACHED_DIRS: usize = 64;
 /// Smart search: results per page and pages fetched.
 const SMART_PAGE: u32 = 100;
 const SMART_PAGES: u32 = 2;
+/// File-name matches shown before the smart results of a search.
+const NAME_HITS: u32 = 100;
 /// Safety cap on the pages one folder may take (1000 assets each).
 const MAX_PAGES: u32 = 200;
 
@@ -349,12 +351,13 @@ impl Inner {
     fn fetch(&self, dir: &BPath, node: &Node, cx: &OpCtx<'_>) -> Result<Vec<Row>, FsError> {
         match node {
             Node::Root => Ok(vfs::TOP.iter().map(|n| Row::folder(*n)).collect()),
-            Node::Timeline | Node::Year(_) => {
-                let b = self.call(cx, |api| api.buckets())?;
+            Node::Timeline | Node::Year(_) | Node::Archive | Node::ArchiveYear(_) => {
+                let vis = if matches!(node, Node::Archive | Node::ArchiveYear(_)) { "archive" } else { "timeline" };
+                let b = self.call(cx, |api| api.buckets(vis))?;
                 let months = vfs::buckets(&b);
                 let mut out: Vec<Row> = Vec::new();
                 match node {
-                    Node::Timeline => {
+                    Node::Timeline | Node::Archive => {
                         let mut years: Vec<(i32, u64)> = Vec::new();
                         for (y, _, c) in months {
                             match years.iter_mut().find(|(yy, _)| *yy == y) {
@@ -370,7 +373,7 @@ impl Inner {
                             });
                         }
                     }
-                    Node::Year(year) => {
+                    Node::Year(year) | Node::ArchiveYear(year) => {
                         for (y, m, c) in months.into_iter().filter(|(y, _, _)| y == year) {
                             out.push(Row {
                                 mtime_ns: Some(vfs::days_from_civil(y as i64, m, 1) * 86_400_000_000_000),
@@ -386,7 +389,8 @@ impl Inner {
                 }
                 Ok(out)
             }
-            Node::Month(y, m) => {
+            Node::Month(y, m) | Node::ArchiveMonth(y, m) => {
+                let vis = if matches!(node, Node::ArchiveMonth(..)) { "archive" } else { "timeline" };
                 let (ny, nm) = vfs::next_month(*y, *m);
                 // The timeline groups by the local date; the filter works on
                 // the UTC instant, so ask one day wider and keep the month.
@@ -395,7 +399,7 @@ impl Inner {
                 let filter = json!({
                     "takenAfter": vfs::format_iso(after),
                     "takenBefore": vfs::format_iso(before),
-                    "visibility": "timeline",
+                    "visibility": vis,
                     "order": "desc",
                 });
                 let want = (*y, *m);
@@ -465,22 +469,31 @@ impl Inner {
         Ok(rows)
     }
 
-    /// Smart search.  When the server cannot run it (its machine-learning
-    /// service is down), fall back to a file-name search so the folder is
-    /// still useful.
+    /// A search folder: file-name matches first (at most [`NAME_HITS`]; a
+    /// query like `IMG_2024` means a name), then smart (CLIP) results by
+    /// meaning, each asset once.  When the server cannot run smart search
+    /// (its machine-learning service is down), the file-name search is all
+    /// there is, without the cap.
     fn smart_rows(&self, q: &str, cx: &OpCtx<'_>) -> Result<Vec<Row>, FsError> {
-        let mut rows = Vec::new();
+        let named = self.call(cx, |api| api.name_page(q, NAME_HITS))?;
+        let (items, _) = vfs::search_page(&named);
+        let mut rows: Vec<Row> = items.iter().filter_map(vfs::asset_row).collect();
+        let by_name = rows.len();
         let mut page = "1".to_string();
         for _ in 0..SMART_PAGES {
             let v = match self.call(cx, |api| api.smart_page(q, &page, SMART_PAGE)) {
                 Ok(v) => v,
-                Err(e) if rows.is_empty() && matches!(&e.kind, FsErrorKind::Protocol(m) if m.starts_with("http 5")) => {
+                Err(e) if rows.len() == by_name && matches!(&e.kind, FsErrorKind::Protocol(m) if m.starts_with("http 5")) => {
                     return self.search_rows(&json!({"originalFileName": q, "order": "desc"}), cx, |_| true);
                 }
                 Err(e) => return Err(e),
             };
             let (items, next) = vfs::search_page(&v);
-            rows.extend(items.iter().filter_map(vfs::asset_row));
+            for r in items.iter().filter_map(vfs::asset_row) {
+                if !rows[..by_name].iter().any(|n| n.id == r.id) {
+                    rows.push(r);
+                }
+            }
             match next {
                 Some(n) if n != page => page = n,
                 _ => break,
@@ -512,8 +525,15 @@ impl Inner {
         }
         let node = vfs::parse(p)?;
         match &node {
-            Node::Root | Node::Timeline | Node::Albums | Node::People | Node::Search | Node::Query(_) => Ok(Stat::dir()),
-            Node::Year(_) | Node::Month(..) | Node::Album(_) | Node::Person(_) => {
+            Node::Root | Node::Timeline | Node::Archive | Node::Albums | Node::People | Node::Search | Node::Query(_) => {
+                Ok(Stat::dir())
+            }
+            Node::Year(_)
+            | Node::Month(..)
+            | Node::ArchiveYear(_)
+            | Node::ArchiveMonth(..)
+            | Node::Album(_)
+            | Node::Person(_) => {
                 let parent = p.parent().unwrap_or_else(BPath::root);
                 let name = p.file_name_lossy();
                 Ok(row_stat(&self.folder_row(&parent, &name, cx)?))
@@ -1002,7 +1022,7 @@ mod tests {
             ControlFlow::Continue(())
         })
         .unwrap();
-        assert_eq!(names, ["Timeline", "Albums", "People", "Search"]);
+        assert_eq!(names, ["Timeline", "Albums", "People", "Search", "Archive"]);
         assert!(b.stat(&p("/Search/cats"), false, &cx).unwrap().kind.is_dir());
     }
 

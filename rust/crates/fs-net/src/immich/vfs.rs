@@ -5,6 +5,8 @@
 //! ```text
 //! /                       Timeline, Albums, People, Search
 //! /Timeline/<yyyy>/<mm>/  the assets of one month (the server's local date)
+//! /Archive/<yyyy>/<mm>/   the same for archived assets (hidden from Timeline,
+//!                         as in the Immich app); read only
 //! /Albums/<album>/        the assets of one album
 //! /People/<name>/         the assets of one named person
 //! /Search/<query>/        smart (CLIP) search results for <query>
@@ -22,9 +24,10 @@ pub const TIMELINE: &str = "Timeline";
 pub const ALBUMS: &str = "Albums";
 pub const PEOPLE: &str = "People";
 pub const SEARCH: &str = "Search";
+pub const ARCHIVE: &str = "Archive";
 
 /// The top-level folders, in the order they are listed.
-pub const TOP: [&str; 4] = [TIMELINE, ALBUMS, PEOPLE, SEARCH];
+pub const TOP: [&str; 5] = [TIMELINE, ALBUMS, PEOPLE, SEARCH, ARCHIVE];
 
 /// What one path of the virtual tree is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,8 +43,12 @@ pub enum Node {
     Person(String),
     Search,
     Query(String),
+    /// `/Archive` and its years and months: archived assets (read only).
+    Archive,
+    ArchiveYear(i32),
+    ArchiveMonth(i32, u32),
     /// A file inside one of the asset folders (`Month`, `Album`, `Person`,
-    /// `Query`).
+    /// `Query`, `ArchiveMonth`).
     Asset { dir: Box<Node>, name: Vec<u8> },
 }
 
@@ -52,7 +59,7 @@ impl Node {
 
     /// A folder whose children are assets.
     pub fn holds_assets(&self) -> bool {
-        matches!(self, Node::Month(..) | Node::Album(_) | Node::Person(_) | Node::Query(_))
+        matches!(self, Node::Month(..) | Node::ArchiveMonth(..) | Node::Album(_) | Node::Person(_) | Node::Query(_))
     }
 
     /// Where an upload into this folder goes: `Some(Some(album))` into an
@@ -98,12 +105,22 @@ pub fn parse(p: &BPath) -> Result<Node, FsError> {
         (ALBUMS, _) => Node::Album(utf8(&segs[1]).map_err(|_| not_found(p))?.to_string()),
         (PEOPLE, 1) => return Ok(Node::People),
         (PEOPLE, _) => Node::Person(utf8(&segs[1]).map_err(|_| not_found(p))?.to_string()),
+        (ARCHIVE, 1) => return Ok(Node::Archive),
+        (ARCHIVE, 2) => {
+            let y = parse_year(&segs[1]).ok_or_else(|| not_found(p))?;
+            return Ok(Node::ArchiveYear(y));
+        }
+        (ARCHIVE, _) => {
+            let y = parse_year(&segs[1]).ok_or_else(|| not_found(p))?;
+            let m = parse_month(&segs[2]).ok_or_else(|| not_found(p))?;
+            Node::ArchiveMonth(y, m)
+        }
         (SEARCH, 1) => return Ok(Node::Search),
         (SEARCH, _) => Node::Query(utf8(&segs[1]).map_err(|_| not_found(p))?.to_string()),
         _ => return Err(not_found(p)),
     };
     // `dir` is an asset folder; the next segment (if any) is a file in it.
-    let depth = if matches!(dir, Node::Month(..)) { 3 } else { 2 };
+    let depth = if matches!(dir, Node::Month(..) | Node::ArchiveMonth(..)) { 3 } else { 2 };
     match segs.len() - depth {
         0 => Ok(dir),
         1 => Ok(Node::Asset { dir: Box::new(dir), name: segs[depth].clone() }),
@@ -459,8 +476,15 @@ mod tests {
             Node::Asset { dir: Box::new(Node::Person("Ann".into())), name: b"x.mp4".to_vec() }
         );
         assert_eq!(parse(&p("/Search/cat on a sofa")).unwrap(), Node::Query("cat on a sofa".into()));
+        assert_eq!(parse(&p("/Archive")).unwrap(), Node::Archive);
+        assert_eq!(parse(&p("/Archive/2025")).unwrap(), Node::ArchiveYear(2025));
+        assert_eq!(
+            parse(&p("/Archive/2025/12/b.jpg")).unwrap(),
+            Node::Asset { dir: Box::new(Node::ArchiveMonth(2025, 12)), name: b"b.jpg".to_vec() }
+        );
         for bad in ["/Nope", "/Timeline/26", "/Timeline/2026/13", "/Timeline/2026/4",
-                    "/Albums/a/b/c", "/Timeline/2026/04/a/b", "/Search/q/x/y"] {
+                    "/Albums/a/b/c", "/Timeline/2026/04/a/b", "/Search/q/x/y",
+                    "/Archive/25", "/Archive/2025/00", "/Archive/2025/12/a/b"] {
             assert!(parse(&p(bad)).unwrap_err().is_not_found(), "{bad}");
         }
     }
@@ -473,6 +497,10 @@ mod tests {
         assert_eq!(Node::Root.upload_target(), None);
         assert_eq!(Node::Person("x".into()).upload_target(), None);
         assert_eq!(Node::Query("x".into()).upload_target(), None);
+        // The archive is read only: an upload there would have to change an
+        // asset's visibility on the server.
+        assert_eq!(Node::Archive.upload_target(), None);
+        assert_eq!(Node::ArchiveMonth(2025, 1).upload_target(), None);
     }
 
     #[test]

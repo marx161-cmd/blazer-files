@@ -2,7 +2,8 @@
 //!
 //! Off unless `BLAZER_IMMICH_LIVE=1`: without it every test prints
 //! `SKIPPED:` and returns, so the normal suite never touches the server.
-//! The API key comes from `IMMICH_API_KEY` or from
+//! The secret comes from `IMMICH_SECRET_FILE` (a file holding an API key or
+//! a session token), `IMMICH_API_KEY`, or
 //! `/home/comrade/homelab/vault-stream/.env`, and is never printed.
 //!
 //! Read-only, except `live_upload_into_the_test_album`: it creates the album
@@ -32,6 +33,9 @@ fn key() -> Option<String> {
         println!("SKIPPED: set BLAZER_IMMICH_LIVE=1 to run against the Immich server");
         eprintln!("SKIPPED: set BLAZER_IMMICH_LIVE=1 to run against the Immich server");
         return None;
+    }
+    if let Ok(f) = std::env::var("IMMICH_SECRET_FILE") {
+        return Some(std::fs::read_to_string(f).expect("secret file").trim().to_string());
     }
     if let Ok(k) = std::env::var("IMMICH_API_KEY") {
         return Some(k);
@@ -87,7 +91,7 @@ fn live_timeline_month_matches_the_server_bucket() {
     let cancel = CancelToken::new();
     let cx = OpCtx::new(&cancel);
     assert!(b.check(&cx).unwrap().starts_with("2."));
-    let buckets = vfs::buckets(&api(&key).buckets().unwrap());
+    let buckets = vfs::buckets(&api(&key).buckets("timeline").unwrap());
     // `BLAZER_IMMICH_MONTH=2026-04` checks a bigger month than the newest.
     let pick = std::env::var("BLAZER_IMMICH_MONTH").ok().and_then(|t| vfs::year_month_of(&t));
     let (y, m, count) = buckets
@@ -104,6 +108,33 @@ fn live_timeline_month_matches_the_server_bucket() {
     assert_eq!(files.len() as u64, count, "the month folder holds exactly the bucket's assets");
     let unique: std::collections::HashSet<_> = files.iter().collect();
     assert_eq!(unique.len(), files.len(), "names are unique");
+}
+
+#[test]
+fn live_archive_month_matches_the_archive_bucket() {
+    let Some(key) = key() else { return };
+    let (b, _s) = backend(&key);
+    let cancel = CancelToken::new();
+    let cx = OpCtx::new(&cancel);
+    let buckets = vfs::buckets(&api(&key).buckets("archive").unwrap());
+    let Some(&(y, m, count)) = buckets.first() else {
+        println!("no archived assets on this server");
+        return;
+    };
+    assert!(names(&b, "/", &cx).contains(&"Archive".to_string()));
+    assert!(names(&b, "/Archive", &cx).contains(&format!("{y:04}")));
+    let files = names(&b, &format!("/Archive/{y:04}/{m:02}"), &cx);
+    println!("archive {y}-{m:02}: {} files (bucket {count})", files.len());
+    assert_eq!(files.len() as u64, count);
+    // An archived asset opens like any other.
+    let file = format!("/Archive/{y:04}/{m:02}/{}", files[0]);
+    let st = b.stat(&p(&file), false, &cx).unwrap();
+    assert!(st.size > 0);
+    // Nothing can be uploaded into the archive.
+    assert_eq!(
+        b.open_write(&p(&format!("/Archive/{y:04}/{m:02}/new.jpg")), fs_backend::WriteOpts::create_new(), &cx).err().map(|e| e.kind),
+        Some(FsErrorKind::NotSupported)
+    );
 }
 
 #[test]
@@ -168,6 +199,13 @@ fn live_people_and_search() {
     let t = Instant::now();
     let hits = names(&b, "/Search/IMG", &cx);
     println!("search: {} hits in {:?}", hits.len(), t.elapsed());
+    // A query by meaning finds assets whose names do not contain it (smart
+    // search needs the server's machine learning; skip when it is down).
+    let meant = names(&b, "/Search/a dog on a beach", &cx);
+    println!("smart search: {} hits", meant.len());
+    if std::env::var("BLAZER_IMMICH_SMART").as_deref() == Ok("1") {
+        assert!(meant.iter().any(|n| !n.to_lowercase().contains("dog")), "{meant:?}");
+    }
     assert!(names(&b, "/Search", &cx).contains(&"IMG".to_string()));
 }
 
@@ -208,6 +246,7 @@ fn live_upload_into_the_test_album() {
 
     // "Add to album" = a copy inside the place: no bytes move, the server
     // gets the album add (here the asset is already in it: a no-op).
+    // (A search lists file-name matches first, then smart results.)
     let hits = names(&b, "/Search/blazer-test", &cx);
     assert!(hits.contains(&"blazer-test.png".to_string()), "{hits:?}");
     copy_node(&b, &p("/Search/blazer-test/blazer-test.png"), &b, &p(&format!("/Albums/{TEST_ALBUM}/again.png")), &CopyOpts::default(), &cx, &mut |_| {})

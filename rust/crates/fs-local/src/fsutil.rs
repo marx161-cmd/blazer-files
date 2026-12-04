@@ -43,8 +43,34 @@ pub fn ns(sec: i64, nsec: u32) -> i64 {
         .saturating_add(nsec as i64)
 }
 
-fn dev_key(major: u32, minor: u32) -> u64 {
-    ((major as u64) << 32) | minor as u64
+/// The device number exactly as `stat(2)`'s `st_dev` (glibc/bionic
+/// `makedev`), so a key from statx equals one from `stat`/std metadata.
+/// (It used to be `major << 32 | minor`, which only matched while the major
+/// was 0: on the phone `/data` is 254:53, and sorter undo refused every
+/// restore as "changed since".)
+pub fn dev_key(major: u32, minor: u32) -> u64 {
+    let (ma, mi) = (major as u64, minor as u64);
+    ((ma & 0xffff_f000) << 32) | ((ma & 0x0000_0fff) << 8) | ((mi & 0xffff_ff00) << 12) | (mi & 0x0000_00ff)
+}
+
+#[cfg(test)]
+mod dev_key_tests {
+    #[test]
+    fn statx_keys_match_stat_keys() {
+        use std::os::unix::fs::MetadataExt;
+        // the phone's /data: 254:53 is st_dev 65077
+        assert_eq!(super::dev_key(254, 53), 65077);
+        assert_eq!(super::dev_key(0, 42), 42);
+        assert_eq!(super::dev_key(0x12345, 0x6789a), libc_makedev(0x12345, 0x6789a));
+        let m = std::fs::metadata("/").unwrap();
+        let dev = m.dev();
+        let (ma, mi) = (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff), ((dev >> 12) & 0xffff_ff00) | (dev & 0xff));
+        assert_eq!(super::dev_key(ma as u32, mi as u32), dev);
+    }
+
+    fn libc_makedev(ma: u64, mi: u64) -> u64 {
+        ((ma & 0xffff_f000) << 32) | ((ma & 0xfff) << 8) | ((mi & 0xffff_ff00) << 12) | (mi & 0xff)
+    }
 }
 
 pub fn stat_from_statx(sx: &Statx) -> Stat {

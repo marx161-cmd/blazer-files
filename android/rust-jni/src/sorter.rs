@@ -9,7 +9,10 @@
 //! locations), through the context's own job engine, so a run shows up in the
 //! app's job list with progress, pause and cancel like any copy.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use fs_backend::{CancelToken, OpCtx};
@@ -33,29 +36,49 @@ pub fn validate(rule: &SortRule) -> Vec<String> {
     fs_sort::validate(rule).into_iter().map(|e| e.0).collect()
 }
 
-fn listing_and_plan(ctx: &Ctx, rule: &SortRule) -> Result<fs_sort::Plan, FsError> {
+/// A Delete rule never removes anything: the app hands a trash root and the
+/// run moves its files under `trash/<run id>/`.  Without one it is refused.
+fn trash_for(rule: &SortRule, trash: Option<&Path>) -> Result<Option<PathBuf>, FsError> {
+    match (&rule.action, trash) {
+        (fs_sort::Action::Delete, Some(t)) if t.is_absolute() => Ok(Some(t.to_path_buf())),
+        (fs_sort::Action::Delete, _) => Err(FsError::with_message(
+            FsErrorKind::NotSupported,
+            "a Delete rule needs the app's trash folder",
+        )),
+        _ => Ok(None),
+    }
+}
+
+/// List and plan.  `trash_run` is the run's own trash folder for a Delete
+/// rule (`trash/<run id>`), None otherwise.
+fn listing_and_plan(ctx: &Ctx, rule: &SortRule, trash_run: Option<&Path>) -> Result<fs_sort::Plan, FsError> {
     let backend = ctx.registry.require(&RootSpec::Local)?;
     let token = CancelToken::new();
     let cx = OpCtx::new(&token);
     let now = SystemTime::now();
     let listing = fs_sort::list_rule_files(backend.as_ref(), rule, now, &cx)?;
-    fs_sort::plan(rule, &listing, &DiskDestView, now)
-        .map_err(|e| FsError::with_message(FsErrorKind::InvalidName, e.0))
+    match trash_run {
+        Some(t) => fs_sort::plan_to_trash(rule, &listing, &DiskDestView, now, &t.to_string_lossy()),
+        None => fs_sort::plan(rule, &listing, &DiskDestView, now),
+    }
+    .map_err(|e| FsError::with_message(FsErrorKind::InvalidName, e.0))
 }
 
 /// A dry run.  `{"errors":[…]}` for an invalid rule; otherwise the counts and
 /// up to [`PLAN_ITEMS_SHOWN`] items `{src,dst,size,outcome}` where outcome is
-/// `move`/`copy`/`delete`, `replace` or `skip`.
-pub fn plan_json(ctx: &Ctx, rule: &SortRule) -> Result<Value, FsError> {
+/// `move`/`copy`/`trash`, `replace` or `skip`.  A Delete rule's preview shows
+/// where each file would go in the trash (`trash/next/…`).
+pub fn plan_json(ctx: &Ctx, rule: &SortRule, trash: Option<&Path>) -> Result<Value, FsError> {
     let errors = validate(rule);
     if !errors.is_empty() {
         return Ok(json!({ "errors": errors }));
     }
-    let p = listing_and_plan(ctx, rule)?;
+    let trash_run = trash_for(rule, trash)?.map(|t| t.join("next"));
+    let p = listing_and_plan(ctx, rule, trash_run.as_deref())?;
     let verb = match rule.action {
         fs_sort::Action::Move { .. } => "move",
         fs_sort::Action::Copy { .. } => "copy",
-        fs_sort::Action::Delete => "delete",
+        fs_sort::Action::Delete => "trash",
     };
     let (mut proceed, mut replace, mut skip) = (0usize, 0usize, 0usize);
     let mut items = Vec::new();
@@ -91,19 +114,78 @@ pub fn plan_json(ctx: &Ctx, rule: &SortRule) -> Result<Value, FsError> {
     }))
 }
 
-/// Plan afresh and start the run as one job.  Returns the job id; the run id
-/// comes from the journal's allocator (R19-5).
-pub fn run(ctx: &Ctx, rule: &SortRule, journal: &Path) -> Result<u64, FsError> {
+/// Plan afresh and start the run as one job.  Returns the job id, or 0 when
+/// the plan has nothing to do (no job, no journal entry — the background
+/// catch-up scan relies on that); the run id comes from the journal's
+/// allocator (R19-5).  A Delete rule goes to `trash/<run id>/`.
+pub fn run(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> Result<u64, FsError> {
     let errors = validate(rule);
     if let Some(first) = errors.first() {
         return Err(FsError::invalid_name(first));
     }
+    let trash = trash_for(rule, trash)?;
     if let Some(dir) = journal.parent() {
         std::fs::create_dir_all(dir).map_err(|e| FsError::from_io(&e, None))?;
     }
-    let p = listing_and_plan(ctx, rule)?;
     let run_id = fs_sort::allocate_run_id(journal);
+    let trash_run = trash.map(|t| t.join(run_id.to_string()));
+    let p = listing_and_plan(ctx, rule, trash_run.as_deref())?;
+    let acts = p
+        .items
+        .iter()
+        .filter(|i| !matches!(i.conflict, ConflictOutcome::Skip(_)))
+        .count();
+    if acts == 0 {
+        return Ok(0);
+    }
     fs_sort::execute(&ctx.engine, rule, &p, journal, run_id)
+}
+
+// ---------------------------------------------------------------------------
+// Sort on arrival: one watcher per rule, kept here by id until stopped.
+
+fn watchers() -> &'static Mutex<HashMap<u64, fs_sort::RuleWatcher>> {
+    static W: OnceLock<Mutex<HashMap<u64, fs_sort::RuleWatcher>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
+
+/// Start watching a rule's source folders (inotify; idle costs no wake-ups).
+/// Each file that arrives and settles is planned and run like a manual run
+/// (minimum age respected, journal + undo); a Delete rule goes to the trash.
+/// Returns a watch id for [`watch_stop`].
+pub fn watch_start(ctx: &Ctx, rule: SortRule, journal: &Path, trash: Option<&Path>) -> Result<u64, FsError> {
+    let errors = validate(&rule);
+    if let Some(first) = errors.first() {
+        return Err(FsError::invalid_name(first));
+    }
+    if !rule.enabled {
+        return Err(FsError::with_message(FsErrorKind::NotSupported, "the rule is off"));
+    }
+    let trash = trash_for(&rule, trash)?;
+    if let Some(dir) = journal.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| FsError::from_io(&e, None))?;
+    }
+    let mut rule = rule;
+    if rule.triggers.on_arrival.is_none() {
+        rule.triggers.on_arrival = Some(fs_sort::ArrivalCfg { quiet_ms: 2000, settle_checks: 2 });
+    }
+    let w = fs_sort::watch_rule_opts(ctx.engine.clone(), rule, journal.to_path_buf(), trash)?;
+    let id = NEXT_WATCH.fetch_add(1, Ordering::SeqCst);
+    watchers().lock().unwrap_or_else(|e| e.into_inner()).insert(id, w);
+    Ok(id)
+}
+
+/// Stop one watcher (joins its thread; returns at once).  False if unknown.
+pub fn watch_stop(id: u64) -> bool {
+    let w = watchers().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    w.is_some()
+}
+
+/// How many watchers run (diagnostics and tests).
+pub fn watch_count() -> usize {
+    watchers().lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// Every run in the journal, newest first.

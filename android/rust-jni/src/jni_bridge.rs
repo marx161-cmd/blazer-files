@@ -929,12 +929,14 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortPlan(
     _this: JObject<'_>,
     ctx: jlong,
     rule: jbyteArray,
+    trash: jbyteArray,
 ) -> jbyteArray {
     jguard(std::ptr::null_mut(), || {
         let Some(rule) = read_byte_array(&env, rule) else {
             return glue_error(std::ptr::null_mut(), "could not read the rule");
         };
-        to_jbytes(&env, blazer_sort_plan(ctx as *mut Ctx, rule.as_ptr(), rule.len()))
+        let trash = read_byte_array(&env, trash).unwrap_or_default();
+        to_jbytes(&env, blazer_sort_plan(ctx as *mut Ctx, rule.as_ptr(), rule.len(), trash.as_ptr(), trash.len()))
     })
 }
 
@@ -945,15 +947,22 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortRun(
     ctx: jlong,
     rule: jbyteArray,
     journal: jbyteArray,
+    trash: jbyteArray,
 ) -> jlong {
     jguard(-22, || {
-        let Some(rule) = read_byte_array(&env, rule) else {
-            return glue_error(-22, "could not read the rule");
+        let (Some(rule), Some(journal)) = (read_byte_array(&env, rule), read_byte_array(&env, journal)) else {
+            return glue_error(-22, "could not read the rule or the journal path");
         };
-        let Some(journal) = read_byte_array(&env, journal) else {
-            return glue_error(-22, "could not read the journal path");
-        };
-        blazer_sort_run(ctx as *mut Ctx, rule.as_ptr(), rule.len(), journal.as_ptr(), journal.len())
+        let trash = read_byte_array(&env, trash).unwrap_or_default();
+        blazer_sort_run(
+            ctx as *mut Ctx,
+            rule.as_ptr(),
+            rule.len(),
+            journal.as_ptr(),
+            journal.len(),
+            trash.as_ptr(),
+            trash.len(),
+        )
     })
 }
 
@@ -1001,4 +1010,39 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSmbShares(
         let secret = read_byte_array(&env, secret).unwrap_or_default();
         to_jbytes(&env, blazer_smb_shares(spec.as_ptr(), spec.len(), secret.as_ptr(), secret.len()))
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortWatchStart(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    ctx: jlong,
+    rule: jbyteArray,
+    journal: jbyteArray,
+    trash: jbyteArray,
+) -> jlong {
+    jguard(-22, || {
+        let (Some(rule), Some(journal)) = (read_byte_array(&env, rule), read_byte_array(&env, journal)) else {
+            return glue_error(-22, "could not read the rule or the journal path");
+        };
+        let trash = read_byte_array(&env, trash).unwrap_or_default();
+        blazer_sort_watch_start(
+            ctx as *mut Ctx,
+            rule.as_ptr(),
+            rule.len(),
+            journal.as_ptr(),
+            journal.len(),
+            trash.as_ptr(),
+            trash.len(),
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortWatchStop(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    id: jlong,
+) -> jint {
+    jguard(-22, || blazer_sort_watch_stop(id))
 }

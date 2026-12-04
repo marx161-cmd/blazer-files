@@ -1560,17 +1560,32 @@ fn json_blob(v: Result<serde_json::Value, FsError>) -> *mut Blob {
 /// A dry run of one rule: JSON (see `sorter::plan_json`).  Lists the rule's
 /// sources, so the caller is off the main thread.
 #[no_mangle]
-pub extern "C" fn blazer_sort_plan(ctx: *mut Ctx, rule: *const u8, rule_len: usize) -> *mut Blob {
+pub extern "C" fn blazer_sort_plan(
+    ctx: *mut Ctx,
+    rule: *const u8,
+    rule_len: usize,
+    trash: *const u8,
+    trash_len: usize,
+) -> *mut Blob {
     guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
         clear_last_error();
         let Some(ctx) = context_of(ctx) else {
             return blob_msg(FsErrorKind::NotFound.code(), "context is closed");
         };
-        json_blob(
-            crate::sorter::parse_rule(bytes_in(rule, rule_len))
-                .and_then(|r| crate::sorter::plan_json(&ctx, &r)),
-        )
+        json_blob(crate::sorter::parse_rule(bytes_in(rule, rule_len)).and_then(|r| {
+            let trash = opt_path_of(bytes_in(trash, trash_len))?;
+            crate::sorter::plan_json(&ctx, &r, trash.as_deref())
+        }))
     })
+}
+
+/// An optional absolute path: empty bytes = none.
+fn opt_path_of(bytes: &[u8]) -> Result<Option<std::path::PathBuf>, FsError> {
+    if bytes.is_empty() {
+        Ok(None)
+    } else {
+        path_of(bytes).map(Some)
+    }
 }
 
 /// Plan and start one run of a rule; the job id, or a negative typed code.
@@ -1581,6 +1596,8 @@ pub extern "C" fn blazer_sort_run(
     rule_len: usize,
     journal: *const u8,
     journal_len: usize,
+    trash: *const u8,
+    trash_len: usize,
 ) -> i64 {
     guarded!(-(FsErrorKind::Internal.code() as i64), {
         clear_last_error();
@@ -1590,7 +1607,8 @@ pub extern "C" fn blazer_sort_run(
         };
         let result = crate::sorter::parse_rule(bytes_in(rule, rule_len)).and_then(|r| {
             let journal = path_of(bytes_in(journal, journal_len))?;
-            crate::sorter::run(&ctx, &r, &journal)
+            let trash = opt_path_of(bytes_in(trash, trash_len))?;
+            crate::sorter::run(&ctx, &r, &journal, trash.as_deref())
         });
         match result {
             Ok(job) => job as i64,
@@ -1650,5 +1668,48 @@ pub extern "C" fn blazer_smb_shares(
             return blob_msg(FsErrorKind::InvalidName.code(), "the address is not UTF-8");
         };
         json_blob(crate::net::smb_shares(spec, secret))
+    })
+}
+
+/// Start a sort-on-arrival watcher for one rule: a watch id (> 0), or a
+/// negative typed code.  `trash` (absolute, or empty) is required for a
+/// Delete rule.
+#[no_mangle]
+pub extern "C" fn blazer_sort_watch_start(
+    ctx: *mut Ctx,
+    rule: *const u8,
+    rule_len: usize,
+    journal: *const u8,
+    journal_len: usize,
+    trash: *const u8,
+    trash_len: usize,
+) -> i64 {
+    guarded!(-(FsErrorKind::Internal.code() as i64), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            set_last_error(FsErrorKind::NotFound.code(), "context is closed");
+            return -(FsErrorKind::NotFound.code() as i64);
+        };
+        let result = crate::sorter::parse_rule(bytes_in(rule, rule_len)).and_then(|r| {
+            let journal = path_of(bytes_in(journal, journal_len))?;
+            let trash = opt_path_of(bytes_in(trash, trash_len))?;
+            crate::sorter::watch_start(&ctx, r, &journal, trash.as_deref())
+        });
+        match result {
+            Ok(id) => id as i64,
+            Err(e) => {
+                set_fs_error(&e);
+                -(e.kind.code() as i64)
+            }
+        }
+    })
+}
+
+/// Stop a watcher: 1 stopped, 0 unknown id.
+#[no_mangle]
+pub extern "C" fn blazer_sort_watch_stop(id: i64) -> i32 {
+    guarded!(-FsErrorKind::Internal.code(), {
+        clear_last_error();
+        i32::from(id > 0 && crate::sorter::watch_stop(id as u64))
     })
 }

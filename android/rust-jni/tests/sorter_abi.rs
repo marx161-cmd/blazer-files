@@ -90,7 +90,7 @@ fn preview_run_history_undo() {
     let rule = rule_json(&src, &dest, "Move", r#"{"Set":["jpg"]}"#, "{ext}");
 
     // Preview: two matches, the txt is rejected; nothing moves yet.
-    let p = blob_json(blazer_sort_plan(ctx, rule.as_ptr(), rule.len()));
+    let p = blob_json(blazer_sort_plan(ctx, rule.as_ptr(), rule.len(), std::ptr::null(), 0));
     assert_eq!(p["errors"].as_array().unwrap().len(), 0, "{p}");
     assert_eq!(p["total"], 2);
     assert_eq!(p["proceed"], 2);
@@ -102,7 +102,7 @@ fn preview_run_history_undo() {
 
     // Run: one job, both files moved, the journal written.
     let j = journal.to_string_lossy().into_owned();
-    let job = blazer_sort_run(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len());
+    let job = blazer_sort_run(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), std::ptr::null(), 0);
     assert!(job > 0, "run: {}", error_text());
     assert_eq!(wait_done(ctx, job as u64), STATE_DONE);
     assert!(dest.join("jpg/a.jpg").exists());
@@ -134,20 +134,99 @@ fn invalid_rules_are_reported_and_never_run() {
     let ctx = blazer_ctx_new(2);
     // Destination inside a recursive source.
     let rule = rule_json(&src, &src.join("Sorted"), "Move", r#""Any""#, "");
-    let p = blob_json(blazer_sort_plan(ctx, rule.as_ptr(), rule.len()));
+    let p = blob_json(blazer_sort_plan(ctx, rule.as_ptr(), rule.len(), std::ptr::null(), 0));
     assert!(!p["errors"].as_array().unwrap().is_empty(), "{p}");
     let j = root.join("j.jsonl").to_string_lossy().into_owned();
-    assert!(blazer_sort_run(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len()) < 0);
+    assert!(blazer_sort_run(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), std::ptr::null(), 0) < 0);
     assert!(!root.join("j.jsonl").exists());
     // Not JSON at all, and a relative journal path.
     let bad = b"{not json";
-    assert!(blazer_blob_code(blazer_sort_plan(ctx, bad.as_ptr(), bad.len())) != 0);
+    assert!(blazer_blob_code(blazer_sort_plan(ctx, bad.as_ptr(), bad.len(), std::ptr::null(), 0)) != 0);
     let ok = rule_json(&src, &root.join("Out"), "Copy", r#""Any""#, "");
     let rel = "journal.jsonl";
-    assert!(blazer_sort_run(ctx, ok.as_ptr(), ok.len(), rel.as_ptr(), rel.len()) < 0);
+    assert!(blazer_sort_run(ctx, ok.as_ptr(), ok.len(), rel.as_ptr(), rel.len(), std::ptr::null(), 0) < 0);
     // A missing journal is an empty history.
     let none = root.join("none.jsonl").to_string_lossy().into_owned();
     let h = blob_json(blazer_sort_history(none.as_ptr(), none.len()));
     assert_eq!(h.as_array().unwrap().len(), 0);
+    blazer_ctx_free(ctx);
+}
+
+/// Step 5: a Delete rule only ever moves into the app's trash; without a trash
+/// folder it is refused.  An empty plan starts no job (0) and writes nothing.
+#[test]
+fn delete_rules_go_to_the_trash_and_undo_restores_them() {
+    let root = test_root("sorter_abi_trash");
+    let src = root.join("blazer-test/old");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("x.log"), b"xx").unwrap();
+    fs::write(src.join("keep.txt"), b"k").unwrap();
+    let trash = root.join("files/sorter/trash").to_string_lossy().into_owned();
+    let j = root.join("files/sorter/journal.jsonl").to_string_lossy().into_owned();
+    let ctx = blazer_ctx_new(2);
+    let rule = rule_json(&src, &src, "Delete", r#"{"Set":["log"]}"#, "");
+
+    // No trash folder: refused before anything is listed or run.
+    assert_ne!(blazer_blob_code(blazer_sort_plan(ctx, rule.as_ptr(), rule.len(), std::ptr::null(), 0)), 0);
+    assert!(blazer_sort_run(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), std::ptr::null(), 0) < 0);
+    assert!(src.join("x.log").exists());
+
+    let p = blob_json(blazer_sort_plan(ctx, rule.as_ptr(), rule.len(), trash.as_ptr(), trash.len()));
+    assert_eq!(p["proceed"], 1, "{p}");
+    assert_eq!(p["items"][0]["outcome"], "trash");
+    assert!(p["items"][0]["dst"].as_str().unwrap().contains("/files/sorter/trash/next/old/x.log"), "{p}");
+    assert!(src.join("x.log").exists(), "a preview moved something");
+
+    let job = blazer_sort_run(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), trash.as_ptr(), trash.len());
+    assert!(job > 0, "run: {}", error_text());
+    assert_eq!(wait_done(ctx, job as u64), STATE_DONE);
+    assert!(!src.join("x.log").exists());
+    let h = blob_json(blazer_sort_history(j.as_ptr(), j.len()));
+    assert_eq!(h[0]["op"], "trash");
+    let run_id = h[0]["run_id"].as_u64().unwrap();
+    assert_eq!(fs::read(Path::new(&trash).join(run_id.to_string()).join("old/x.log")).unwrap(), b"xx");
+
+    // Nothing left to do: no job, no new journal run.
+    let again = blazer_sort_run(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), trash.as_ptr(), trash.len());
+    assert_eq!(again, 0, "{}", error_text());
+    assert_eq!(blob_json(blazer_sort_history(j.as_ptr(), j.len())).as_array().unwrap().len(), 1);
+
+    let u = blob_json(blazer_sort_undo(ctx, j.as_ptr(), j.len(), run_id));
+    assert_eq!(u["restored"], 1, "{u}");
+    assert_eq!(fs::read(src.join("x.log")).unwrap(), b"xx");
+    blazer_ctx_free(ctx);
+}
+
+/// A watcher started through the bridge sorts an arriving file and stops.
+#[test]
+fn an_arrival_watcher_sorts_and_stops() {
+    let root = test_root("sorter_abi_watch");
+    let src = root.join("in");
+    let dest = root.join("out");
+    fs::create_dir_all(&src).unwrap();
+    let j = root.join("journal.jsonl").to_string_lossy().into_owned();
+    let ctx = blazer_ctx_new(2);
+    let rule = rule_json(&src, &dest, "Move", r#""Any""#, "")
+        .replace(r#""on_arrival":null"#, r#""on_arrival":{"quiet_ms":150,"settle_checks":2}"#);
+    // A Delete rule cannot watch without the trash folder.
+    let del = rule_json(&src, &src, "Delete", r#""Any""#, "");
+    assert!(blazer_sort_watch_start(ctx, del.as_ptr(), del.len(), j.as_ptr(), j.len(), std::ptr::null(), 0) < 0);
+    // An off rule does not watch.
+    let off = rule.replace(r#""enabled":true"#, r#""enabled":false"#);
+    assert!(blazer_sort_watch_start(ctx, off.as_ptr(), off.len(), j.as_ptr(), j.len(), std::ptr::null(), 0) < 0);
+
+    let id = blazer_sort_watch_start(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), std::ptr::null(), 0);
+    assert!(id > 0, "watch: {}", error_text());
+    std::thread::sleep(Duration::from_millis(200));
+    fs::write(src.join("new.bin"), b"arrived").unwrap();
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(20) && !dest.join("new.bin").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(dest.join("new.bin").exists(), "the arrival was not sorted");
+    let t = Instant::now();
+    assert_eq!(blazer_sort_watch_stop(id), 1);
+    assert!(t.elapsed() < Duration::from_millis(500));
+    assert_eq!(blazer_sort_watch_stop(id), 0);
     blazer_ctx_free(ctx);
 }

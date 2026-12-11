@@ -1,7 +1,7 @@
 # Blazer Files
 
 A file manager for one rooted Pixel 10 Pro ("blazer", crDroid 16), written as a Rust core
-(`rust/`: local, root, SMB, SFTP and Immich places, a job queue, sorting) with a thin Android UI
+(`rust/`: local, root, SMB, SFTP and Immich places, archives, a job queue, sorting) with a thin Android UI
 (`android/`). It also replaces the system file picker (DocumentsUI's pick intents).
 
 - `SPEC.md` — what it does; `STATE.md` — build state, newest on top; `study/` — notes on the AOSP

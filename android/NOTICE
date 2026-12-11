@@ -6,7 +6,7 @@ This Android app is GPL-3.0-only, like the Rust core it wraps.
 Third-party material reused
 ---------------------------
 
-1. twig (https://github.com/.../twig, GPL-3.0) — resource and layout reuse only.
+1. twig (https://github.com/dev2ex/twig, GPL-3.0) — resource and layout reuse only.
    Files taken or adapted from `app/src/main/res`:
    - `values/colors.xml`, `values-night/colors.xml` (palette),
    - `values/attrs.xml` (the nine `twig*` theme attributes),
@@ -44,7 +44,7 @@ Third-party material reused
 
 3. AndroidX (Apache-2.0) — appcompat, recyclerview, fragment, core, lifecycle.
 
-4. Daemon icon set (GPL-3.0) — `~/.local/share/icons/Daemon-Icons`,
+4. Daemon icon set (GPL-3.0) — Daemon-Icons (derived from Simply Circles),
    by Jorge Cabrera (ju1464) with Brokoli-mate; see the set's `CREDITS` and
    `LICENSE` (GPL-3.0).  The 41 `res/drawable/ic_daemon_*.xml` vectors are
    generated from its `scalable/` SVGs by `tools/daemon_icons.py` (single

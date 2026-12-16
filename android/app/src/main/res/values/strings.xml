@@ -328,6 +328,7 @@
     <string name="sorter_run_deleted">%1$s: deleted %2$s</string>
     <string name="sorter_run_failed">%1$d failed</string>
     <string name="sorter_run_open_history">Tap for History (Undo)</string>
+    <string name="sorter_primary_run">Main button runs at once (no preview; Undo in History)</string>
     <string name="chooser_use_folder">Use this folder</string>
     <string name="chooser_unreadable">(cannot read this folder)</string>
     <!-- Round 3: favourites -->

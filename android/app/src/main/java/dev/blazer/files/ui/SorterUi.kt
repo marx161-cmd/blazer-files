@@ -161,6 +161,7 @@ class SorterUi(
             labels.add(ctx.getString(R.string.sorter_empty_new))
             actions.add { showEditor(null) }
         }
+        val firstRule = labels.size
         for (r in rules) {
             labels.add("${r.name}\n${r.summary()}")
             actions.add { showRuleActions(r) }
@@ -175,12 +176,79 @@ class SorterUi(
             labels.add(ctx.getString(R.string.sorter_export))
             actions.add { exportRules(rules) }
         }
-        AlertDialog.Builder(activity).setTitle(R.string.sorter_title)
-            .setItems(labels.toTypedArray()) { _, which -> actions[which]() }
+        lateinit var dialog: AlertDialog
+        // A rule row: its text (tap = the rule's actions) and its main button
+        // (Preview, or Run when the rule is set so); other rows are plain.
+        val adapter = object : BaseAdapter() {
+            override fun getCount() = labels.size
+            override fun getItem(position: Int) = labels[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getViewTypeCount() = 2
+            override fun getItemViewType(position: Int) = if (ruleAt(position) != null) 1 else 0
+            private fun ruleAt(position: Int) = rules.getOrNull(position - firstRule)?.takeIf { position >= firstRule }
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val rule = ruleAt(position)
+                val row = (convertView as? LinearLayout) ?: LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(dp(24), dp(10), dp(12), dp(10))
+                    addView(TextView(activity).apply { textSize = 15f }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    if (rule != null) {
+                        addView(Button(activity, null, android.R.attr.buttonStyleSmall).apply { isFocusable = false })
+                    }
+                }
+                (row.getChildAt(0) as TextView).text = labels[position]
+                if (rule != null) {
+                    (row.getChildAt(1) as Button).apply {
+                        text = ctx.getString(if (rule.mainRuns) R.string.sorter_run else R.string.sorter_preview)
+                        setOnClickListener {
+                            dialog.dismiss()
+                            mainAction(rule)
+                        }
+                    }
+                }
+                return row
+            }
+        }
+        dialog = AlertDialog.Builder(activity).setTitle(R.string.sorter_title)
+            .setAdapter(adapter) { _, which -> actions[which]() }
             .setPositiveButton(R.string.sorter_new) { _, _ -> showEditor(null) }
             .setNeutralButton(R.string.sorter_history) { _, _ -> showHistory() }
             .setNegativeButton(R.string.action_cancel, null)
             .show()
+    }
+
+    /**
+     * A rule row's main button: the preview, or (the rule's Advanced setting
+     * "main button runs") plan + run in one go, as a scheduled run would.
+     */
+    private fun mainAction(rule: SortRuleSpec) {
+        if (!rule.mainRuns) {
+            preview(rule)
+            return
+        }
+        if (!rule.enabled) {
+            toast(ctx.getString(R.string.sorter_is_off))
+            return
+        }
+        toast(ctx.getString(R.string.sorter_planning))
+        val journal = SorterStore.journal(ctx).absolutePath.toByteArray(Charsets.UTF_8)
+        Core.background {
+            val job = runCatching {
+                NativeBridge.nativeSortRun(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), journal, trashBytes())
+            }.getOrDefault(-1L)
+            val error = if (job < 0) Core.lastError() else null
+            Core.main {
+                when {
+                    job < 0 -> toast(error ?: ctx.getString(R.string.error_generic))
+                    job == 0L -> toast(ctx.getString(R.string.sorter_nothing_to_do))
+                    else -> {
+                        Transfers.adopt(activity, job, JobSnapshot.JOB_RUN_PLAN, PathBytes.of(rule.dest))
+                        showProgress()
+                    }
+                }
+            }
+        }
     }
 
     private fun showRuleActions(rule: SortRuleSpec) {
@@ -561,6 +629,11 @@ class SorterUi(
         }
         adv.addView(hidden)
         adv.addView(mirror)
+        val primaryRun = CheckBox(activity).apply {
+            text = ctx.getString(R.string.sorter_primary_run)
+            isChecked = existing?.primaryRun ?: false
+        }
+        adv.addView(primaryRun)
 
         actionSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
@@ -621,6 +694,7 @@ class SorterUi(
                     maxAgeDays = days[1].second,
                     includeHidden = hidden.isChecked,
                     mirror = mirror.isChecked,
+                    primaryRun = primaryRun.isChecked,
                 )
                 val rule = SortRuleSpec.forSave(edited, existing)
                 val local = SortRuleSpec.localProblems(rule)

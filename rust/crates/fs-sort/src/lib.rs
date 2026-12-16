@@ -183,6 +183,15 @@ pub struct Triggers {
     pub on_arrival: Option<ArrivalCfg>,
     #[serde(default)]
     pub shortcut: bool,
+    /// The rule list's main button runs the rule at once (plan + run in one
+    /// go) instead of opening the preview.  App behaviour only; kept in the
+    /// rule so it travels with an export.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub primary_run: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

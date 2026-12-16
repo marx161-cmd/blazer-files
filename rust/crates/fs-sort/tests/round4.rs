@@ -585,3 +585,17 @@ fn overlap_ping_pong() {
     }
     assert!(overlaps(&d, &[c]).iter().any(|x| x.kind == "feeds"));
 }
+
+// ---------------------------------------------------------------------------
+// Item 6: the main-button setting travels with the rule.
+
+#[test]
+fn primary_run_round_trips_and_is_left_out_when_off() {
+    let mut r = move_rule(1, "/sdcard/In", "/sdcard/Out", ConflictPolicy::RenameSuffix);
+    assert!(!serde_json::to_string(&r).unwrap().contains("primary_run"));
+    r.triggers.primary_run = true;
+    let j = serde_json::to_string(&r).unwrap();
+    assert!(j.contains("\"primary_run\":true"));
+    let back: SortRule = serde_json::from_str(&j).unwrap();
+    assert!(back.triggers.primary_run);
+}

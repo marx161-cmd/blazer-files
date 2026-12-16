@@ -56,6 +56,8 @@ data class SortRuleSpec(
     val includeHidden: Boolean = false,
     /** Keep the subfolder structure below the source in the destination (`{rel_dir}`). */
     val mirror: Boolean = false,
+    /** The rule list's main button runs at once (plan + run) instead of opening the preview. */
+    val primaryRun: Boolean = false,
 ) {
     /** Every source folder, the main one first. */
     val sources: List<String> get() = listOf(source) + extraSources
@@ -63,7 +65,7 @@ data class SortRuleSpec(
     /** True when any field of the editor's Advanced part is in use (it then opens by itself). */
     val usesAdvanced: Boolean
         get() = extraSources.isNotEmpty() || namePatterns.isNotEmpty() || excludePatterns.isNotEmpty() ||
-            minSizeBytes != null || maxSizeBytes != null || maxAgeDays != null || includeHidden || mirror
+            minSizeBytes != null || maxSizeBytes != null || maxAgeDays != null || includeHidden || mirror || primaryRun
 
     enum class Act(val serde: String, val verb: String) {
         MOVE("Move", "move"),
@@ -121,19 +123,26 @@ data class SortRuleSpec(
         append("\"conflict\":").append(q(conflict.serde)).append(',')
         append("\"triggers\":{\"on_arrival\":")
             .append(if (onArrival) "{\"quiet_ms\":2000,\"settle_checks\":2}" else "null")
-            .append(",\"shortcut\":false},")
+            .append(",\"shortcut\":false")
+        if (primaryRun) append(",\"primary_run\":true")
+        append("},")
         append("\"schema_version\":1")
         append('}')
     }
 
-    /** One line for the store (version 3; version-1 and -2 lines still decode). */
+    /**
+     * One line for the store (version 4; version 1-3 lines still decode).  A
+     * version-4 line may carry MORE fields than this app writes (a newer
+     * app's): they are ignored, the known ones still read.
+     */
     fun encode(): String = listOf(
-        "3", id.toString(), name, source, flag(recursive), action.name, dest, template,
+        STORE_VERSION.toString(), id.toString(), name, source, flag(recursive), action.name, dest, template,
         extensions.joinToString(","), kinds.joinToString(","), conflict.name, minAgeDays?.toString() ?: "",
         flag(enabled), flag(onArrival),
         list(extraSources), list(namePatterns), flag(nameRegex), list(excludePatterns), flag(excludeRegex),
         minSizeBytes?.toString() ?: "", maxSizeBytes?.toString() ?: "", maxAgeDays?.toString() ?: "",
         flag(includeHidden), flag(mirror),
+        flag(primaryRun),
     ).joinToString("\t") { URLEncoder.encode(it, "UTF-8") }
 
     /** A one-line description for the rule list. */
@@ -161,7 +170,16 @@ data class SortRuleSpec(
         if (onArrival) append(" · on arrival")
     }
 
+    /** The row's main button: Run at once, or Preview.  A Delete rule always previews first. */
+    val mainRuns: Boolean get() = primaryRun && !isDelete
+
     companion object {
+        /** The store line version [encode] writes. */
+        const val STORE_VERSION = 4
+
+        /** Fields of a version-4 line this app reads (a newer app may write more). */
+        private const val V4_FIELDS = 25
+
         /** The kinds fs-sort knows (`fs_sort::Kind`). */
         val KINDS = listOf("Image", "Video", "Audio", "Document", "Archive", "Apk")
 
@@ -202,7 +220,8 @@ data class SortRuleSpec(
 
         fun decode(line: String): SortRuleSpec? = runCatching {
             val f = line.split('\t').map { URLDecoder.decode(it, "UTF-8") }
-            val v3 = f.size == 24 && f[0] == "3"
+            val v4 = f.size >= V4_FIELDS && f[0] == "4"
+            val v3 = v4 || (f.size == 24 && f[0] == "3")
             val v2 = v3 || (f.size == 14 && f[0] == "2")
             if (!v2 && (f.size != 12 || f[0] != "1")) return null
             SortRuleSpec(
@@ -230,6 +249,7 @@ data class SortRuleSpec(
                 maxAgeDays = if (v3) f[21].toIntOrNull() else null,
                 includeHidden = v3 && f[22] == "1",
                 mirror = v3 && f[23] == "1",
+                primaryRun = v4 && f[24] == "1",
             )
         }.getOrNull()
 
@@ -335,6 +355,7 @@ data class SortRuleSpec(
                 }
             }
             if (strictBool(triggers["shortcut"], "shortcut", false)) refuse("a shortcut trigger")
+            val primaryRun = strictBool(triggers["primary_run"], "main button", false)
             if (!strictBool(m["skip_incomplete"], "skip incomplete", true)) refuse("it also sorts unfinished downloads")
             val maxInt = Int.MAX_VALUE.toLong()
             return SortRuleSpec(
@@ -361,6 +382,7 @@ data class SortRuleSpec(
                 maxAgeDays = strictCount(m["max_age_days"], "maximum age", maxInt)?.toInt(),
                 includeHidden = strictBool(m["include_hidden"], "hidden files", false),
                 mirror = act != Act.DELETE && strictBool(destObj["mirror_source_subdirs"], "mirror subfolders", false),
+                primaryRun = primaryRun,
             )
         }
 

@@ -72,7 +72,7 @@ class SorterRound2Test {
         assertFalse(SortRuleSpec.decode(v1)!!.usesAdvanced)
         // v3: every field, odd characters included
         val f = full()
-        assertTrue(f.encode().startsWith("3\t"))
+        assertTrue(f.encode().startsWith("4\t")) // round 4: the store writes version 4
         assertEquals(f, SortRuleSpec.decode(f.encode()))
         assertTrue(f.usesAdvanced)
         assertNull(SortRuleSpec.decode(enc("3", "1", "x")))

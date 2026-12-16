@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Settings page (round 5, ui/SettingsActivity).  Own file so parallel
+     work on strings.xml merges cleanly. -->
+<resources>
+    <string name="set_page_title">Settings</string>
+
+    <string name="set_sec_view">View</string>
+    <string name="set_sec_panes">Panes</string>
+    <string name="set_sec_roots">Root rows</string>
+    <string name="set_sec_strip">Action strip</string>
+    <string name="set_sec_behaviour">Behaviour</string>
+    <string name="set_sec_sorter">Sorter</string>
+    <string name="set_sec_network">Network</string>
+    <string name="set_sec_about">About</string>
+
+    <string name="pane_mode_auto">Follow orientation</string>
+    <string name="pane_mode_single">Single pane</string>
+    <string name="pane_mode_dual">Dual pane</string>
+
+    <string name="set_date_system">Phone default</string>
+    <string name="set_date_dmy">dd/MM/yyyy HH:mm</string>
+    <string name="set_date_iso">ISO yyyy-MM-dd HH:mm</string>
+    <string name="set_date_relative">Relative (“3 h ago”) for 7 days, then date</string>
+
+    <string name="set_hidden_as_left">As last left</string>
+    <string name="set_hidden_always_off">Always hidden</string>
+    <string name="set_hidden_always_on">Always shown</string>
+
+    <string name="set_on">On</string>
+    <string name="set_off">Off</string>
+    <string name="set_shown">Shown</string>
+    <string name="set_hidden">Hidden</string>
+    <string name="set_up">▲</string>
+    <string name="set_down">▼</string>
+    <string name="set_move_up">Move up</string>
+    <string name="set_move_down">Move down</string>
+
+    <string name="set_row_height_desc">Height of every row in the panes.</string>
+    <string name="set_text_size_desc">Size of names and details in the panes.</string>
+    <string name="set_theme_desc">Colours of the whole app (Glass shows the wallpaper).</string>
+    <string name="set_holo_desc">The moving holo lines over the list.</string>
+    <string name="set_counts">Folder item counts</string>
+    <string name="set_counts_desc">“12 items” under folder rows (phone storage and root).</string>
+    <string name="set_date">Date format</string>
+    <string name="set_date_desc">How dates look in rows, Info and dialogs.</string>
+    <string name="set_size">Size units</string>
+    <string name="set_size_desc">Binary steps of 1024 (KB, MB) or decimal steps of 1000 (kB, MB).</string>
+    <string name="set_size_binary">Binary (1024)</string>
+    <string name="set_size_decimal">Decimal (1000)</string>
+    <string name="set_hidden_now">Hidden files now</string>
+    <string name="set_hidden_now_desc">The same switch as the strip’s Hidden button; both panes.</string>
+    <string name="set_hidden_start">Hidden files at start</string>
+    <string name="set_hidden_start_desc">What the Hidden button is when the browser opens fresh.</string>
+
+    <string name="set_pane_mode">Pane layout</string>
+    <string name="set_pane_mode_desc">One pane, two panes side by side, or two only in landscape.</string>
+    <string name="set_path_bar">Path bar position</string>
+    <string name="set_path_bar_desc">Above or under the list, in both panes.</string>
+    <string name="set_path_top">Top</string>
+    <string name="set_path_bottom">Bottom</string>
+
+    <string name="set_roots_desc">Tap a row to show or hide it in the browser. The picker keeps all its rows. A new place or app appears at the end.</string>
+    <string name="set_roots_empty">The list fills from the browser: go back to it once, then open Settings again.</string>
+    <string name="set_roots_all_hidden">Every row is hidden, so the browser shows all of them.</string>
+    <string name="set_reset">Reset to default</string>
+    <string name="set_reset_desc">Default order, everything shown.</string>
+    <string name="set_strip_desc">Tap an item to show or hide it. Paste still appears only when there is something to paste.</string>
+    <string name="set_place_state">%1$s · %2$s</string>
+
+    <string name="set_tap">A tap on a file</string>
+    <string name="set_tap_desc">Open: the row opens, the icon ticks. Tick: the row ticks, the icon opens.</string>
+    <string name="set_tap_open">Opens it</string>
+    <string name="set_tap_tick">Ticks it</string>
+    <string name="set_sort">Default sort</string>
+    <string name="set_sort_desc">Order of every folder without its own sort. Folders always come first.</string>
+    <string name="set_sort_dir">Sort direction</string>
+    <string name="set_sort_dir_desc">Ascending (A to Z, small to large, old to new) or reversed.</string>
+    <string name="set_sort_up">Ascending</string>
+    <string name="set_sort_down">Reversed</string>
+    <string name="set_forget_sorts">Forget all per-folder sorts (%1$d)</string>
+    <string name="set_forget_sorts_desc">Folders with “Remember for …” follow the default again.</string>
+    <string name="set_forgot_sorts">Per-folder sorts forgotten</string>
+    <string name="set_recent">Recent folders</string>
+    <string name="set_recent_desc">Remember folders you stay in (⋮ → Recent).</string>
+    <string name="set_recent_clear">Clear recent folders (%1$d)</string>
+    <string name="set_recent_clear_desc">Empties the Recent list now.</string>
+    <string name="set_recent_cleared">Recent folders cleared</string>
+    <string name="set_fav_clear">Clear all favourites (%1$d)</string>
+    <string name="set_fav_clear_desc">Removes every favourite. The folders themselves stay.</string>
+    <string name="set_fav_clear_confirm">Remove all %1$d favourites? The folders themselves are not touched.</string>
+    <string name="set_fav_cleared">Favourites cleared</string>
+    <string name="set_delete_confirm_note">Delete always asks first: every delete in the browser is permanent (there is no trash to undo it).</string>
+
+    <string name="set_sorter_open">Sorter rules</string>
+    <string name="set_sorter_state">Service %1$s · %2$d of %3$d rules on</string>
+    <string name="set_sorter_running">running</string>
+    <string name="set_sorter_stopped">not running</string>
+    <string name="set_sorter_loading">Reading the rules…</string>
+
+    <string name="set_add_place">Add a network place</string>
+    <string name="set_add_place_desc">Opens the place dialog in the browser.</string>
+    <string name="set_no_places">No network places.</string>
+
+    <string name="set_version">Version</string>
+    <string name="set_version_value">%1$s (%2$d)</string>
+    <string name="set_commit">Build commit</string>
+    <string name="set_commit_none">Not recorded in this build</string>
+    <string name="set_install">Installed as</string>
+    <string name="set_install_rom">Part of the ROM</string>
+    <string name="set_install_rom_updated">/data update over the ROM copy</string>
+    <string name="set_install_data">/data install (not in the ROM)</string>
+    <string name="set_copy_debug">Copy debug info</string>
+    <string name="set_copy_debug_desc">Versions, device, Android and the options above. No folders, places or keys.</string>
+    <string name="set_copied">Debug info copied</string>
+</resources>

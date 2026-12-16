@@ -492,6 +492,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     override fun onResume() {
         super.onResume()
+        applySettings()
         if (isAdded) ensureDir(currentDir, force = true)
     }
 
@@ -816,10 +817,20 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         } else {
             // Favourites first, above Internal storage (both panes, the prefs).
             val favourites = favouriteList()
-            out.add(Row.ofRoot(favouritesHeader(favourites.size)))
-            if (favouritesOpen) for (fav in favourites) out.add(Row.ofRoot(favouriteRow(fav), 1))
-            for (root in sources) {
+            val header = favouritesHeader(favourites.size)
+            // The browser shows the owner's root-row order (Settings); the
+            // picker keeps every row it offers, in the default order.
+            val shownRoots = if (isBrowserPane) {
+                RootRowSettings.arrange(prefs.rootRowOrder, listOf(header) + sources) { rootOpen(it) }
+            } else {
+                listOf(header) + sources
+            }
+            for (root in shownRoots) {
                 out.add(Row.ofRoot(root))
+                if (root === header) {
+                    if (favouritesOpen) for (fav in favourites) out.add(Row.ofRoot(favouriteRow(fav), 1))
+                    continue
+                }
                 if (!rootOpen(root)) continue
                 val res = TreeBuilder.build(
                     root.pathBytes,
@@ -1219,6 +1230,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             onIcon = onIcon,
             selectionActive = !selection.isEmpty,
             canOpen = OpenRules.canOpenKind(kindOfSelection(row)),
+            tapTicks = prefs.fileTapTicks,
         )
         if (action == OpenRules.Tap.OPEN) host.onOpenRequested(this, row, false) else toggleSelection(row)
     }
@@ -1799,6 +1811,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (!isBrowserPane || !host.isPaneShown(paneIndex)) return@Runnable
         if (!ready() || isSearching() || dirs[currentDir]?.error != null) return@Runnable
         if (currentSaved() != due) return@Runnable
+        if (!prefs.recentOn) return@Runnable
         val live = NetSession.places.map { it.id }.toSet()
         val now = SavedLocations.dropRemovedPlaces(SavedLocations.decodeList(prefs.recentLocations), live)
         prefs.recentLocations = SavedLocations.encodeList(SavedLocations.pushRecent(now, due))
@@ -2849,6 +2862,39 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         sources = offered(localSources())
         rebuildRows()
+    }
+
+    /** [Prefs.settingsStamp] this pane applied last (Settings page, round 5). */
+    private var settingsSeen = -1L
+
+    /**
+     * Applies what the Settings page changed (called on resume; cheap when
+     * nothing changed): path bar position, holo, hidden files, default /
+     * per-folder sorts, favourites, root-row order, date and size format.
+     */
+    fun applySettings() {
+        if (!ready() || !::pathBar.isInitialized) return
+        val first = settingsSeen < 0
+        if (prefs.settingsStamp == settingsSeen && !first) return
+        settingsSeen = prefs.settingsStamp
+        val column = pathBar.parent as? ViewGroup ?: return
+        val atBottom = prefs.pathBarBottom
+        val index = column.indexOfChild(pathBar)
+        val wanted = if (atBottom) column.childCount - 1 else 0
+        if (index != wanted) {
+            column.removeView(pathBar)
+            column.addView(pathBar, wanted)
+        }
+        pathBar.foreground = androidx.core.content.ContextCompat.getDrawable(
+            requireContext(),
+            if (atBottom) R.drawable.hairline_top else R.drawable.hairline_bottom,
+        )
+        if (first) return
+        holo.setMode(dev.blazer.files.ui.holo.HoloMode.ofPref(prefs.holoMode))
+        folderCounts.clear()
+        restartSort()
+        rebuildRows()
+        adapter.notifyDataSetChanged()
     }
 
     /** The holo setting changed: apply it without recreating the activity. */

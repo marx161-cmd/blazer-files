@@ -30,6 +30,11 @@
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="false" />
 
+        <!-- The Settings page (round 5): opened from the browser's ⋮ menu only. -->
+        <activity
+            android:name=".ui.SettingsActivity"
+            android:exported="false" />
+
         <service
             android:name=".ui.TransferService"
             android:exported="false"

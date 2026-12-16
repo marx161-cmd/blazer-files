@@ -78,6 +78,81 @@ class Prefs private constructor(context: Context) {
         get() = sp.getBoolean("folder_counts", true)
         set(value) = sp.edit().putBoolean("folder_counts", value).apply()
 
+    // --- Settings page (round 5, ui/SettingsActivity) -------------------
+    // The page and the ⋮ menu read and write these same keys.
+
+    /** [dev.blazer.files.logic.DisplayFormats.DateStyle] ordinal: 0 system (default), 1 dd/MM/yyyy, 2 ISO, 3 relative. */
+    var dateStyle: Int
+        get() = sp.getInt("date_style", 0).coerceIn(0, 3)
+        set(value) {
+            sp.edit().putInt("date_style", value.coerceIn(0, 3)).apply()
+            pushFormats()
+        }
+
+    /** Sizes in decimal kB/MB (1000) instead of the binary 1024 steps (default). */
+    var decimalSizes: Boolean
+        get() = sp.getBoolean("decimal_sizes", false)
+        set(value) {
+            sp.edit().putBoolean("decimal_sizes", value).apply()
+            pushFormats()
+        }
+
+    /** Hidden files when the browser starts: 0 as last left (default), 1 hidden, 2 shown. */
+    var hiddenAtStart: Int
+        get() = sp.getInt("hidden_at_start", 0).coerceIn(0, 2)
+        set(value) = sp.edit().putInt("hidden_at_start", value.coerceIn(0, 2)).apply()
+
+    /** The path bar under the list instead of above it. */
+    var pathBarBottom: Boolean
+        get() = sp.getBoolean("path_bar_bottom", false)
+        set(value) = sp.edit().putBoolean("path_bar_bottom", value).apply()
+
+    /** A tap on a file ticks it (the icon then opens); default off = a tap opens. */
+    var fileTapTicks: Boolean
+        get() = sp.getBoolean("file_tap_ticks", false)
+        set(value) = sp.edit().putBoolean("file_tap_ticks", value).apply()
+
+    /** Recent locations are recorded (default on). */
+    var recentOn: Boolean
+        get() = sp.getBoolean("recent_on", true)
+        set(value) = sp.edit().putBoolean("recent_on", value).apply()
+
+    /** Browser root rows: [dev.blazer.files.logic.RowOrder] text keyed by [RootRowSettings.keyOf]. */
+    var rootRowOrder: String
+        get() = (sp.getString("root_row_order", "") ?: "").takeIf { it.length <= maxOrderText } ?: ""
+        set(value) = sp.edit().putString("root_row_order", value).apply()
+
+    /** Action strip items: [dev.blazer.files.logic.RowOrder] text keyed by the item's view id name. */
+    var stripOrder: String
+        get() = (sp.getString("strip_order", "") ?: "").takeIf { it.length <= maxOrderText } ?: ""
+        set(value) = sp.edit().putString("strip_order", value).apply()
+
+    /**
+     * Bumped by the Settings page after every change: an open browser compares
+     * it on resume and applies what changed (no restart).  Not stored.
+     */
+    @Volatile
+    var settingsStamp: Long = 0
+        private set
+
+    fun touch() {
+        settingsStamp++
+    }
+
+    /** A stored order text longer than this is ignored (a corrupt value never slows the start). */
+    private val maxOrderText = 256 * 1024
+
+    private fun pushFormats() {
+        dev.blazer.files.Format.dateStyle = dev.blazer.files.logic.DisplayFormats.DateStyle.of(dateStyle)
+        dev.blazer.files.Format.decimalSizes = decimalSizes
+    }
+
+    init {
+        pushFormats()
+    }
+
+    // --- end Settings page ----------------------------------------------
+
     val rowHeightDp: Int get() = ROW_HEIGHTS[rowHeight]
     val iconDp: Int get() = ICON_SIZES[rowHeight]
     val nameSp: Float get() = NAME_SIZES[textSize]

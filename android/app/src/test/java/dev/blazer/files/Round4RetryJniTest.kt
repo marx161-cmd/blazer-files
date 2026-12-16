@@ -45,13 +45,23 @@ class Round4RetryJniTest {
         File(dst, "dir").mkdirs()
         File(dst, "dir/own.txt").writeText("mine")
 
-        // Keep both, apply to all, given at submit: no conflict question.
+        // Keep both given at submit answers FILE conflicts only (review 4,
+        // item 2: an inherited answer never splits a folder): the folder
+        // conflict is asked, answered Keep both (all) here.
         val job = NativeBridge.nativeJobSubmitEx(
             ctx, JobSnapshot.JOB_COPY, HostTestSupport.loc(dst.path), arrayOf(HostTestSupport.loc(src.path)),
             null, null, 16, null, null,
         )
         assertTrue("submit: ${NativeBridge.nativeLastError()}", job > 0)
-        val q = HostTestSupport.waitQuestion(ctx, job)
+        val c = HostTestSupport.waitQuestion(ctx, job)
+        assertEquals(QuestionRecord.Q_CONFLICT, c.kind)
+        assertEquals(0, NativeBridge.nativeJobAnswer(ctx, job, c.questionId, QuestionRecord.A_KEEP_BOTH, true, null))
+        var q = HostTestSupport.waitQuestion(ctx, job)
+        val start = System.currentTimeMillis()
+        while (q.questionId == c.questionId && System.currentTimeMillis() - start < 20_000) {
+            Thread.sleep(10)
+            q = HostTestSupport.waitQuestion(ctx, job)
+        }
         assertEquals(QuestionRecord.Q_ERROR, q.kind)
         assertEquals(0, NativeBridge.nativeJobAnswer(ctx, job, q.questionId, QuestionRecord.A_SKIP, true, null))
         val snap = HostTestSupport.waitFinished(ctx, job)

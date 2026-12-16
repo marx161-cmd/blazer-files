@@ -32,6 +32,9 @@ class TreeAdapter(
         fun isExpanded(path: PathBytes): Boolean
         /** A file row that opens like a folder (an archive). */
         fun isContainer(row: Row): Boolean = false
+
+        /** A tap on the row's type icon (files: tick; everything else: a row tap). */
+        fun onIconClick(row: Row) = onClick(row)
     }
 
     /** Picker mode dims rows that cannot be picked; null = everything enabled. */
@@ -279,6 +282,15 @@ class TreeAdapter(
             }
             check.setOnClickListener {
                 rows.getOrNull(bindingAdapterPosition)?.let { callbacks.onCheck(it) }
+            }
+            // The icon is its own tap target (a file's icon ticks it); a long
+            // press on it is still the row's menu.
+            icon.setOnClickListener {
+                rows.getOrNull(bindingAdapterPosition)?.let { callbacks.onIconClick(it) }
+            }
+            icon.setOnLongClickListener {
+                val row = rows.getOrNull(bindingAdapterPosition) ?: return@setOnLongClickListener false
+                callbacks.onLongClick(row, view)
             }
         }
     }

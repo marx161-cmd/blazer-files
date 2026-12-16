@@ -41,7 +41,6 @@ import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.PaneLocation
 import dev.blazer.files.logic.NetStates
-import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
@@ -894,28 +893,32 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     // Immich
 
     /**
-     * Open an Immich original in another app: a `content://` URI of our own
-     * provider, which streams it from the server (ranged reads), with a read
-     * grant for the app that opens it.
+     * Open one file in another app: a `content://` URI of our own provider
+     * (local storage, Termux/root, SFTP/SMB, Immich streamed with ranged
+     * reads), READ granted, WRITE only where the provider row is writable.
+     * [chooser] = "Open with…": always the chooser, never a default app.
      */
-    override fun onOpenRequested(source: PaneFragment, row: Row) {
-        val place = source.placeAt(row.parentPath)
-        // The codec only addresses published roots (as the picker does).
-        dev.blazer.files.provider.DocIds.setNetworkRoots(DocUri.netRootRows(NetSession.places))
-        val docId = place?.let { DocUri.netDocumentIdAt(it, row.pathBytes.bytes) }
-        if (place == null || docId == null || !NetworkGate.publishes(place)) {
-            toast(getString(R.string.error_generic))
+    override fun onOpenRequested(source: PaneFragment, row: Row, chooser: Boolean) {
+        val target = source.openTargetOf(row) ?: return
+        startView(target, row.name(), chooser)
+    }
+
+    private fun startView(target: PaneFragment.OpenTarget, title: String, chooser: Boolean) {
+        var flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        if (target.writable) flags = flags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val view = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(target.uri, target.mime)
+            .addFlags(flags)
+        if (packageManager.queryIntentActivities(view, 0).isEmpty()) {
+            toast(getString(R.string.open_no_app))
             return
         }
-        val uri = android.provider.DocumentsContract.buildDocumentUri(DocUri.authority(packageName), docId)
-        val mime = row.mimeString() ?: "application/octet-stream"
-        val view = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, mime)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try {
-            startActivity(Intent.createChooser(view, row.name()))
+            startActivity(if (chooser) Intent.createChooser(view, title) else view)
         } catch (e: android.content.ActivityNotFoundException) {
-            toast(getString(R.string.error_generic))
+            toast(getString(R.string.open_no_app))
+        } catch (e: SecurityException) {
+            toast(getString(R.string.open_not_possible))
         }
     }
 

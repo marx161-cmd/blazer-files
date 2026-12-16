@@ -31,6 +31,8 @@ import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.JobSources
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.NetStates
+import dev.blazer.files.logic.NetworkGate
+import dev.blazer.files.logic.OpenRules
 import dev.blazer.files.logic.PaneLocation
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.NativeHandle
@@ -75,8 +77,11 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         fun onExtractRequested(source: PaneFragment, entry: SelectionEntry, toOtherPane: Boolean)
         /** Immich: copy the selection (or [row] alone) into an album the owner picks. */
         fun onAddToAlbumRequested(source: PaneFragment) {}
-        /** Open one file in another app (an Immich original, streamed by the provider). */
-        fun onOpenRequested(source: PaneFragment, row: Row) {}
+        /**
+         * Open one file in another app through our own provider's URI
+         * ([openTargetOf]); [chooser] = "Open with…" (always the chooser).
+         */
+        fun onOpenRequested(source: PaneFragment, row: Row, chooser: Boolean) {}
     }
 
     /** Picker face hook: return true from onFile to consume the click. */
@@ -1060,9 +1065,110 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             pickHandler?.onFolderChanged(key)
         } else if (isContainer(row)) {
             toggleArchive(row)
-        } else {
+        } else if (pickHandler != null) {
             if (pickHandler?.onFile(row) != true) {
                 toggleSelection(row)
+            }
+        } else {
+            fileTap(row, onIcon = false)
+        }
+    }
+
+    override fun onIconClick(row: Row) {
+        // The picker, root rows, folders and archives: the icon is the row.
+        if (pickHandler != null || row.isRootRow || row.isDir() || isContainer(row)) {
+            onClick(row)
+            return
+        }
+        fileTap(row, onIcon = true)
+    }
+
+    /** A browser tap on a file row ([OpenRules.tap]): tick it or open it. */
+    private fun fileTap(row: Row, onIcon: Boolean) {
+        val action = OpenRules.tap(
+            isDir = false,
+            isContainer = false,
+            onIcon = onIcon,
+            selectionActive = !selection.isEmpty,
+            canOpen = OpenRules.canOpenKind(kindOfSelection(row)),
+        )
+        if (action == OpenRules.Tap.OPEN) host.onOpenRequested(this, row, false) else toggleSelection(row)
+    }
+
+    /** What an Open / Share hands to another app: our provider's document. */
+    class OpenTarget(val uri: android.net.Uri, val mime: String, val writable: Boolean)
+
+    /** [openTargetOf] for a row (its own kind, search hits included). */
+    fun openTargetOf(row: Row): OpenTarget? =
+        openTargetOf(row.pathBytes, kindOfSelection(row), row.name())
+
+    /**
+     * The `content://` document another app may open for the file at [path]
+     * (read through [kind]'s backend), or null after a toast saying why.
+     *
+     * Every kind goes through **our** provider (`<applicationId>.doc`), whose
+     * document ids the codec checks (`DocUri`): local storage and the root
+     * daemon by path root, a network place by its `net<id>` root — only while
+     * the place is published (`NetworkGate.publishes`), else there is no root
+     * to decode the id and an open would fail in the other app.  A SAF host
+     * tree hands out its own provider's URI.  Files inside an archive are not
+     * offered (the provider has no archive root).
+     */
+    fun openTargetOf(path: PathBytes, kind: Int, name: String): OpenTarget? {
+        val authority = DocUri.authority(requireContext().packageName)
+        val mime = dev.blazer.files.provider.providerMimeOf(name)
+        val hostTree = path.parent?.let { hostTreeOf(it) } ?: -1
+        if (hostTree >= 0 || kind == Core.KIND_HOST) {
+            val uri = HostSource.uriFor(HostRegistry.treeOf(path.display), path.display)
+            if (uri == null) {
+                toast(getString(R.string.open_not_possible))
+                return null
+            }
+            val hostMime = HostSource.mimeFor(HostRegistry.treeOf(path.display), path.display) ?: mime
+            return OpenTarget(uri, hostMime, false)
+        }
+        when (kind) {
+            Core.KIND_ARCHIVE -> {
+                toast(getString(R.string.open_in_archive))
+                return null
+            }
+            Core.KIND_NET -> {
+                val place = placeFor(path)
+                if (place == null) {
+                    toast(getString(R.string.open_not_possible))
+                    return null
+                }
+                if (!NetworkGate.publishes(place)) {
+                    toast(getString(R.string.open_place_unpublished, place.label))
+                    return null
+                }
+                // The codec only addresses published roots (the picker does the same).
+                dev.blazer.files.provider.DocIds.setNetworkRoots(DocUri.netRootRows(NetSession.places))
+                val docId = DocUri.netDocumentIdAt(place, path.bytes)
+                if (docId == null) {
+                    toast(getString(R.string.open_place_outside, place.label))
+                    return null
+                }
+                val uri = android.provider.DocumentsContract.buildDocumentUri(authority, docId)
+                return OpenTarget(
+                    uri,
+                    mime,
+                    OpenRules.grantsWrite(kind, NetworkGate.allows(place), place.isImmich),
+                )
+            }
+            else -> {
+                // Our own data dir (prefs, the extracted root daemon) is never handed out.
+                if (PathRules.isPrivateAppPath(path.display, requireContext().applicationInfo.dataDir)) {
+                    toast(getString(R.string.open_not_possible))
+                    return null
+                }
+                val docId = DocUri.documentIdFor(kind, path.bytes)
+                if (docId == null) {
+                    toast(getString(R.string.open_not_possible))
+                    return null
+                }
+                val uri = android.provider.DocumentsContract.buildDocumentUri(authority, docId)
+                return OpenTarget(uri, mime, OpenRules.grantsWrite(kind, netWrites = false, immich = false))
             }
         }
     }
@@ -1217,7 +1323,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // Nothing on the server is deleted, renamed or moved from here.
         if (kindOfSelection(row) == Core.KIND_NET && placeFor(row.parentPath)?.isImmich == true) {
             val actions = ArrayList<Pair<String, () -> Unit>>()
-            if (!row.isDir()) actions.add(getString(R.string.action_open) to { host.onOpenRequested(this, row) })
+            if (!row.isDir()) {
+                actions.add(getString(R.string.action_open) to { host.onOpenRequested(this, row, false) })
+                actions.add(getString(R.string.action_open_with) to { host.onOpenRequested(this, row, true) })
+            }
             actions.add(getString(R.string.action_properties) to { selectOnly(row); host.onPropertiesRequested(this) })
             actions.add(getString(R.string.action_copy) to { selectOnly(row); host.onCopyRequested(this, false) })
             if (!row.isDir()) {
@@ -1236,6 +1345,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // are taken out (the archive itself is never changed).
         val inArchive = kindOfSelection(row) == Core.KIND_ARCHIVE
         val actions = ArrayList<Pair<String, () -> Unit>>()
+        if (!row.isDir() && !inArchive) {
+            actions.add(getString(R.string.action_open) to { host.onOpenRequested(this, row, false) })
+            actions.add(getString(R.string.action_open_with) to { host.onOpenRequested(this, row, true) })
+        }
         actions.add(getString(R.string.action_properties) to { selectOnly(row); host.onPropertiesRequested(this) })
         if (!inArchive) {
             actions.add(getString(R.string.action_rename) to { selectOnly(row); host.onRenameRequested(this) })

@@ -52,6 +52,12 @@
     <string name="action_cancel">Cancel</string>
     <string name="action_ok">OK</string>
     <string name="action_open">Open</string>
+    <string name="action_open_with">Open with…</string>
+    <string name="open_no_app">No app can open this file</string>
+    <string name="open_not_possible">This file cannot be handed to another app</string>
+    <string name="open_in_archive">Files inside an archive cannot be opened; copy them out first</string>
+    <string name="open_place_unpublished">%1$s is not published to other apps yet</string>
+    <string name="open_place_outside">This file is outside the shared part of %1$s</string>
     <string name="action_save">Save</string>
     <string name="action_use_folder">Use this folder</string>
     <string name="action_replace">Replace</string>

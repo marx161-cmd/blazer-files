@@ -12,6 +12,7 @@ import android.provider.DocumentsProvider
 import android.webkit.MimeTypeMap
 import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.NetworkGate
+import dev.blazer.files.logic.OpenRules
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceStore
@@ -22,7 +23,7 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
-import java.util.Locale
+
 
 /**
  * Our own DocumentsProvider (plan `2026-11-29-documents-provider`, phases 1-3;
@@ -1237,12 +1238,8 @@ class BlazerDocumentsProvider : DocumentsProvider() {
     private fun mimeOf(file: File): String =
         if (file.isDirectory) Document.MIME_TYPE_DIR else mimeOfName(file.name)
 
-    private fun mimeOfName(name: String): String {
-        val dot = name.lastIndexOf('.')
-        if (dot <= 0 || dot == name.length - 1) return OCTET_STREAM
-        val ext = name.substring(dot + 1).lowercase(Locale.ROOT)
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: OCTET_STREAM
-    }
+    /** One rule with the pane's Open / Share (`OpenRules.mimeOf`). */
+    private fun mimeOfName(name: String): String = providerMimeOf(name)
 
     /**
      * The label sweep: `packageName -> label`, one binder call, rebuilt after
@@ -1279,7 +1276,8 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             Document.COLUMN_SIZE,
         )
 
-        const val OCTET_STREAM = "application/octet-stream"
+        const val OCTET_STREAM = OpenRules.OCTET_STREAM
+
         const val SORT_NAME = 0
         /** The backend's own order (`rust-jni` sort key 4). */
         const val SORT_LISTED = 4
@@ -1342,3 +1340,10 @@ internal fun documentRowValues(
     mtimeMs, // COLUMN_LAST_MODIFIED (null = unknown)
     size, // COLUMN_SIZE (null for directories / unknown)
 )
+
+/**
+ * The MIME type our provider reports for a file name; the pane's Open and
+ * Share put the same type on their intents.
+ */
+fun providerMimeOf(name: String): String =
+    OpenRules.mimeOf(name) { MimeTypeMap.getSingleton().getMimeTypeFromExtension(it) }

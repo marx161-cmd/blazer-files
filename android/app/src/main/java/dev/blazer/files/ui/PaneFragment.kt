@@ -307,6 +307,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         list.adapter = adapter
         list.setHasFixedSize(false)
         holo.attach(dev.blazer.files.ui.holo.HoloMode.ofPref(prefs.holoMode), list)
+        view.findViewById<FastScrollBar>(R.id.fast_scroll).attach(list)
         NetSession.addListener(this)
 
         pathBar.setOnClickListener { toggleSegments() }

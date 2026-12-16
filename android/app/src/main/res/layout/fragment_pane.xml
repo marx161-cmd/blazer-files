@@ -79,7 +79,7 @@
             android:id="@+id/list"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:scrollbars="vertical" />
+            android:scrollbars="none" />
 
         <dev.blazer.files.ui.holo.HoloLayer
             android:id="@+id/holo"
@@ -88,6 +88,16 @@
             android:clickable="false"
             android:focusable="false"
             android:importantForAccessibility="no" />
+
+        <!-- Drag-to-scroll thumb (ui/FastScrollBar): shows while scrolling,
+             touches outside the visible thumb fall through to the rows. -->
+        <dev.blazer.files.ui.FastScrollBar
+            android:id="@+id/fast_scroll"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:paddingTop="2dp"
+            android:paddingBottom="2dp"
+            android:paddingEnd="1dp" />
 
         <TextView
             android:id="@+id/tv_empty"

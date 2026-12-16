@@ -178,32 +178,47 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       From the review fixes on (S5) a line of an unknown version / field
       count is never read as a rule and is kept verbatim on every save
       ("N rules from a newer version are not shown"). S
-- [ ] M2 (round-4 review, LATER PASS, needs fs-jobs): after the keep-aside
-      the engine still writes with replace=true; for a Copy rule or a
-      cross-volume Move the window in which a file newly arrived at that
-      name is silently overwritten is the whole copy time. Needs a
-      no-replace conflict mode in fs-jobs. `TODO(round4-engine)` at
-      `fs-sort/src/lib.rs` (the SortConflict::Overwrite mapping in
-      execute_with). Interim: `fs_sort::held_for_engine_fix` — unattended
-      runs (arrival, catch-up, schedule) skip Copy / cross-volume replaces
-      and report them ("held"); manual runs unchanged. Remove the gate with
-      the engine fix. M
-- [ ] S1 (round-4 review, LATER PASS, needs fs-jobs): a cross-volume
-      `move_node` deletes the source after the copy without re-checking
-      size/mtime: a file whose writer paused > 3 s is truncated at the
-      destination and its source deleted (same-volume moves are a rename and
-      end whole, tested). Same TODO / gate as M2. M
-- [ ] `JobEngine`'s Drop runs for EVERY clone (cancels all jobs, stops the
-      transfer workers). The sorter keeps its clones in ManuallyDrop
-      (`TODO(round4-engine)`); fs-jobs should move the Drop to its shared
-      inner state. Other crates that clone the engine: check. S
+- [x] M2 (round-4 engine pass, 2026-12-16, `3e3983f`): a file arriving at
+      a replaced name after the keep-aside is never replaced. Engine mode
+      `SortConflict::ReplaceKeptAside`: the sorter keeps the old file aside at
+      Intent, the engine publishes NO-REPLACE; a taken name fails the item
+      ("the destination name was taken again…"), the arrival + source stay,
+      the kept file is journalled "left" (name taken). File manager Overwrite
+      unchanged. fs-local no-replace tiers: renameat2 NOREPLACE (atomic) ->
+      link + unlink for files (atomic; FUSE without rename flags) -> check +
+      rename (NOT atomic, two-syscall window; FAT/exFAT behind FUSE).
+- [x] S1 (`8c6e813`): every cross-volume move (file manager + sorter, folders
+      file by file) compares the source (size + mtime + key) before the copy
+      is published and again before the delete; changed during the copy ->
+      temp removed unpublished, copied once more; changed again -> item fails,
+      source kept, nothing at the destination; changed after the publish ->
+      both kept, item fails.
+- [x] E1 (`3e0935a`): dropping a `JobEngine` clone is inert; the last handle
+      or `JobEngine::shutdown()` stops it; `Ctx`'s Drop calls shutdown. The
+      sorter's ManuallyDrop workarounds are gone.
+- [x] G1 (`35f3889`): the interim gate (`held_for_engine_fix`,
+      `execute_unattended`) is removed; unattended runs replace again.
+      Old journals' "held" lines are still counted in history.
+- [x] The error dialog offered "Remount" for every error (e.g. "special
+      files are not copied"); now only for read-only-filesystem errors
+      (`3279e6d`, core decision in `fs-jobs` `error_answers`).
+- [ ] Remount itself does nothing but retry (no remount anywhere in the app
+      or core), and a read-only error from a network place still offers it.
+      Either implement a root remount for /system-like paths or drop the
+      button. S
+- [ ] Phone checks for the round-4 engine pass (no phone used): which
+      no-replace tier /sdcard and an SD card take (expected: EINVAL for
+      rename flags from MediaProvider FUSE, then link: if FUSE refuses link
+      too, the non-atomic check + rename); an unattended Copy + Replace rule
+      replaces and the old file is in `.blazer-trash/<run>`; a camera / a
+      download into a watched folder while a cross-volume Move runs. S
 - [ ] Round 4, from the code only (no phone): inotify on /sdcard (FUSE)
       including new subfolders, the per-run notification + its History
       link, alarms in Doze (inexact: may come late), the rule-list main
       button, the schedule editor. S
 - [ ] Round-4 review fixes, from the code only (no phone): RENAME_NOREPLACE
-      on /sdcard (FUSE) and SD cards (falls back to check + rename when the
-      fs says EINVAL/ENOSYS/EOPNOTSUPP); the schedule's JobScheduler job
+      on /sdcard (FUSE) and SD cards (falls back to link + unlink, then check
+      + rename when the fs says EINVAL/ENOSYS/EOPNOTSUPP); the schedule's JobScheduler job
       (expedited quota for a priv-app, runs while the app is cached); a
       source folder deleted / card unmounted -> 'partial' in the service
       notification, back to normal when it returns. S

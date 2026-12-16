@@ -59,7 +59,12 @@ object SorterStore {
     fun rules(context: Context): List<SortRuleSpec> = store(context).rules()
 
     /** Stored lines of a newer app's rules: not loaded, kept as they are (S5). */
-    fun newerCount(context: Context): Int = store(context).unknownLines().size
+    fun newerCount(context: Context): Int = store(context).newerLines().size
+
+    /** Stored lines of a known version that do not read: listed as damaged (S5). */
+    fun damagedLines(context: Context): List<String> = store(context).damagedLines()
+
+    fun removeLine(context: Context, line: String) = store(context).removeLine(line)
 
     fun save(context: Context, rule: SortRuleSpec) = store(context).save(rule)
 
@@ -190,6 +195,10 @@ class SorterUi(
             labels.add(ctx.resources.getQuantityString(R.plurals.sorter_rules_newer, newer, newer))
             actions.add { showRules() }
         }
+        for (line in SorterStore.damagedLines(ctx)) {
+            labels.add(ctx.getString(R.string.sorter_rule_damaged))
+            actions.add { showDamaged(line) }
+        }
         labels.add(ctx.getString(R.string.sorter_import))
         actions.add { importRules() }
         if (rules.isNotEmpty()) {
@@ -235,6 +244,19 @@ class SorterUi(
             .setPositiveButton(R.string.sorter_new) { _, _ -> showEditor(null) }
             .setNeutralButton(R.string.sorter_history) { _, _ -> showHistory() }
             .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    /** A damaged stored rule: its raw line (nothing lost silently) and Delete. */
+    private fun showDamaged(line: String) {
+        AlertDialog.Builder(activity)
+            .setTitle(R.string.sorter_rule_damaged)
+            .setMessage(ctx.getString(R.string.sorter_rule_damaged_info, line))
+            .setPositiveButton(R.string.sorter_kept_delete) { _, _ ->
+                SorterStore.removeLine(ctx, line)
+                showRules()
+            }
+            .setNegativeButton(R.string.action_cancel) { _, _ -> showRules() }
             .show()
     }
 

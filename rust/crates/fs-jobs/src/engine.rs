@@ -116,6 +116,11 @@ impl JobEngine {
         shutdown_inner(&self.inner);
     }
 
+    /// True when both handles are the same engine (clones of one).
+    pub fn same_engine(&self, other: &JobEngine) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// True once [`shutdown`](Self::shutdown) ran (or the last handle went).
     pub fn is_shut_down(&self) -> bool {
         self.inner.shutdown.load(Ordering::SeqCst)

@@ -222,3 +222,36 @@ fn watch_copy_rule_copies_after_a_content_change() {
     assert!(wait_for(&dest.join("report (1).pdf"), 10), "second content not copied");
     drop(guard);
 }
+
+/// Review 5 item 5: once the app's engine is shut down (its context freed),
+/// an arrival starts no run: no journal run that could only fail as
+/// "Disconnected", and the watcher ends quietly.
+#[test]
+fn arrivals_after_the_engine_shut_down_start_no_run() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("Download");
+    let dest = t.path().join("Sorted");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut r = move_rule(1, &src.to_string_lossy(), &dest.to_string_lossy(), ConflictPolicy::RenameSuffix);
+    r.triggers.on_arrival = Some(ArrivalCfg { quiet_ms: 100, settle_checks: 2 });
+    let journal = t.path().join("j.jsonl");
+    let e = engine();
+    let guard = watch_rule(e.clone(), r, journal.clone()).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    e.shutdown();
+    std::fs::write(src.join("late.pdf"), b"late").unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    drop(guard);
+    let text = std::fs::read_to_string(&journal).unwrap_or_default();
+    assert!(!text.contains("\"Start\""), "no run after shutdown: {text}");
+    assert!(src.join("late.pdf").exists());
+    // a direct run is refused the same way, before any journal line
+    let r2 = move_rule(2, &src.to_string_lossy(), &dest.to_string_lossy(), ConflictPolicy::RenameSuffix);
+    let backend = fs_local::LocalBackend::new();
+    let token = fs_backend::CancelToken::new();
+    let listing = list_rule_files(&backend, &r2, SystemTime::now(), &fs_backend::OpCtx::new(&token)).unwrap();
+    let p = plan(&r2, &listing, &DiskDestView, SystemTime::now()).unwrap();
+    let err = execute(&e, &r2, &p, &journal, 5).unwrap_err();
+    assert!(matches!(err.kind, fs_types::FsErrorKind::Disconnected), "{err}");
+    assert!(!std::fs::read_to_string(&journal).unwrap_or_default().contains("\"Start\""));
+}

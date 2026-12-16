@@ -198,6 +198,9 @@ data class SortRuleSpec(
          */
         private val KNOWN_FIELDS = mapOf("1" to setOf(12), "2" to setOf(14), "3" to setOf(24), "4" to setOf(25, 26))
 
+        /** The field counts this app knows for store [version]; null = an unknown (newer) version. */
+        fun knownFieldCounts(version: String): Set<Int>? = KNOWN_FIELDS[version]
+
         /** The kinds fs-sort knows (`fs_sort::Kind`). */
         val KINDS = listOf("Image", "Video", "Audio", "Document", "Archive", "Apk")
 
@@ -528,9 +531,28 @@ class RuleStore(private val read: () -> String, private val write: (String) -> U
 
     /**
      * Stored lines this app cannot read as a rule (a newer app's version or
-     * field count): never loaded, kept verbatim on every write.
+     * field count, and damaged lines): never loaded, kept verbatim on every
+     * write.
      */
     fun unknownLines(): List<String> = unknown(read())
+
+    /** Lines of a NEWER app (unknown version / more fields): kept, not shown as broken. */
+    fun newerLines(): List<String> = unknown(read()).filter { classify(it) == LineKind.NEWER }
+
+    /**
+     * Lines of a version this app knows that cannot be read (S5): listed as
+     * "damaged rule" with their raw text, never silently lost; [removeLine]
+     * deletes one on the user's word.
+     */
+    fun damagedLines(): List<String> = unknown(read()).filter { classify(it) == LineKind.DAMAGED }
+
+    /** Deletes one stored line exactly as it is (a damaged rule). */
+    fun removeLine(line: String) = synchronized(LOCK) {
+        val text = read()
+        val lines = text.lines().filter { it.isNotBlank() }
+        val i = lines.indexOf(line)
+        if (i >= 0) write((lines.take(i) + lines.drop(i + 1)).joinToString("\n"))
+    }
 
     /** Applies [change] to the current list and stores the result, atomically. */
     fun <T> update(change: (List<SortRuleSpec>) -> Pair<List<SortRuleSpec>, T>): T = synchronized(LOCK) {
@@ -577,6 +599,28 @@ class RuleStore(private val read: () -> String, private val write: (String) -> U
         /** The lines of [text] that are not rules this app reads (kept as they are). */
         fun unknown(text: String): List<String> =
             text.lines().filter { it.isNotBlank() && SortRuleSpec.decode(it) == null }
+
+        enum class LineKind { RULE, NEWER, DAMAGED }
+
+        /**
+         * What a stored line is (S5, review 5): a rule; a NEWER app's (a
+         * version this app does not know, more fields than this app knows for
+         * its version, or a schedule this app cannot read — a newer app may add
+         * all of these); or DAMAGED: a known version that does not read (too
+         * few fields, a bad value, bad escaping).
+         */
+        fun classify(line: String): LineKind {
+            if (SortRuleSpec.decode(line) != null) return LineKind.RULE
+            val raw = line.split('\t')
+            val version = raw[0]
+            val known = SortRuleSpec.knownFieldCounts(version) ?: return LineKind.NEWER
+            if (raw.size > known.max()) return LineKind.NEWER
+            if (raw.size in known && version == "4") {
+                val schedule = runCatching { URLDecoder.decode(raw.getOrNull(25).orEmpty(), "UTF-8") }.getOrNull()
+                if (!schedule.isNullOrEmpty() && SortSchedule.decode(schedule) == null) return LineKind.NEWER
+            }
+            return LineKind.DAMAGED
+        }
 
         /** The ids of the [unknown] lines, where readable: never handed out again. */
         private fun unknownIds(text: String): List<Long> = unknown(text).mapNotNull {

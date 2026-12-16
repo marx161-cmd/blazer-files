@@ -342,6 +342,8 @@
     <string name="sorter_import_refused">Not imported: %1$d</string>
     <string name="sorter_import_bad_file">Not a Blazer sorter rules file</string>
     <string name="sorter_empty_new">No rules yet: tap to make one</string>
+    <string name="sorter_rule_damaged">⚠ Damaged rule (cannot be read)</string>
+    <string name="sorter_rule_damaged_info">This stored rule is from this version of the app but cannot be read, so it never runs. Its stored text, so nothing is lost:\n\n%1$s\n\nDelete it?</string>
     <plurals name="sorter_rules_newer">
         <item quantity="one">%1$d rule from a newer version of the app is not shown (kept as it is)</item>
         <item quantity="other">%1$d rules from a newer version of the app are not shown (kept as they are)</item>

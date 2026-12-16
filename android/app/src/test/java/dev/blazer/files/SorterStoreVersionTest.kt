@@ -57,4 +57,30 @@ class SorterStoreVersionTest {
         // keepId never takes an id a newer line holds
         assertEquals(13L + 1, store.add(rule(9, "restored"), keepId = true).id)
     }
+
+    /**
+     * Review 5 item 5 (S5): a known version's line that does not read is a
+     * DAMAGED rule — listed with its raw text and deletable — never "a newer
+     * app's rule"; a newer app's lines are still only kept.
+     */
+    @Test
+    fun aDamagedKnownVersionLineIsListedApartAndCanBeDeleted() {
+        // version 4, the right field count, a bad value (the id is not a number)
+        val damaged = rule(5, "broken").encode().split('\t').toMutableList().also { it[1] = "five" }.joinToString("\t")
+        // version 3 with too few fields
+        val short3 = listOf("3", "6", "short").joinToString("\t")
+        assertNull(SortRuleSpec.decode(damaged))
+        var text = listOf(rule(1, "mine").encode(), newer4, newer5, newerSchedule, damaged, short3).joinToString("\n")
+        val store = RuleStore({ text }, { text = it })
+        assertEquals(RuleStore.Companion.LineKind.DAMAGED, RuleStore.classify(damaged))
+        assertEquals(RuleStore.Companion.LineKind.NEWER, RuleStore.classify(newer4))
+        assertEquals(listOf(newer4, newer5, newerSchedule), store.newerLines())
+        assertEquals(listOf(damaged, short3), store.damagedLines())
+        store.save(rule(1, "mine, edited"))
+        assertTrue("kept through a write until the user deletes it", text.lines().contains(damaged))
+        store.removeLine(damaged)
+        assertEquals(listOf(short3), store.damagedLines())
+        assertEquals(listOf(newer4, newer5, newerSchedule), store.newerLines())
+        assertEquals(listOf("mine, edited"), store.rules().map { it.name })
+    }
 }

@@ -1542,6 +1542,11 @@ fn execute_with(
     if !errors.is_empty() {
         return Err(FsError::invalid_name(&errors[0].0));
     }
+    // A shut-down engine (the app's context was freed) runs nothing: no
+    // journal run is started that could only fail as "Disconnected".
+    if engine.is_shut_down() {
+        return Err(FsError::with_message(fs_types::FsErrorKind::Disconnected, "the job engine is shut down"));
+    }
     // M1: a file an earlier, interrupted run kept aside (crash, kill) goes
     // back to its name before this run touches anything.
     if journal.exists() {
@@ -3938,6 +3943,12 @@ pub fn watch_rule_with(
                 }
                 if running.is_some() {
                     cap(Duration::from_millis(250));
+                }
+                // The app's context (and its engine) is gone: this watcher
+                // has nothing to run with; end quietly instead of failing a
+                // run per arrival.
+                if engine.is_shut_down() {
+                    break;
                 }
                 let got = match wait {
                     None => rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),

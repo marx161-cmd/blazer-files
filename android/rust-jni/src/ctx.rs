@@ -57,6 +57,9 @@ pub struct Ctx {
 /// handle alone is inert since round 4 (E1).
 impl Drop for Ctx {
     fn drop(&mut self) {
+        // The sorter's watchers of this context go first (the global map
+        // would otherwise keep them, and a shut-down engine, alive).
+        crate::sorter::stop_watchers_of(&self.engine);
         self.engine.shutdown();
     }
 }

@@ -521,9 +521,27 @@ pub fn prune(journal: &Path) -> Result<usize, FsError> {
 // ---------------------------------------------------------------------------
 // Sort on arrival: one watcher per rule, kept here by id until stopped.
 
-fn watchers() -> &'static Mutex<HashMap<u64, fs_sort::RuleWatcher>> {
-    static W: OnceLock<Mutex<HashMap<u64, fs_sort::RuleWatcher>>> = OnceLock::new();
+/// Watch id -> (the engine of the context that started it, the watcher).
+type Watchers = HashMap<u64, (fs_jobs::JobEngine, fs_sort::RuleWatcher)>;
+
+fn watchers() -> &'static Mutex<Watchers> {
+    static W: OnceLock<Mutex<Watchers>> = OnceLock::new();
     W.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The context that owns `engine` is being freed: stop (and join) every
+/// watcher it started, so none outlives it holding a shut-down engine.
+/// Returns how many were stopped.
+pub fn stop_watchers_of(engine: &fs_jobs::JobEngine) -> usize {
+    let gone: Vec<(fs_jobs::JobEngine, fs_sort::RuleWatcher)> = {
+        let mut map = watchers().lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<u64> = map.iter().filter(|(_, (e, _))| e.same_engine(engine)).map(|(id, _)| *id).collect();
+        ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+    };
+    // dropped outside the lock: each drop joins its watcher thread
+    let n = gone.len();
+    drop(gone);
+    n
 }
 
 static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
@@ -556,7 +574,7 @@ pub fn watch_start(ctx: &Ctx, rule: SortRule, journal: &Path, trash: Option<&Pat
     let opts = fs_sort::WatchOpts { on_run: Some(on_run), ..Default::default() };
     let w = fs_sort::watch_rule_with(ctx.engine.clone(), rule, journal.to_path_buf(), trash, opts)?;
     let id = NEXT_WATCH.fetch_add(1, Ordering::SeqCst);
-    watchers().lock().unwrap_or_else(|e| e.into_inner()).insert(id, w);
+    watchers().lock().unwrap_or_else(|e| e.into_inner()).insert(id, (ctx.engine.clone(), w));
     Ok(id)
 }
 
@@ -573,7 +591,7 @@ pub fn watch_status_json() -> Value {
     let map = watchers().lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<Value> = map
         .iter()
-        .map(|(id, w)| {
+        .map(|(id, (_, w))| {
             let st = w.status();
             json!({ "id": id, "folders": st.folders, "partial": st.partial, "ready": st.ready })
         })
@@ -685,6 +703,31 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         events_interrupt();
         assert_eq!(waiter.join().unwrap(), json!([]));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// Review 5 item 5: freeing a context stops the watchers it started
+    /// (the global map no longer keeps them, and their shut-down engine).
+    #[test]
+    fn freeing_the_context_stops_its_watchers() {
+        let t = std::env::temp_dir().join(format!("blazer-sort-ctxfree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("in")).unwrap();
+        let rule = parse_rule(
+            format!(
+                r#"{{"id":7,"name":"w","sources":[{{"path":"{0}/in"}}],"action":{{"Move":{{"dest":{{"root":"{0}/out"}}}}}},"triggers":{{"on_arrival":{{"quiet_ms":100,"settle_checks":2}}}}}}"#,
+                t.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let ctx = Ctx::new(1);
+        let id = watch_start(&ctx, rule, &t.join("j.jsonl"), None).unwrap();
+        let listed = |id: u64| watch_status_json().as_array().unwrap().iter().any(|w| w["id"].as_u64() == Some(id));
+        assert!(listed(id));
+        drop(ctx);
+        assert!(!listed(id), "the watcher went with its context");
+        assert!(!watch_stop(id));
         let _ = std::fs::remove_dir_all(&t);
     }
 

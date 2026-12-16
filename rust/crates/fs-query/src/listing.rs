@@ -60,8 +60,11 @@ impl ListingEntry {
         self.stat.effective_size(self.target_stat.as_ref())
     }
 
+    /// A dot-name, or an entry the backend itself marks hidden (SMB's
+    /// `FILE_ATTRIBUTE_HIDDEN`).  The entry's own flag counts, not a link
+    /// target's: hiding is about the name shown in this folder.
     pub fn is_hidden(&self) -> bool {
-        self.name.first() == Some(&b'.')
+        self.name.first() == Some(&b'.') || self.stat.flags.contains(StatFlags::HIDDEN)
     }
 
     fn sortable(&self) -> Sortable<'_> {
@@ -315,6 +318,29 @@ mod tests {
         assert!(view.entry(2).unwrap().flags & ENTRY_HIDDEN != 0);
         assert_eq!(view.entry(1).unwrap().mime_id, a_mime);
         assert_eq!(view.entry(1).unwrap().size, 1);
+    }
+
+    #[test]
+    fn a_backend_hidden_flag_hides_a_name_without_a_dot() {
+        // SMB's FILE_ATTRIBUTE_HIDDEN reaches the listing as StatFlags::HIDDEN:
+        // the entry must leave the order with "Hidden" off and carry the wire
+        // flag, exactly like a dot-name (round-3 item 3: it never did).
+        let mut desktop_ini = entry(b"desktop.ini", FileKind::File, 1);
+        desktop_ini.stat.flags.insert(StatFlags::HIDDEN);
+        let listing = DirListing::new(vec![
+            entry(b"photo.jpg", FileKind::File, 2),
+            desktop_ini,
+            entry(b".dot", FileKind::File, 3),
+        ]);
+        let c = SimpleCollator;
+        assert_eq!(listing.order(&SortSpec::default(), false, &c), vec![0]);
+        let all = listing.order(&SortSpec::default(), true, &c);
+        assert_eq!(all.len(), 3);
+        let buf = listing.encode_with_order(&all);
+        let view = fs_types::ListingView::parse(&buf).unwrap();
+        assert_eq!(view.entry(0).unwrap().flags & ENTRY_HIDDEN, 0);
+        assert!(view.entry(1).unwrap().flags & ENTRY_HIDDEN != 0);
+        assert!(view.entry(2).unwrap().flags & ENTRY_HIDDEN != 0);
     }
 
     #[test]

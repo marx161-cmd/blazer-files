@@ -166,6 +166,18 @@ fn is_transport(err: &FsError) -> bool {
     }
 }
 
+/// The entry flags an SMB attribute word carries.  `FILE_ATTRIBUTE_HIDDEN`
+/// becomes [`fs_types::StatFlags::HIDDEN`], so the pane's "Hidden" toggle
+/// covers Windows-hidden names (`desktop.ini`, `Thumbs.db`, `$RECYCLE.BIN`)
+/// as well as dot-names, which the listing hides by name for every backend.
+fn stat_flags(attrs: FileAttributes) -> fs_types::StatFlags {
+    let mut flags = fs_types::StatFlags::empty();
+    if attrs.hidden() {
+        flags.insert(fs_types::StatFlags::HIDDEN);
+    }
+    flags
+}
+
 fn filetime_ns(t: FileTime) -> Option<i64> {
     if t.is_zero() {
         return None;
@@ -539,7 +551,7 @@ impl SmbBackend {
                 // offering it would make "unchanged" checks wrong.
                 key: None,
                 nlink: None,
-                flags: fs_types::StatFlags::empty(),
+                flags: stat_flags(attrs),
                 selinux: None,
                 mime_hint: None,
             };
@@ -597,7 +609,7 @@ impl SmbBackend {
             ctime_ns: filetime_ns(all.basic.change_time),
             key: Some(FileKey::new(0, all.internal.index_number)),
             nlink: Some(all.standard.number_of_links),
-            flags: fs_types::StatFlags::empty(),
+            flags: stat_flags(attrs),
             selinux: None,
             mime_hint: None,
         }
@@ -1046,6 +1058,18 @@ mod tests {
         // Not the 5 s connect timeout: this value is also the receive timeout
         // of every request, and a 256 KiB write must fit inside it.
         assert_eq!(cc.timeout, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn the_hidden_attribute_sets_the_hidden_flag() {
+        // Round-3 item 3: every SMB entry used to get StatFlags::empty(), so
+        // a Windows-hidden file showed with "Hidden" off.
+        let hidden = FileAttributes::new().with_hidden(true).with_archive(true);
+        assert!(stat_flags(hidden).contains(fs_types::StatFlags::HIDDEN));
+        let plain = FileAttributes::new().with_archive(true);
+        assert!(!stat_flags(plain).contains(fs_types::StatFlags::HIDDEN));
+        let dir = FileAttributes::new().with_directory(true).with_hidden(true);
+        assert!(stat_flags(dir).contains(fs_types::StatFlags::HIDDEN));
     }
 
     #[test]

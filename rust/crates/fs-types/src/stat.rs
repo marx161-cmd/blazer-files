@@ -142,7 +142,8 @@ impl Stat {
 }
 
 /// Extra per-entry flags that backends may set.  These are advisory; the
-/// listing assembly computes `HIDDEN` and `NAME_NOT_UTF8` itself.
+/// listing assembly computes the wire `ENTRY_HIDDEN` from a leading dot itself
+/// and ORs in [`StatFlags::HIDDEN`], and computes `NAME_NOT_UTF8` itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StatFlags(pub u32);
 
@@ -153,6 +154,9 @@ impl StatFlags {
     pub const APP_DATA_DIR: StatFlags = StatFlags(1 << 3);
     /// Backend-specific marker for a WebDAV redirect exposed as a link.
     pub const DAV_REDIRECT: StatFlags = StatFlags(1 << 4);
+    /// The backend's own "hidden" attribute (SMB `FILE_ATTRIBUTE_HIDDEN`).
+    /// A dot-name is hidden without it; this is for names that are not.
+    pub const HIDDEN: StatFlags = StatFlags(1 << 5);
 
     pub fn empty() -> Self {
         StatFlags(0)

@@ -2,6 +2,10 @@ package dev.blazer.files.logic
 
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
 
 /**
  * One sorter rule as the UI edits it, and its two encodings:
@@ -58,6 +62,8 @@ data class SortRuleSpec(
     val mirror: Boolean = false,
     /** The rule list's main button runs at once (plan + run) instead of opening the preview. */
     val primaryRun: Boolean = false,
+    /** Runs by itself at set times (`SorterService` + an alarm); null = never. */
+    val schedule: SortSchedule? = null,
 ) {
     /** Every source folder, the main one first. */
     val sources: List<String> get() = listOf(source) + extraSources
@@ -77,6 +83,12 @@ data class SortRuleSpec(
 
     /** Watched in the background: on, and set to run on arrival. */
     val watched: Boolean get() = enabled && onArrival
+
+    /** Run by itself at set times: on, and with a schedule. */
+    val scheduled: Boolean get() = enabled && schedule != null
+
+    /** Runs without being asked (on arrival or on a schedule). */
+    val byItself: Boolean get() = onArrival || schedule != null
 
     enum class Conflict(val serde: String, val label: String) {
         KEEP_BOTH("RenameSuffix", "Keep both (add a number)"),
@@ -125,6 +137,7 @@ data class SortRuleSpec(
             .append(if (onArrival) "{\"quiet_ms\":2000,\"settle_checks\":2}" else "null")
             .append(",\"shortcut\":false")
         if (primaryRun) append(",\"primary_run\":true")
+        schedule?.let { append(",\"schedule\":").append(it.toJson()) }
         append("},")
         append("\"schema_version\":1")
         append('}')
@@ -142,7 +155,7 @@ data class SortRuleSpec(
         list(extraSources), list(namePatterns), flag(nameRegex), list(excludePatterns), flag(excludeRegex),
         minSizeBytes?.toString() ?: "", maxSizeBytes?.toString() ?: "", maxAgeDays?.toString() ?: "",
         flag(includeHidden), flag(mirror),
-        flag(primaryRun),
+        flag(primaryRun), schedule?.encode() ?: "",
     ).joinToString("\t") { URLEncoder.encode(it, "UTF-8") }
 
     /** A one-line description for the rule list. */
@@ -168,6 +181,7 @@ data class SortRuleSpec(
             append(" · filtered")
         }
         if (onArrival) append(" · on arrival")
+        schedule?.let { append(" · ").append(it.describe()) }
     }
 
     /** The row's main button: Run at once, or Preview.  A Delete rule always previews first. */
@@ -177,7 +191,7 @@ data class SortRuleSpec(
         /** The store line version [encode] writes. */
         const val STORE_VERSION = 4
 
-        /** Fields of a version-4 line this app reads (a newer app may write more). */
+        /** Fields a version-4 line has at least (a newer app may write more). */
         private const val V4_FIELDS = 25
 
         /** The kinds fs-sort knows (`fs_sort::Kind`). */
@@ -250,6 +264,8 @@ data class SortRuleSpec(
                 includeHidden = v3 && f[22] == "1",
                 mirror = v3 && f[23] == "1",
                 primaryRun = v4 && f[24] == "1",
+                // round 4, later field: absent in the first version-4 lines
+                schedule = if (v4) f.getOrNull(25)?.let { SortSchedule.decode(it) } else null,
             )
         }.getOrNull()
 
@@ -292,8 +308,29 @@ data class SortRuleSpec(
 
         private fun strictStr(v: Any?, what: String): String = v as? String ?: refuse("$what is not text")
 
+        /** Refuses keys this app does not know (a newer app's rule): an import never drops a setting. */
+        private fun onlyKnown(o: Map<String, Any?>, what: String, known: Set<String>) {
+            o.keys.firstOrNull { it !in known }?.let {
+                refuse("it uses \"$it\" in its $what, which this version of the app does not know (update the app)")
+            }
+        }
+
+        private val RULE_KEYS = setOf("id", "name", "enabled", "sources", "action", "matcher", "conflict", "triggers", "schema_version")
+        private val SOURCE_KEYS = setOf("path", "recursive", "max_depth")
+        private val DEST_KEYS = setOf("root", "template", "mirror_source_subdirs")
+        private val MATCHER_KEYS = setOf(
+            "extensions", "kinds", "name", "exclude", "exclude_dirs", "min_size", "max_size",
+            "min_age_days", "max_age_days", "include_hidden", "skip_incomplete",
+        )
+        private val TRIGGER_KEYS = setOf("on_arrival", "shortcut", "primary_run", "schedule")
+        private val ARRIVAL_KEYS = setOf("quiet_ms", "settle_checks")
+
         private fun fromCoreStrict(json: Map<String, Any?>): SortRuleSpec {
+            onlyKnown(json, "rule", RULE_KEYS)
+            val schemaVersion = strictCount(json["schema_version"], "rule version", Int.MAX_VALUE.toLong()) ?: 1L
+            if (schemaVersion != 1L) refuse("rule version $schemaVersion (this app reads version 1): update the app")
             val sources = MiniJson.arr(json["sources"]).map { MiniJson.obj(it) }
+            sources.forEach { onlyKnown(it, "source folder", SOURCE_KEYS) }
             val first = sources.firstOrNull() ?: refuse("no source folder")
             val recursive = strictBool(first["recursive"], "subfolders", false)
             val paths = sources.map { src ->
@@ -313,7 +350,9 @@ data class SortRuleSpec(
                     Act.COPY to MiniJson.obj(MiniJson.obj(MiniJson.obj(action)["Copy"])["dest"])
                 else -> refuse("unknown action")
             }
+            onlyKnown(destObj, "destination", DEST_KEYS)
             val m = MiniJson.obj(json["matcher"])
+            onlyKnown(m, "filter", MATCHER_KEYS)
             val ext = m["extensions"]
             val extensions = when {
                 ext == null || ext == "Any" -> emptyList()
@@ -344,9 +383,11 @@ data class SortRuleSpec(
                 Conflict.values().firstOrNull { it.serde == conflictName } ?: refuse("unknown conflict policy")
             }
             val triggers = MiniJson.obj(json["triggers"])
+            onlyKnown(triggers, "triggers", TRIGGER_KEYS)
             val arrival = triggers["on_arrival"]
             if (arrival != null) {
                 val a = MiniJson.obj(arrival)
+                onlyKnown(a, "arrival settings", ARRIVAL_KEYS)
                 if (arrival !is Map<*, *> ||
                     (strictCount(a["quiet_ms"], "arrival quiet time", Int.MAX_VALUE.toLong()) ?: 2000L) != 2000L ||
                     (strictCount(a["settle_checks"], "arrival checks", 255) ?: 2L) != 2L
@@ -356,6 +397,7 @@ data class SortRuleSpec(
             }
             if (strictBool(triggers["shortcut"], "shortcut", false)) refuse("a shortcut trigger")
             val primaryRun = strictBool(triggers["primary_run"], "main button", false)
+            val schedule = triggers["schedule"]?.let { SortSchedule.fromCore(it) ?: refuse("a schedule this app cannot show") }
             if (!strictBool(m["skip_incomplete"], "skip incomplete", true)) refuse("it also sorts unfinished downloads")
             val maxInt = Int.MAX_VALUE.toLong()
             return SortRuleSpec(
@@ -383,6 +425,7 @@ data class SortRuleSpec(
                 includeHidden = strictBool(m["include_hidden"], "hidden files", false),
                 mirror = act != Act.DELETE && strictBool(destObj["mirror_source_subdirs"], "mirror subfolders", false),
                 primaryRun = primaryRun,
+                schedule = schedule,
             )
         }
 
@@ -521,6 +564,111 @@ class RuleStore(private val read: () -> String, private val write: (String) -> U
             var n = 2
             while ("$name ($n)" in taken) n++
             return "$name ($n)"
+        }
+    }
+}
+
+/**
+ * When a scheduled rule runs (`fs_sort::Schedule`): every [hours] hours, daily
+ * at [minute] (minutes after local midnight), or weekly on [days] (1 = Monday
+ * … 7 = Sunday) at [minute].  [nextAfter] is the next run after a moment: the
+ * service runs a rule when that moment has passed (a missed slot — phone off,
+ * asleep past it — runs ONCE, then the schedule goes on from then).
+ */
+data class SortSchedule(val kind: Kind, val hours: Int = 0, val minute: Int = 0, val days: List<Int> = emptyList()) {
+    enum class Kind { EVERY_HOURS, DAILY, WEEKLY }
+
+    val valid: Boolean
+        get() = when (kind) {
+            Kind.EVERY_HOURS -> hours in 1..MAX_HOURS
+            Kind.DAILY -> minute in 0 until 1440
+            Kind.WEEKLY -> minute in 0 until 1440 && days.isNotEmpty() && days.all { it in 1..7 }
+        }
+
+    /** The first run strictly after [fromMs], in [zone]'s local time. */
+    fun nextAfter(fromMs: Long, zone: ZoneId = ZoneId.systemDefault()): Long {
+        if (kind == Kind.EVERY_HOURS) return fromMs + hours * 3_600_000L
+        val from = ZonedDateTime.ofInstant(Instant.ofEpochMilli(fromMs), zone)
+        val at = LocalTime.of(minute / 60, minute % 60)
+        // today's slot or one of the next 7 days' (a week always holds a weekday)
+        for (d in 0..7L) {
+            val date = from.toLocalDate().plusDays(d)
+            if (kind == Kind.WEEKLY && date.dayOfWeek.value !in days) continue
+            // a time that does not exist (DST gap) moves forward, as ZonedDateTime.of does
+            val slot = ZonedDateTime.of(date, at, zone)
+            if (slot.isAfter(from)) return slot.toInstant().toEpochMilli()
+        }
+        return fromMs + 7 * 86_400_000L // not reached for a valid schedule
+    }
+
+    /** `fs_sort::Schedule` JSON. */
+    fun toJson(): String = when (kind) {
+        Kind.EVERY_HOURS -> "{\"EveryHours\":{\"hours\":$hours}}"
+        Kind.DAILY -> "{\"Daily\":{\"minute\":$minute}}"
+        Kind.WEEKLY -> "{\"Weekly\":{\"days\":[" + days.sorted().joinToString(",") + "],\"minute\":$minute}}"
+    }
+
+    /** The store field: `H6`, `D540`, `W540:1,3,5`. */
+    fun encode(): String = when (kind) {
+        Kind.EVERY_HOURS -> "H$hours"
+        Kind.DAILY -> "D$minute"
+        Kind.WEEKLY -> "W$minute:" + days.sorted().joinToString(",")
+    }
+
+    /** For the rule list: "every 6 h", "daily 09:00", "Mon Wed 21:30". */
+    fun describe(): String = when (kind) {
+        Kind.EVERY_HOURS -> "every $hours h"
+        Kind.DAILY -> "daily " + clock(minute)
+        Kind.WEEKLY -> days.sorted().joinToString(" ") { DAY_NAMES[it - 1] } + " " + clock(minute)
+    }
+
+    companion object {
+        const val MAX_HOURS = 168
+        val DAY_NAMES = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+        fun clock(minute: Int) = String.format("%02d:%02d", minute / 60, minute % 60)
+
+        /** `HH:MM` (or `H:MM`) as minutes after midnight, or null. */
+        fun parseClock(text: String): Int? {
+            val m = Regex("""^\s*(\d{1,2}):(\d{2})\s*$""").find(text) ?: return null
+            val h = m.groupValues[1].toInt()
+            val min = m.groupValues[2].toInt()
+            return if (h in 0..23 && min in 0..59) h * 60 + min else null
+        }
+
+        /** A store field, or null (empty, unreadable, invalid). */
+        fun decode(field: String): SortSchedule? = runCatching {
+            val s = when (field.firstOrNull()) {
+                'H' -> SortSchedule(Kind.EVERY_HOURS, hours = field.drop(1).toInt())
+                'D' -> SortSchedule(Kind.DAILY, minute = field.drop(1).toInt())
+                'W' -> {
+                    val (min, days) = field.drop(1).split(':', limit = 2)
+                    SortSchedule(Kind.WEEKLY, minute = min.toInt(), days = days.split(',').map { it.toInt() })
+                }
+                else -> null
+            }
+            s?.takeIf { it.valid }
+        }.getOrNull()
+
+        /** `fs_sort::Schedule` JSON (an import); null when not exactly one this app can show. */
+        fun fromCore(v: Any?): SortSchedule? {
+            val o = v as? Map<*, *> ?: return null
+            if (o.size != 1) return null
+            fun whole(x: Any?): Int? = (x as? Long)?.takeIf { it in 0..100_000 }?.toInt()
+            val (key, body) = o.entries.first()
+            val b = body as? Map<*, *> ?: return null
+            val s = when (key) {
+                "EveryHours" -> if (b.keys == setOf("hours")) whole(b["hours"])?.let { SortSchedule(Kind.EVERY_HOURS, hours = it) } else null
+                "Daily" -> if (b.keys == setOf("minute")) whole(b["minute"])?.let { SortSchedule(Kind.DAILY, minute = it) } else null
+                "Weekly" -> if (b.keys == setOf("days", "minute")) {
+                    val days = (b["days"] as? List<*>)?.map { whole(it) ?: return null }
+                    val min = whole(b["minute"])
+                    if (days == null || min == null || days.toSet().size != days.size) null
+                    else SortSchedule(Kind.WEEKLY, minute = min, days = days.sorted())
+                } else null
+                else -> null
+            }
+            return s?.takeIf { it.valid }
         }
     }
 }

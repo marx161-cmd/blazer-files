@@ -1,5 +1,6 @@
 package dev.blazer.files.ui
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -48,6 +49,18 @@ import dev.blazer.files.logic.SortRuleSpec
  * that run ([SorterHistoryActivity]).  A thread waits in Rust for finished runs
  * (`nativeSortEventsWait`, no wake-ups while none finishes).
  *
+ * Schedules: a rule with a schedule keeps this service up too.  Each tick
+ * (service start = boot / app update / rule change, the alarm, the 6-hour
+ * sweep) runs every scheduled rule whose next slot has passed — once, however
+ * many slots were missed — as a background run (plan + run in one go: Delete
+ * into the trash, journal + Undo, files undone by hand left alone, a run with
+ * nothing to do starts no job), then arms ONE inexact allow-while-idle
+ * RTC_WAKEUP alarm ([SorterAlarmReceiver]) for the earliest next slot.  The
+ * slot base (last run, or when the schedule was set or turned on) lives in
+ * [SCHED_PREFS]; changing the schedule or turning the rule off resets it, so
+ * an edit never runs at once.  Alarms do not survive a reboot: the boot
+ * receiver starts the service, whose first tick runs missed slots and re-arms.
+ *
  * All watcher bookkeeping happens on `Core.background` (one thread).
  */
 class SorterService : Service() {
@@ -62,6 +75,9 @@ class SorterService : Service() {
     /** Rules whose watcher hit the folder limit (background thread only). */
     private var partial = 0
 
+    /** Rules on a schedule (background thread only). */
+    private var scheduledCount = 0
+
     /** The thread that posts the per-run notifications; stops with the service. */
     @Volatile
     private var alive = true
@@ -74,6 +90,7 @@ class SorterService : Service() {
             Core.background {
                 expireTrash()
                 catchUp(SorterStore.rules(this@SorterService).filter { it.watched })
+                tickSchedules()
             }
             handler.postDelayed(this, CATCH_UP_MS)
         }
@@ -81,6 +98,7 @@ class SorterService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         createChannel()
         // Before anything can stop the service (a foreground-start rule).
         startForeground(NOTIFICATION_ID, notification(0, 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -162,6 +180,7 @@ class SorterService : Service() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         alive = false
         runCatching { NativeBridge.nativeSortEventsInterrupt() }
         handler.removeCallbacks(periodic)
@@ -172,10 +191,69 @@ class SorterService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /** The alarm went off: run the due scheduled rules, then [done]. */
+    fun alarm(done: () -> Unit) {
+        Core.background {
+            try {
+                tickSchedules()
+            } finally {
+                done()
+            }
+        }
+    }
+
+    /**
+     * Background thread: run each scheduled rule whose next slot has passed
+     * (once), then arm the alarm for the earliest next slot (or cancel it).
+     */
+    private fun tickSchedules() {
+        val prefs = getSharedPreferences(SCHED_PREFS, MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val rules = SorterStore.rules(this).filter { it.scheduled }
+        val edit = prefs.edit()
+        // a rule off, deleted or without a schedule starts afresh when it comes back
+        val keep = rules.map { it.id.toString() }.toSet()
+        for (k in prefs.all.keys) if (k.substringAfter('_') !in keep) edit.remove(k)
+        var next: Long? = null
+        for (rule in rules) {
+            val s = rule.schedule ?: continue
+            val sig = s.encode()
+            var base = prefs.getLong("base_${rule.id}", -1L)
+            // new, changed, or the clock went back past it: from now on
+            if (prefs.getString("sig_${rule.id}", null) != sig || base < 0 || base > now) {
+                base = now
+                edit.putString("sig_${rule.id}", sig).putLong("base_${rule.id}", base)
+            }
+            if (now >= s.nextAfter(base)) {
+                val job = NativeBridge.nativeSortRunBackground(
+                    Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), journal(), trash(), TRIGGER_SCHEDULE,
+                )
+                when {
+                    job > 0 -> Log.i(TAG, "scheduled run of rule ${rule.id}: job $job")
+                    job < 0 -> Log.w(TAG, "scheduled run of rule ${rule.id} failed: ${Core.lastError()}")
+                }
+                base = now
+                edit.putLong("base_${rule.id}", base)
+            }
+            val at = s.nextAfter(base)
+            next = if (next == null) at else minOf(next, at)
+        }
+        edit.apply()
+        scheduledCount = rules.size
+        val alarms = getSystemService(AlarmManager::class.java)
+        val pi = PendingIntent.getBroadcast(
+            this, 0, Intent(this, SorterAlarmReceiver::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (next == null) alarms.cancel(pi) else alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pi)
+    }
+
     /** Background thread: match the running watchers to the stored rules. */
     private fun sync() {
         expireTrash()
-        val wanted = SorterStore.rules(this).filter { it.watched }.associateBy { it.id }
+        val all = SorterStore.rules(this)
+        val wanted = all.filter { it.watched }.associateBy { it.id }
+        val anyScheduled = all.any { it.scheduled }
         for ((id, entry) in watches.entries.toList()) {
             val rule = wanted[id]
             if (rule == null || rule.toJson() != entry.first) {
@@ -199,10 +277,11 @@ class SorterService : Service() {
             }
         }
         catchUp(started)
+        tickSchedules()
         val running = watches.size
         val failed = failures.size
         Core.main {
-            if (wanted.isEmpty()) {
+            if (wanted.isEmpty() && !anyScheduled) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             } else {
@@ -226,7 +305,7 @@ class SorterService : Service() {
         }
         val running = watches.size
         val failed = failures.size
-        if (running == 0) return
+        if (running == 0 && scheduledCount == 0) return
         Core.main {
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(running, failed))
         }
@@ -285,7 +364,13 @@ class SorterService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val text = buildString {
-            append(resources.getQuantityString(R.plurals.sorter_service_watching, running, running))
+            if (running > 0 || scheduledCount == 0) {
+                append(resources.getQuantityString(R.plurals.sorter_service_watching, running, running))
+            }
+            if (scheduledCount > 0) {
+                if (isNotEmpty()) append(" · ")
+                append(getString(R.string.sorter_service_scheduled, scheduledCount))
+            }
             if (failed > 0) append(" · ").append(getString(R.string.sorter_service_failed, failed))
             if (partial > 0) append(" · ").append(getString(R.string.sorter_service_partial, partial))
         }
@@ -315,17 +400,25 @@ class SorterService : Service() {
         /** Catch-up period (deferred while the phone sleeps; that is fine). */
         const val CATCH_UP_MS = 6L * 60 * 60 * 1000
 
+        /** Slot bases of scheduled rules: `sig_<id>` (the schedule) and `base_<id>` (ms). */
+        const val SCHED_PREFS = "sorter_schedule"
+
+        /** The running service, for the alarm (main thread writes). */
+        @Volatile
+        var instance: SorterService? = null
+            private set
+
         /** When to look at the watchers' folder counts after a (re)start. */
         private const val STATUS_CHECK_MS = 20_000L
 
         /**
-         * Start (or re-sync) the service when a rule should watch, stop it when
-         * none should.  Safe to call often: after every rule change, when the
-         * browser opens, at boot and after an app update.
+         * Start (or re-sync) the service when a rule should watch or has a
+         * schedule, stop it when none does.  Safe to call often: after every
+         * rule change, when the browser opens, at boot and after an app update.
          */
         fun sync(context: Context) {
             val intent = Intent(context, SorterService::class.java)
-            if (SorterStore.rules(context).any { it.watched }) {
+            if (SorterStore.rules(context).any { it.watched || it.scheduled }) {
                 runCatching { context.startForegroundService(intent) }
                     .onFailure { Log.w(TAG, "cannot start the sorter service: $it") }
             } else {
@@ -335,7 +428,24 @@ class SorterService : Service() {
     }
 }
 
-/** Boot and app update: bring the on-arrival rules back. */
+/**
+ * A scheduled rule's slot (the inexact alarm [SorterService] arms).  The
+ * running service runs the due rules; if it is not running (killed), it is
+ * started and its first tick does the same.
+ */
+class SorterAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val service = SorterService.instance
+        if (service == null) {
+            SorterService.sync(context)
+            return
+        }
+        val pending = goAsync()
+        service.alarm { pending.finish() }
+    }
+}
+
+/** Boot and app update: bring the on-arrival and scheduled rules back. */
 class SorterBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {

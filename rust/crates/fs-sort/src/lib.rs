@@ -188,7 +188,24 @@ pub struct Triggers {
     /// rule so it travels with an export.
     #[serde(default, skip_serializing_if = "is_false")]
     pub primary_run: bool,
+    /// Runs by itself at set times (the app's alarm; preview + run in one go
+    /// under the on-arrival safety rules: Delete into the trash, journal +
+    /// Undo, files undone by hand left alone).  Written only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Schedule>,
 }
+
+/// When a scheduled rule runs.  Times of day are minutes after local
+/// midnight (0..1440); weekdays 1 = Monday … 7 = Sunday (ISO).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Schedule {
+    EveryHours { hours: u16 },
+    Daily { minute: u16 },
+    Weekly { days: Vec<u8>, minute: u16 },
+}
+
+/// Longest "every N hours" (a week).
+pub const SCHEDULE_MAX_HOURS: u16 = 168;
 
 fn is_false(b: &bool) -> bool {
     !*b
@@ -1403,6 +1420,18 @@ pub fn validate(rule: &SortRule) -> Vec<RuleError> {
     }
     if let Err(e) = compile(&rule.matcher) {
         errors.push(RuleError(format!("pattern: {e}")));
+    }
+    match &rule.triggers.schedule {
+        Some(Schedule::EveryHours { hours }) if !(1..=SCHEDULE_MAX_HOURS).contains(hours) => {
+            errors.push(RuleError(format!("schedule: every 1 to {SCHEDULE_MAX_HOURS} hours")));
+        }
+        Some(Schedule::Daily { minute } | Schedule::Weekly { minute, .. }) if *minute >= 1440 => {
+            errors.push(RuleError("schedule: the time is not a time of day".into()));
+        }
+        Some(Schedule::Weekly { days, .. }) if days.is_empty() || days.iter().any(|d| !(1..=7).contains(d)) => {
+            errors.push(RuleError("schedule: pick weekdays (1 = Monday … 7 = Sunday)".into()));
+        }
+        _ => {}
     }
     errors
 }

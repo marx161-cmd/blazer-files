@@ -132,7 +132,8 @@ class SorterRound2Test {
         assertTrue(refused.isEmpty())
         assertEquals(rules.map { it.copy(id = 0, enabled = false) }, back)
         assertNull(SorterStore.parseExport("{\"format\":\"other\",\"version\":1,\"rules\":[]}"))
-        assertNull(SorterStore.parseExport("{\"format\":\"blazer-sorter-rules\",\"version\":99,\"rules\":[]}"))
+        // round 4: a newer version is refused with a reason, not "no such file"
+        assertTrue(SorterStore.parseExport("{\"format\":\"blazer-sorter-rules\",\"version\":99,\"rules\":[]}")!!.first.isEmpty())
         assertNull(SorterStore.parseExport("not json"))
         // a rule the editor cannot hold is refused with its reason, the rest imports
         val odd = text.replace("\"extensions\":\"Any\"", "\"extensions\":\"NoExt\"")

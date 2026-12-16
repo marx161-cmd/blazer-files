@@ -57,6 +57,11 @@
             android:excludeFromRecents="true"
             android:taskAffinity="dev.blazer.files.sorterhistory" />
 
+        <!-- A scheduled sorter rule's slot (inexact allow-while-idle alarm; ui/SorterService). -->
+        <receiver
+            android:name=".ui.SorterAlarmReceiver"
+            android:exported="false" />
+
         <receiver
             android:name=".ui.SorterBootReceiver"
             android:exported="true">

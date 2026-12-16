@@ -67,7 +67,7 @@ fn landing_area(r: &SortRule) -> Option<Area> {
 }
 
 fn runs_by_itself(r: &SortRule) -> bool {
-    r.triggers.on_arrival.is_some()
+    r.triggers.on_arrival.is_some() || r.triggers.schedule.is_some()
 }
 
 /// What a matcher's type filter lets through.

@@ -12,6 +12,7 @@ import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
@@ -29,6 +30,7 @@ import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.RuleStore
 import dev.blazer.files.logic.SortPatterns
 import dev.blazer.files.logic.SortRuleSpec
+import dev.blazer.files.logic.SortSchedule
 import dev.blazer.files.wire.JobSnapshot
 import java.io.File
 import java.math.BigDecimal
@@ -94,7 +96,11 @@ object SorterStore {
     /** The export file: our own versioned envelope around the core's rule JSON. */
     fun exportText(rules: List<SortRuleSpec>, date: String): String = buildString {
         append("{\"format\":").append(SortRuleSpec.q(EXPORT_FORMAT))
-        append(",\"version\":").append(EXPORT_VERSION)
+        // version 1 while no rule uses a round-4 setting, so an older app
+        // still imports such a file; else 2 (an older app refuses the file
+        // instead of dropping the schedule / main-button setting)
+        val v = if (rules.any { it.schedule != null || it.primaryRun }) EXPORT_VERSION else 1
+        append(",\"version\":").append(v)
         append(",\"exported\":").append(SortRuleSpec.q(date))
         append(",\"rules\":[")
         append(rules.joinToString(",") { it.toJson() })
@@ -103,12 +109,17 @@ object SorterStore {
 
     /**
      * The rules of an export file as editor rules (id 0, OFF), plus the
-     * reasons for those it cannot hold.  Null when it is no such file.
+     * reasons for those it cannot hold.  Null when it is no such file.  A
+     * file from a newer app (a higher version) imports nothing and says so.
      */
     fun parseExport(text: String): Pair<List<SortRuleSpec>, List<String>>? {
         val root = runCatching { MiniJson.obj(MiniJson.parse(text)) }.getOrNull() ?: return null
         if (MiniJson.str(root["format"]) != EXPORT_FORMAT) return null
-        if (MiniJson.long(root["version"]) !in 1..EXPORT_VERSION.toLong()) return null
+        val version = root["version"] as? Long ?: return null
+        if (version > EXPORT_VERSION) {
+            return emptyList<SortRuleSpec>() to listOf("the file is version $version, made by a newer app (this one reads up to $EXPORT_VERSION): update the app")
+        }
+        if (version < 1) return null
         val ok = ArrayList<SortRuleSpec>()
         val refused = ArrayList<String>()
         for (raw in MiniJson.arr(root["rules"])) {
@@ -122,7 +133,8 @@ object SorterStore {
     fun freeName(name: String, taken: Collection<String>): String = RuleStore.freeName(name, taken)
 
     const val EXPORT_FORMAT = "blazer-sorter-rules"
-    const val EXPORT_VERSION = 1
+    /** 2 (round 4): rules may carry a schedule and the main-button setting. */
+    const val EXPORT_VERSION = 2
 }
 
 /**
@@ -299,7 +311,7 @@ class SorterUi(
      * comes back OFF; its id is kept unless another rule took it meanwhile.
      */
     private fun restoreDeleted(rule: SortRuleSpec) {
-        val off = rule.isDelete || rule.onArrival
+        val off = rule.isDelete || rule.byItself
         SorterStore.add(ctx, rule.copy(enabled = rule.enabled && !off), keepId = true, uniqueName = false)
         lastDeleted = null
         SorterService.sync(ctx)
@@ -384,7 +396,11 @@ class SorterUi(
             apply(!rule.enabled)
             return
         }
-        val arrival = if (rule.onArrival) ctx.getString(R.string.sorter_turn_on_delete_arrival) else ""
+        val arrival = when {
+            rule.onArrival -> ctx.getString(R.string.sorter_turn_on_delete_arrival)
+            rule.schedule != null -> ctx.getString(R.string.sorter_turn_on_delete_schedule)
+            else -> ""
+        }
         AlertDialog.Builder(activity)
             .setTitle(R.string.sorter_turn_on)
             .setMessage(ctx.getString(R.string.sorter_turn_on_delete, rule.name, arrival))
@@ -561,6 +577,53 @@ class SorterUi(
         box.addView(minAge)
         box.addView(onArrival)
 
+        // ---- Schedule: off / every N hours / daily / weekly at a time
+        val sched = existing?.schedule
+        val schedKinds = listOf(null) + SortSchedule.Kind.values().toList()
+        box.addView(label(R.string.sorter_schedule))
+        val schedSpinner = spinner(
+            listOf(
+                ctx.getString(R.string.sorter_schedule_off),
+                ctx.getString(R.string.sorter_schedule_hours),
+                ctx.getString(R.string.sorter_schedule_daily),
+                ctx.getString(R.string.sorter_schedule_weekly),
+            ),
+            schedKinds.indexOf(sched?.kind),
+        )
+        box.addView(schedSpinner)
+        val schedHours = number(if (sched?.kind == SortSchedule.Kind.EVERY_HOURS) sched.hours.toString() else "6", R.string.sorter_schedule_hours_hint)
+        val schedTime = EditText(activity).apply {
+            hint = ctx.getString(R.string.sorter_schedule_time_hint)
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_TIME
+            setText(SortSchedule.clock(if (sched != null && sched.kind != SortSchedule.Kind.EVERY_HOURS) sched.minute else 9 * 60))
+        }
+        val dayBoxes = SortSchedule.DAY_NAMES.mapIndexed { i, n ->
+            CheckBox(activity).apply {
+                text = n
+                isChecked = sched?.kind == SortSchedule.Kind.WEEKLY && (i + 1) in sched.days
+            }
+        }
+        val daysRow = HorizontalScrollView(activity).apply {
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                dayBoxes.forEach { addView(it) }
+            })
+        }
+        box.addView(schedHours)
+        box.addView(schedTime)
+        box.addView(daysRow)
+        fun showSched(kind: SortSchedule.Kind?) {
+            schedHours.visibility = if (kind == SortSchedule.Kind.EVERY_HOURS) View.VISIBLE else View.GONE
+            schedTime.visibility = if (kind == SortSchedule.Kind.DAILY || kind == SortSchedule.Kind.WEEKLY) View.VISIBLE else View.GONE
+            daysRow.visibility = if (kind == SortSchedule.Kind.WEEKLY) View.VISIBLE else View.GONE
+        }
+        showSched(sched?.kind)
+        schedSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = showSched(schedKinds[position])
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
         // ---- Advanced (collapsed unless the rule uses it)
         val adv = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val advHeader = TextView(activity).apply {
@@ -671,6 +734,30 @@ class SorterUi(
                     it.first.error = ctx.getString(R.string.sorter_bad_days)
                     return@setOnClickListener
                 }
+                val schedule = when (val k = schedKinds[schedSpinner.selectedItemPosition]) {
+                    null -> null
+                    SortSchedule.Kind.EVERY_HOURS -> {
+                        val h = schedHours.text.toString().trim().toIntOrNull()
+                        if (h == null || h !in 1..SortSchedule.MAX_HOURS) {
+                            schedHours.error = ctx.getString(R.string.sorter_schedule_bad_hours, SortSchedule.MAX_HOURS)
+                            return@setOnClickListener
+                        }
+                        SortSchedule(k, hours = h)
+                    }
+                    else -> {
+                        val m = SortSchedule.parseClock(schedTime.text.toString())
+                        if (m == null) {
+                            schedTime.error = ctx.getString(R.string.sorter_schedule_bad_time)
+                            return@setOnClickListener
+                        }
+                        val days = dayBoxes.indices.filter { dayBoxes[it].isChecked }.map { it + 1 }
+                        if (k == SortSchedule.Kind.WEEKLY && days.isEmpty()) {
+                            schedTime.error = ctx.getString(R.string.sorter_schedule_no_days)
+                            return@setOnClickListener
+                        }
+                        SortSchedule(k, minute = m, days = if (k == SortSchedule.Kind.WEEKLY) days else emptyList())
+                    }
+                }
                 val edited = SortRuleSpec(
                     id = existing?.id ?: SorterStore.nextId(ctx),
                     name = name.text.toString().trim(),
@@ -695,6 +782,7 @@ class SorterUi(
                     includeHidden = hidden.isChecked,
                     mirror = mirror.isChecked,
                     primaryRun = primaryRun.isChecked,
+                    schedule = schedule,
                 )
                 val rule = SortRuleSpec.forSave(edited, existing)
                 val local = SortRuleSpec.localProblems(rule)

@@ -329,6 +329,18 @@
     <string name="sorter_run_failed">%1$d failed</string>
     <string name="sorter_run_open_history">Tap for History (Undo)</string>
     <string name="sorter_primary_run">Main button runs at once (no preview; Undo in History)</string>
+    <string name="sorter_turn_on_delete_schedule">, also on its schedule</string>
+    <string name="sorter_schedule">Schedule (runs by itself; Undo in History)</string>
+    <string name="sorter_schedule_off">No schedule</string>
+    <string name="sorter_schedule_hours">Every N hours</string>
+    <string name="sorter_schedule_daily">Daily at…</string>
+    <string name="sorter_schedule_weekly">Weekly on…</string>
+    <string name="sorter_schedule_hours_hint">Hours between runs</string>
+    <string name="sorter_schedule_time_hint">Time (HH:MM)</string>
+    <string name="sorter_schedule_bad_hours">1 to %1$d hours</string>
+    <string name="sorter_schedule_bad_time">A time like 09:00 or 21:30</string>
+    <string name="sorter_schedule_no_days">Pick at least one weekday</string>
+    <string name="sorter_service_scheduled">%1$d on a schedule</string>
     <string name="chooser_use_folder">Use this folder</string>
     <string name="chooser_unreadable">(cannot read this folder)</string>
     <!-- Round 3: favourites -->

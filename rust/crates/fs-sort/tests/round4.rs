@@ -599,3 +599,39 @@ fn primary_run_round_trips_and_is_left_out_when_off() {
     let back: SortRule = serde_json::from_str(&j).unwrap();
     assert!(back.triggers.primary_run);
 }
+
+// ---------------------------------------------------------------------------
+// Item 7: schedules in the rule model.
+
+#[test]
+fn schedules_round_trip_and_are_validated() {
+    let mut r = move_rule(1, "/sdcard/In", "/sdcard/Out", ConflictPolicy::RenameSuffix);
+    assert!(!serde_json::to_string(&r).unwrap().contains("schedule"));
+    for (s, json) in [
+        (Schedule::EveryHours { hours: 6 }, r#""schedule":{"EveryHours":{"hours":6}}"#),
+        (Schedule::Daily { minute: 540 }, r#""schedule":{"Daily":{"minute":540}}"#),
+        (Schedule::Weekly { days: vec![1, 3, 5], minute: 1290 }, r#""schedule":{"Weekly":{"days":[1,3,5],"minute":1290}}"#),
+    ] {
+        r.triggers.schedule = Some(s.clone());
+        let j = serde_json::to_string(&r).unwrap();
+        assert!(j.contains(json), "{j}");
+        let back: SortRule = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.triggers.schedule, Some(s));
+        assert!(validate(&r).is_empty(), "{:?}", validate(&r));
+    }
+    for bad in [
+        Schedule::EveryHours { hours: 0 },
+        Schedule::EveryHours { hours: 169 },
+        Schedule::Daily { minute: 1440 },
+        Schedule::Weekly { days: vec![], minute: 0 },
+        Schedule::Weekly { days: vec![0], minute: 0 },
+        Schedule::Weekly { days: vec![8], minute: 0 },
+    ] {
+        r.triggers.schedule = Some(bad.clone());
+        assert_eq!(validate(&r).len(), 1, "{bad:?}");
+    }
+    // an older rule JSON (no schedule) still reads
+    let old = r#"{"id":3,"name":"x","sources":[{"path":"/sdcard/a"}],"action":"Delete","triggers":{"on_arrival":null,"shortcut":false}}"#;
+    let o: SortRule = serde_json::from_str(old).unwrap();
+    assert_eq!(o.triggers.schedule, None);
+}

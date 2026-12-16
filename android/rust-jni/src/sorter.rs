@@ -108,7 +108,10 @@ fn listing_and_plan_for(
     let cx = OpCtx::new(&token);
     let now = SystemTime::now();
     let mut listing = fs_sort::list_rule_files(backend.as_ref(), rule, now, &cx)?;
-    if let (Some(j), Some(_)) = (journal, &rule.triggers.on_arrival) {
+    // Rules that run by themselves leave files undone by hand alone (else
+    // the next run would sort them straight back).
+    let by_itself = rule.triggers.on_arrival.is_some() || rule.triggers.schedule.is_some();
+    if let (Some(j), true) = (journal, by_itself) {
         listing = fs_sort::drop_undone(listing, &fs_sort::undone_files(j));
     }
     match trash_run {

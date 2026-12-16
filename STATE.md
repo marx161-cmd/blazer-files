@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-16 17:45 by Claude Code (MISSING.md). Before: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
+Last updated: 2026-12-16 18:45 by Claude Code (rounds 1 + 2 installed). Before: 2026-12-16 17:45 (MISSING.md). Before: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -23,6 +23,42 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Rounds 1 + 2 (2026-12-16 evening, Claude Code + Opus agents) — INSTALLED, on `main`, not pushed
+
+Owner go 2026-12-16: both rounds; twig server index and RAR dropped (do not reopen).
+- **Round 1, browser:** tap opens a file (icon tap ticks; while a selection is active a tap ticks), row menu
+  Open / Open with… / Share, strip "Share", Back (search -> ticks -> up/collapse -> leave), name dialogs stay
+  open with an inline error, draggable scroll thumb (`ui/FastScrollBar.kt`), "Open as archive" for
+  apk/apks/xapk/jar, Select by pattern + Invert (overflow, long-press All). `REQUEST_INSTALL_PACKAGES` declared.
+- **Round 2, sorter:** Advanced editor (name + exclude patterns one per line with a RegEx switch, folder
+  excludes `cache/`, min/max size, max age, hidden, several sources, several types, keep subfolders), Browse…
+  folder chooser, Run executes the preview (changed files left out + reported), full preview list, Duplicate,
+  Undo delete, Import / Export (JSON, `blazer-sorter-rules` v1), journal prune after 90 days, min-age rules
+  fire on arrival when the file comes of age. Rule store line v3 (v1/v2 still read).
+- **Reviews (Opus, read-only) and fixes:** round 1: write grant on Open only for primary-storage files and
+  write-gated places (was: any root-daemon file); provider refuses the app's own data dirs by text aliases +
+  device/inode of every ancestor (`logic/OwnDataGuard.kt`); picker All/pattern/invert respect single-select
+  and MIME (the All hole predated today); rename double submit; Back re-opening a collapsed root. Round 2:
+  RegEx switch refuses a lossy conversion (a Delete rule's exclude could silently narrow), duplicate/nested
+  sources refused, per-source-volume trash, strict import, prune keeps runs on an unmounted volume, chooser
+  off the main thread, watcher stop during the seed walk.
+- **Phone-tested (hidden display, 18:05-18:42):** tap Open -> chooser (flg=0x3 on phone storage); icon tick;
+  Share sheet; New folder on an existing name keeps the dialog with the error; Back collapses + goes up;
+  provider as root: `system/build.prop` and a Termux file read, own data refused under `data/data`,
+  `data/user/0`, `data/user_de/0`, `data_mirror/data_ce/null/0`, `proc/1/root/...`; sorter: rule with
+  `cache/` exclude saved as v3, preview 3 files (cache file left out), one file changed after the preview ->
+  Run moved 2 and reported 1 left out, History -> Undo restored 2, Export wrote the JSON, rule deleted.
+  Not run: see `MISSING.md` §5 (two new entries).
+- **Tests:** rust workspace 437+ (fs-sort 68), rust-jni sorter 8/8, gradle `:app:testDevDebugUnitTest` 378
+  (1 skipped, 2 known ArchiveUiTest failures from the full disk), lint 0 errors.
+- **Installed 2026-12-16 18:41:51** as a `/data` update over the ROM copy: `0.2-system` vc 3700, md5
+  `5769e687e3e1f5323893410a81531e54`, 22,531,493 B, from `0238c01`; copy
+  `~/tmp_flash/blazer-files/blazer-0.2-system-0238c01-5769e687.apk`. Way back: `blazer-0.2-system-vc3700-2a5bb5b-1f51c82a.apk`
+  there (= the ROM build) with `BLAZER_SYSAPP_INSTALL_OK=1 adb install -r -t -d`; an older build drops v3
+  sorter rule lines on its next save. Next OTA: stage this build with versionCode > 3700.
+- Build note: gradle needs ~12 GB here (`MemoryMax=13G --max-workers=2`); 7-8 GB kills the daemon. The
+  cargo target dirs of the main tree were cleaned 12-16 (disk full) and rebuilt.
 
 ## 2026-12-16 — picked up again (Claude Code)
 

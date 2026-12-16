@@ -124,6 +124,11 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 ## 4. Known defects
 
+- [ ] Comrade test runs: 2 `ArchiveUiTest` + 2 rust-jni `archive_abi` tests fail while `/home` is over
+      98 % full (fs-archive's free-space floor); they pass on tmpfs. Not a code defect.
+- [ ] Own-data guard: a hard link to a secret file placed elsewhere is not detected. S
+- [ ] The picker's own write grant for OPEN_DOCUMENT results on root rows is unchanged (caller asked). review
+
 - [ ] Immich root row shares pane path `/` with Device root / Root: chevrons
       open together (`ui/PaneFragment.kt:587-589`). S
 - [ ] Case-only rename over SFTP fails on case-insensitive servers
@@ -155,6 +160,14 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 - [ ] Sorter: start after reboot with an active rule, 6 h catch-up, Copy rules
       on arrival, arrivals in subfolders.
 - [ ] Find shares with a typed password on a new place.
+- [ ] Round 1 (2026-12-16), not run on the phone: Open on Root / Termux / SFTP / SMB rows and on an
+      `.apk` (installer); Share of several files; "Open as archive" on an APK; scrollbar thumb drag on a
+      big folder; Select by pattern / Invert; picker single GET_CONTENT + All returns one file; a root-row
+      Open sends no write grant (unit-tested; provider refusal of own data IS phone-proven).
+- [ ] Round 2 (2026-12-16), not run on the phone: Advanced fields other than folder exclude (patterns,
+      RegEx switch refusal, size, max age, hidden, several sources, mirror); Duplicate / Undo delete;
+      Import (incl. refused rules); min-age wake-up on arrival; journal prune; two-source Delete rule with
+      an SD card (per-volume trash); folder chooser on a huge folder.
 - [ ] Archives: Extract to other pane, Compress (zip / tar.zst / password zip),
       password flows (`locked.zip`, `hidden.7z`), 7z and tar.gz browse.
 

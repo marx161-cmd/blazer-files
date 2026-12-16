@@ -315,3 +315,24 @@ fn pattern_lines_keep_their_spaces_and_blank_lines_are_errors() {
     assert!(cm.excludes_dir(" cache"));
     assert!(!cm.excludes_dir("cache"));
 }
+
+/// A temporary file an interrupted prune left behind goes at the next prune,
+/// even one with nothing to drop; a fresh one of another process stays.
+#[test]
+fn prune_removes_its_own_leftover_temp_files() {
+    let t = tempfile::tempdir().unwrap();
+    let journal = t.path().join("journal.jsonl");
+    std::fs::write(&journal, start_line(allocate_run_id(&journal), &["/d".into()]) + "\n").unwrap();
+    let old = t.path().join(".journal.jsonl.prune-4242");
+    let mine = t.path().join(format!(".journal.jsonl.prune-{}", std::process::id()));
+    let fresh_other = t.path().join(".journal.jsonl.prune-4343");
+    let unrelated = t.path().join(".other.jsonl.prune-4242");
+    for f in [&old, &mine, &fresh_other, &unrelated] {
+        std::fs::write(f, b"partial").unwrap();
+    }
+    let f = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+    f.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+    assert_eq!(prune_journal(&journal, SystemTime::now(), JOURNAL_MAX_AGE).unwrap(), 0);
+    assert!(!old.exists() && !mine.exists());
+    assert!(fresh_other.exists() && unrelated.exists());
+}

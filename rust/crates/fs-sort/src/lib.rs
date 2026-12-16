@@ -1807,6 +1807,7 @@ pub fn prune_journal(journal: &Path, now: SystemTime, max_age: Duration) -> Resu
     use std::os::unix::fs::MetadataExt;
     let lock = journal_lock(journal);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    remove_prune_leftovers(journal);
     let text = match std::fs::read_to_string(journal) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -1892,6 +1893,33 @@ pub fn prune_journal(journal: &Path, now: SystemTime, max_age: Duration) -> Resu
         return Err(FsError::from_io(&e, None));
     }
     Ok(drop.len())
+}
+
+/// Temporary files an interrupted prune left next to the journal
+/// (`.<journal name>.prune-<pid>`): ours (this process holds the journal
+/// lock, so none of ours is in use) and any older than a minute (another
+/// process's prune finishes in far less).
+fn remove_prune_leftovers(journal: &Path) {
+    let dir = journal.parent().unwrap_or(Path::new("."));
+    let Some(name) = journal.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+    let prefix = format!(".{name}.prune-");
+    let own = format!("{prefix}{}", std::process::id());
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let fname = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = fname.strip_prefix(&prefix) else { continue };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(m) = e.metadata() else { continue };
+        if !m.is_file() {
+            continue;
+        }
+        let stale = m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(60));
+        if fname == own || stale {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// True only when a run's trash folder (`<volume>/.blazer-trash/<run id>`) is

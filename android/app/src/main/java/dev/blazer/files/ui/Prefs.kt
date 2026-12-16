@@ -65,6 +65,14 @@ class Prefs private constructor(context: Context) {
         get() = sp.getString("recent_locations", "") ?: ""
         set(value) = sp.edit().putString("recent_locations", value).apply()
 
+    /**
+     * Folders with their own sort order ([dev.blazer.files.logic.FolderSorts]):
+     * `kind:place:base64 path|key|reverse` per line, newest first, at most 200.
+     */
+    var folderSorts: String
+        get() = sp.getString("folder_sorts", "") ?: ""
+        set(value) = sp.edit().putString("folder_sorts", value).apply()
+
     val rowHeightDp: Int get() = ROW_HEIGHTS[rowHeight]
     val iconDp: Int get() = ICON_SIZES[rowHeight]
     val nameSp: Float get() = NAME_SIZES[textSize]

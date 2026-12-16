@@ -39,6 +39,7 @@ import dev.blazer.files.logic.Answers
 import dev.blazer.files.logic.ArchiveFormats
 import dev.blazer.files.logic.EntryNames
 import dev.blazer.files.logic.FileClipboard
+import dev.blazer.files.logic.FolderSorts
 import dev.blazer.files.logic.GlassPalette
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.ImmichRules
@@ -1514,31 +1515,86 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     private var lastPattern = ""
 
+    /**
+     * Sort: the pane default (both panes), or — with "Remember for this
+     * folder" — an order of the current folder's own (FolderSorts); "Clear"
+     * drops it.  The picker has only the default (no per-folder actions).
+     */
     private fun showSortDialog() {
+        val pane = activeFragment()
         val keys = arrayOf(
             getString(R.string.sort_name),
             getString(R.string.sort_size),
             getString(R.string.sort_date),
             getString(R.string.sort_type),
         )
-        AlertDialog.Builder(this)
+        val canRemember = !isPicker() && pane.currentFolderCanRemember()
+        val own = if (canRemember) pane.currentFolderOrder() else null
+        val current = own ?: FolderSorts.Order(prefs.sortKey, prefs.sortReverse)
+        lateinit var dialog: AlertDialog
+        val remember = CheckBox(this).apply {
+            text = getString(R.string.sort_remember_folder, pane.currentFolderTitle())
+            isChecked = own != null
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), 0)
+        }
+        if (own != null) {
+            box.addView(TextView(this).apply {
+                text = getString(
+                    R.string.sort_folder_own,
+                    keys[own.key] + if (own.reverse) " ↓" else " ↑",
+                )
+                textSize = 12f
+                setTextColor(themeColor(R.attr.blazerIcon))
+            })
+        }
+        if (canRemember) box.addView(remember)
+        if (own != null) {
+            box.addView(TextView(this).apply {
+                text = getString(R.string.sort_folder_clear)
+                textSize = 14f
+                setTextColor(themeColor(R.attr.blazerIcon))
+                setPadding(0, dp(8), 0, dp(8))
+                setOnClickListener {
+                    pane.setCurrentFolderOrder(null)
+                    paneA.resortAll()
+                    paneB.resortAll()
+                    dialog.dismiss()
+                }
+            })
+        }
+        fun apply(order: FolderSorts.Order) {
+            if (canRemember && remember.isChecked) {
+                pane.setCurrentFolderOrder(order)
+                paneA.resortAll()
+                paneB.resortAll()
+                return
+            }
+            // Unticked: this folder follows the default again.
+            if (own != null) pane.setCurrentFolderOrder(null)
+            prefs.sortKey = order.key
+            prefs.sortReverse = order.reverse
+            paneA.setSort(prefs.sortKey, prefs.sortReverse)
+            paneB.setSort(prefs.sortKey, prefs.sortReverse)
+        }
+        val builder = AlertDialog.Builder(this)
             .setTitle(R.string.sort_title)
-            .setSingleChoiceItems(keys, prefs.sortKey) { dialog, which ->
-                prefs.sortKey = which
-                paneA.setSort(prefs.sortKey, prefs.sortReverse)
-                paneB.setSort(prefs.sortKey, prefs.sortReverse)
-                dialog.dismiss()
+            .setSingleChoiceItems(keys, current.key) { d, which ->
+                apply(FolderSorts.Order(which, current.reverse))
+                d.dismiss()
             }
             .setPositiveButton(R.string.sort_reverse) { _, _ ->
-                prefs.sortReverse = !prefs.sortReverse
-                paneA.setSort(prefs.sortKey, prefs.sortReverse)
-                paneB.setSort(prefs.sortKey, prefs.sortReverse)
+                apply(FolderSorts.Order(current.key, !current.reverse))
             }
             .setNeutralButton(R.string.sort_show_hidden) { _, _ ->
                 onHiddenToggled(activeFragment())
             }
             .setNegativeButton(R.string.action_cancel, null)
-            .show()
+        if (box.childCount > 0) builder.setView(box)
+        dialog = builder.create()
+        dialog.show()
     }
 
     private fun showDisplayDialog() {

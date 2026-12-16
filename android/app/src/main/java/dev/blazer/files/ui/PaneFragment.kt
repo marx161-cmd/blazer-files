@@ -27,6 +27,7 @@ import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.host.HostSource
 import dev.blazer.files.logic.ArchiveFormats
 import dev.blazer.files.logic.BackRules
+import dev.blazer.files.logic.FolderSorts
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.JobSources
@@ -930,8 +931,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         val tree = node.hostTree
         val kind = node.kind
         val appContext = requireContext().applicationContext
-        val sortKey = prefs.sortKey
-        val reverse = prefs.sortReverse
+        // The folder's own order when it has one, else the pane default.
+        val folderOrder = orderFor(path, kind)
+        val sortKey = folderOrder.key
+        val reverse = folderOrder.reverse
         val hidden = prefs.showHidden
         // An archive is read through the backend of the folder it sits in, so
         // it uses that folder's pool and setup (root daemon, place session).
@@ -2124,18 +2127,23 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     private fun restartSort() {
         val snapshot = dirs.values.toList()
+        // Each folder's order is read here, on the main thread (prefs), and
+        // carried to the IO thread with it.
+        val orders = snapshot.associateWith { orderFor(it.path, it.kind) }
+        val hidden = prefs.showHidden
         Core.io {
             val stale = ArrayList<DirNode>()
             for (node in snapshot) {
                 if (node.hostTree >= 0) continue
                 val id = node.listingId
                 if (id <= 0) continue
+                val wanted = orders[node] ?: continue
                 val order = NativeBridge.nativeResort(
                     Core.ctx,
                     id,
-                    prefs.sortKey,
-                    prefs.sortReverse,
-                    prefs.showHidden,
+                    wanted.key,
+                    wanted.reverse,
+                    hidden,
                 )
                 if (order == null) {
                     // The native listing cache evicted this one; re-list it
@@ -2164,6 +2172,58 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 rebuildRows()
             }
         }
+    }
+
+    /**
+     * Sort per folder: the stored per-folder orders, decoded once per change
+     * of the stored text ([FolderSorts], validated line by line).
+     */
+    private fun folderSortList(): List<FolderSorts.Entry> {
+        val text = prefs.folderSorts
+        if (text != folderSortsText) {
+            folderSortsCache = runCatching { FolderSorts.decode(text) }.getOrDefault(emptyList())
+            folderSortsText = text
+        }
+        return folderSortsCache
+    }
+
+    private var folderSortsText: String? = null
+    private var folderSortsCache: List<FolderSorts.Entry> = emptyList()
+
+    /** [path] read with [kind] as a stored folder key, or null (archive, SAF tree, no place). */
+    private fun savedAt(path: PathBytes, kind: Int): SavedLocation? {
+        val place = if (kind == Core.KIND_NET) placeFor(path) else null
+        if (!SavedLocations.canSave(kind, place?.id, false, hostTreeOf(path) >= 0)) return null
+        return SavedLocation.of(kind, place?.id, path)
+    }
+
+    private fun defaultOrder(): FolderSorts.Order = FolderSorts.Order(prefs.sortKey, prefs.sortReverse)
+
+    /** The order [path] is listed in: its own when it has one, else the pane default. */
+    private fun orderFor(path: PathBytes, kind: Int): FolderSorts.Order =
+        FolderSorts.effective(folderSortList(), savedAt(path, kind), defaultOrder())
+
+    /** The current folder's own order, or null when it follows the default. */
+    fun currentFolderOrder(): FolderSorts.Order? =
+        currentSaved()?.let { FolderSorts.find(folderSortList(), it) }
+
+    /** True when the current folder can keep an order of its own. */
+    fun currentFolderCanRemember(): Boolean = currentSaved() != null
+
+    /**
+     * Stores [order] as the current folder's own order (null = clear it, the
+     * folder follows the default again).  The caller re-sorts both panes.
+     */
+    fun setCurrentFolderOrder(order: FolderSorts.Order?) {
+        val loc = currentSaved() ?: return
+        val now = folderSortList()
+        val next = if (order == null) FolderSorts.clear(now, loc) else FolderSorts.set(now, loc, order)
+        prefs.folderSorts = FolderSorts.encode(next)
+    }
+
+    /** Re-sort every listed folder (a per-folder order changed). */
+    fun resortAll() {
+        if (ready()) restartSort()
     }
 
     // ------------------------------------------------------------------

@@ -95,6 +95,9 @@
     <string name="sort_reverse">Reversed</string>
     <string name="sort_show_hidden">Show hidden files</string>
     <string name="sort_title">Sort</string>
+    <string name="sort_remember_folder">Remember for “%1$s”</string>
+    <string name="sort_folder_own">This folder has its own order: %1$s</string>
+    <string name="sort_folder_clear">Clear this folder\'s order</string>
 
     <!-- transfer -->
     <string name="transfer_copying">Copying</string>

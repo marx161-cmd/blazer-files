@@ -166,6 +166,9 @@ pub fn run(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> 
 pub const PREVIEW_TTL: Duration = Duration::from_secs(30 * 60);
 /// At most this many previews are kept (the oldest goes first).
 const PREVIEWS_KEPT: usize = 16;
+/// ...and at most this many planned items in all of them (a preview of a huge
+/// tree holds every item); the newest preview is always kept.
+pub const PREVIEW_ITEMS_KEPT: usize = 100_000;
 /// How many stale paths a run-of-a-preview answer names.
 const STALE_NAMED: usize = 50;
 
@@ -184,6 +187,17 @@ fn previews() -> &'static Mutex<HashMap<u64, Preview>> {
 }
 
 static NEXT_PREVIEW: AtomicU64 = AtomicU64::new(1);
+
+/// Drops the oldest previews until one more (of `new_items` items) fits in
+/// `max_count` previews and `max_items` items in all; the new one always fits.
+fn make_room(map: &mut HashMap<u64, Preview>, new_items: usize, max_count: usize, max_items: usize) {
+    while map.len() >= max_count
+        || (!map.is_empty() && map.values().map(|pv| pv.plan.items.len()).sum::<usize>() + new_items > max_items)
+    {
+        let Some(oldest) = map.iter().min_by_key(|(_, pv)| pv.made).map(|(k, _)| *k) else { break };
+        map.remove(&oldest);
+    }
+}
 
 /// The JSON of a plan: counts, every item `{src,dst,size,outcome}` (or the
 /// first `cap`), outcome `move`/`copy`/`trash`, `replace` or `skip`.
@@ -248,10 +262,7 @@ pub fn preview_json(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&P
     let id = NEXT_PREVIEW.fetch_add(1, Ordering::SeqCst);
     let mut map = previews().lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, pv| pv.made.elapsed() < PREVIEW_TTL);
-    while map.len() >= PREVIEWS_KEPT {
-        let Some(oldest) = map.iter().min_by_key(|(_, pv)| pv.made).map(|(k, _)| *k) else { break };
-        map.remove(&oldest);
-    }
+    make_room(&mut map, p.items.len(), PREVIEWS_KEPT, PREVIEW_ITEMS_KEPT);
     map.insert(id, Preview { rule: rule.clone(), plan: p, trash_roots, made: Instant::now() });
     v["plan_id"] = json!(id);
     Ok(v)
@@ -373,4 +384,51 @@ pub fn undo_json(ctx: &Ctx, journal: &Path, run_id: u64) -> Result<Value, FsErro
         "lost_overwrites": r.lost_overwrites,
         "unparsable": r.unparsable,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preview(items: usize, age_ms: u64) -> Preview {
+        let item = fs_sort::PlanItem {
+            src: "/s".into(),
+            dst: "/d".into(),
+            size: 0,
+            mtime_ns: None,
+            key: None,
+            conflict: ConflictOutcome::Proceed(PathBuf::from("/d")),
+        };
+        Preview {
+            rule: parse_rule(br#"{"id":1,"name":"r","sources":[{"path":"/x"}],"action":"Delete"}"#).unwrap(),
+            plan: fs_sort::Plan { items: vec![item; items], ..Default::default() },
+            trash_roots: None,
+            made: Instant::now() - Duration::from_millis(age_ms),
+        }
+    }
+
+    /// Kept previews are capped by count AND by their items in all, oldest
+    /// first; a preview bigger than the cap alone is still kept.
+    #[test]
+    fn kept_previews_are_capped_by_total_items() {
+        let mut map = HashMap::new();
+        map.insert(1, preview(40, 300));
+        map.insert(2, preview(40, 200));
+        map.insert(3, preview(10, 100));
+        make_room(&mut map, 30, 16, 100);
+        let mut left: Vec<u64> = map.keys().copied().collect();
+        left.sort();
+        assert_eq!(left, vec![2, 3], "40 + 10 + 30 fits once the oldest went");
+        make_room(&mut map, 500, 16, 100);
+        assert!(map.is_empty(), "a huge new preview evicts all others");
+        map.insert(4, preview(500, 50));
+        make_room(&mut map, 1, 16, 100);
+        assert!(map.is_empty());
+        for i in 0..3 {
+            map.insert(10 + i, preview(1, 100 - i));
+        }
+        make_room(&mut map, 1, 3, 1000);
+        assert_eq!(map.len(), 2, "count cap still applies");
+        assert!(!map.contains_key(&10));
+    }
 }

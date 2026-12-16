@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use fs_types::{BPath, FileKind, FsError, FsErrorKind, Stat, TimeSpec};
+use fs_types::{BPath, ErrorDetail, FileKind, FsError, FsErrorKind, Stat, TimeSpec};
 
 use crate::cancel::OpCtx;
 use crate::traits::{
@@ -438,17 +438,23 @@ fn copy_file(
     // appended) means the copy is short: it is removed unpublished and the
     // source stays.  A source that vanished leaves this copy the only one:
     // it is published.
+    //
+    // Only a stat that SUCCEEDS and shows a difference counts as a change.
+    // A stat error is not a change: a transient one (a network blip) is
+    // retried a few times ([`stat_source`]); if it still fails, the temp is
+    // removed and that error is returned as it is (nothing was published,
+    // the source is untouched).
     if let Some(base) = guard {
-        match src.stat(sp, false, cx) {
-            Ok(now) if !source_changed(base, &now) => {}
-            Err(e) if e.is_not_found() => {}
-            Err(e) if e.is_interrupted() => {
-                remove_partial(dst, &write_to);
-                return Err(e);
-            }
-            Ok(_) | Err(_) => {
+        match stat_source(src, sp, cx) {
+            Ok(now) if source_changed(base, &now) => {
                 remove_partial(dst, &write_to);
                 return Err(source_changed_error(sp, dp));
+            }
+            Ok(_) => {}
+            Err(e) if e.is_not_found() => {}
+            Err(e) => {
+                remove_partial(dst, &write_to);
+                return Err(e);
             }
         }
     }
@@ -675,7 +681,11 @@ pub struct MoveStats {
 /// S1: a file's copy is published only if the source still has the size,
 /// mtime and key it had when the move began, and the source is checked once
 /// more before it is deleted; see [`is_source_changed`] for the error when
-/// it changed (the source is always kept).
+/// it changed before the publish and [`is_copied_source_kept`] for one after
+/// it (the source is always kept).  Only a successful stat that shows a
+/// difference counts as a change; a stat error is retried when transient
+/// and otherwise returned as it is (before the publish) or reported as
+/// "copied, source not deleted" (after it).
 pub fn move_node(
     src: &dyn Backend,
     sp: &BPath,
@@ -727,11 +737,23 @@ pub fn move_node(
         // source stays, and nothing is published.
         let mut base = s.clone();
         let mut attempt = 0;
+        // Progress across the one re-copy: only bytes past the most any
+        // attempt reached are reported, so the job's total never counts the
+        // file twice.
+        let mut reported = 0u64;
         let copy = loop {
-            match copy_file(src, sp, dst, dp, &base, &move_opts, cx, prog, Some(&base)) {
+            let mut this_attempt = 0u64;
+            let mut once = |d: u64| {
+                this_attempt = this_attempt.saturating_add(d);
+                if this_attempt > reported {
+                    prog(this_attempt - reported);
+                    reported = this_attempt;
+                }
+            };
+            match copy_file(src, sp, dst, dp, &base, &move_opts, cx, &mut once, Some(&base)) {
                 Err(e) if is_source_changed(&e) && attempt == 0 => {
                     attempt += 1;
-                    base = src.stat(sp, false, cx)?;
+                    base = stat_source(src, sp, cx)?;
                     if base.kind != FileKind::File {
                         return Err(e);
                     }
@@ -739,18 +761,23 @@ pub fn move_node(
                 r => break r?,
             }
         };
-        match src.stat(sp, false, cx) {
+        // The copy is published.  From here on it is complete: whatever
+        // happens, it is never removed, and the source is deleted only after
+        // a SUCCESSFUL stat shows it unchanged.
+        match stat_source(src, sp, cx) {
             Ok(now) if !source_changed(&base, &now) => {}
             Err(e) if e.is_not_found() => return Ok(MoveStats { copy, renamed: false }),
             Err(e) if e.is_interrupted() => return Err(e),
-            // Changed between the publish and this check (or cannot be
-            // checked): the published copy is the complete file as it was
-            // copied, the source keeps what came after.  Keep both.
-            Ok(_) | Err(_) => {
-                return Err(source_changed_error(sp, dp).message(
-                    "the source changed during the move (still being written?); both the source and the copy were kept",
-                ))
+            // Changed between the publish and this check: the published copy
+            // is the complete file as it was copied, the source keeps what
+            // came after.  Keep both.
+            Ok(_) => {
+                return Err(source_changed_error(sp, dp)
+                    .message(SOURCE_CHANGED_AFTER_PUBLISH)
+                    .detail(ErrorDetail::CopiedSourceKept))
             }
+            // Cannot be checked: the source is not deleted on a guess.
+            Err(e) => return Err(copied_source_kept(sp, dp, &e)),
         }
         copy
     } else {
@@ -767,11 +794,13 @@ pub fn move_node(
         Err(e) => {
             // Undo only when the target was new (no replace): then removing it
             // loses nothing.  After a replace the old target is gone and the
-            // new copy must stay (D3).
+            // new copy must stay (D3): it is reported as copied with the
+            // source kept, so a retry never copies it again.
             if !target_existed {
                 let _ = dst.remove(dp, false, cx);
+                return Err(e);
             }
-            Err(e)
+            Err(copied_source_kept(sp, dp, &e))
         }
     }
 }
@@ -780,6 +809,56 @@ pub fn move_node(
 /// it was copied (S1).
 pub const SOURCE_CHANGED: &str =
     "the source changed during the move (still being written?); it was kept and nothing was written at the destination";
+
+/// The message when the source changed after the copy was published (S1):
+/// both are kept ([`ErrorDetail::CopiedSourceKept`]).
+pub const SOURCE_CHANGED_AFTER_PUBLISH: &str =
+    "the source changed during the move (still being written?); both the source and the copy were kept";
+
+/// The prefix of the message when a move's copy is complete but its source
+/// could not be checked or deleted ([`ErrorDetail::CopiedSourceKept`]).
+pub const COPIED_SOURCE_KEPT: &str = "copied, source not deleted";
+
+/// How often, and after which pauses, a stat of a move's source is retried
+/// on a transient error (S1).  About one second in all.
+const STAT_RETRY_BACKOFF: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(50),
+    std::time::Duration::from_millis(200),
+    std::time::Duration::from_millis(800),
+];
+
+/// Errors a stat of the source is retried on: a timeout, a dropped
+/// connection, and the raw errnos of a network blip (EAGAIN, ENETRESET,
+/// ECONNABORTED, ECONNRESET, ETIMEDOUT, EHOSTDOWN, EHOSTUNREACH).  Never
+/// `Interrupted`: in this engine that is the cancel signal (EINTR maps to it
+/// too).
+fn is_transient(e: &FsError) -> bool {
+    matches!(
+        e.kind,
+        FsErrorKind::Timeout
+            | FsErrorKind::Disconnected
+            | FsErrorKind::Io { errno: 11 | 102 | 103 | 104 | 110 | 112 | 113 }
+    )
+}
+
+/// A no-follow stat of a move's source, retried [`STAT_RETRY_BACKOFF`] on a
+/// transient error; a cancel during a pause ends it at once.
+fn stat_source(src: &dyn Backend, sp: &BPath, cx: &OpCtx<'_>) -> Result<Stat, FsError> {
+    let mut pauses = STAT_RETRY_BACKOFF.iter();
+    loop {
+        match src.stat(sp, false, cx) {
+            Err(e) if is_transient(&e) => {
+                let Some(pause) = pauses.next() else { return Err(e) };
+                let until = std::time::Instant::now() + *pause;
+                while std::time::Instant::now() < until {
+                    cx.check()?;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            r => return r,
+        }
+    }
+}
 
 /// True when `now` is not the file `before` described: size, mtime or file
 /// key (where both have one) differ, or it is no longer the same kind.
@@ -794,12 +873,29 @@ fn source_changed_error(sp: &BPath, dp: &BPath) -> FsError {
     FsError::at(FsErrorKind::Busy, Some(sp.clone()))
         .other(dp.clone())
         .message(SOURCE_CHANGED)
+        .detail(ErrorDetail::SourceChanged)
+}
+
+/// The copy at `dp` is complete; the source was kept because of `e`.
+fn copied_source_kept(sp: &BPath, dp: &BPath, e: &FsError) -> FsError {
+    FsError::at(e.kind.clone(), Some(sp.clone()))
+        .other(dp.clone())
+        .message(format!("{COPIED_SOURCE_KEPT}: {e}"))
+        .detail(ErrorDetail::CopiedSourceKept)
 }
 
 /// True for the error [`move_node`] returns when the source changed during
-/// the move (S1); the source is always kept.
+/// the move and nothing was published (S1); the source is always kept.
 pub fn is_source_changed(e: &FsError) -> bool {
-    matches!(e.kind, FsErrorKind::Busy) && e.message.starts_with("the source changed during the move")
+    e.detail == ErrorDetail::SourceChanged
+}
+
+/// True for the error [`move_node`] returns when the copy is complete and
+/// published but the source was kept (changed after the publish, could not
+/// be checked, could not be deleted after a replace).  The item is not done;
+/// a retry must never copy it again.
+pub fn is_copied_source_kept(e: &FsError) -> bool {
+    e.detail == ErrorDetail::CopiedSourceKept
 }
 
 #[cfg(test)]

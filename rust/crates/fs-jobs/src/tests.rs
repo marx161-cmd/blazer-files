@@ -12,7 +12,7 @@ use fs_backend::{
 };
 use fs_local::LocalBackend;
 use fs_types::wire::*;
-use fs_types::{BPath, Caps, FsError, FsInfo, Location, QuestionRecord, RootSpec, Stat};
+use fs_types::{BPath, Caps, FsError, FsErrorKind, FsInfo, Location, QuestionRecord, RootSpec, Stat};
 
 use crate::{Answer, JobEngine, JobId, JobSpec};
 
@@ -188,8 +188,16 @@ struct TestBackend {
     append_on_eof: Arc<std::sync::Mutex<Option<(BPath, usize)>>>,
     /// Runs after every successful `rename` (M2/S1 race hooks).
     after_rename: std::sync::Mutex<Option<Box<dyn Fn(&BPath, &BPath) + Send + Sync>>>,
+    /// `stat` of `.0`: the next `.1` calls succeed, the `.2` after them fail
+    /// with `.3` (S1 stat errors).
+    stat_fail: StatFail,
+    /// When a read of `.0` reaches EOF, `stat_fail` is armed with `.1`
+    /// failures of kind `.2` (a stat error right before the publish).
+    stat_fail_on_eof: Arc<std::sync::Mutex<Option<(BPath, usize, FsErrorKind)>>>,
     log: Arc<std::sync::Mutex<Vec<String>>>,
 }
+
+type StatFail = Arc<std::sync::Mutex<Option<(BPath, usize, usize, FsErrorKind)>>>;
 
 impl TestBackend {
     fn new(read_delay: Option<Duration>, fail_after: Option<usize>) -> Self {
@@ -205,6 +213,8 @@ impl TestBackend {
             slow_stat: std::sync::Mutex::new(Vec::new()),
             append_on_eof: Arc::new(std::sync::Mutex::new(None)),
             after_rename: std::sync::Mutex::new(None),
+            stat_fail: Arc::new(std::sync::Mutex::new(None)),
+            stat_fail_on_eof: Arc::new(std::sync::Mutex::new(None)),
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -231,6 +241,19 @@ impl Backend for TestBackend {
                     cx.check()?;
                 }
                 std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        {
+            let mut script = self.stat_fail.lock().unwrap();
+            if let Some((path, pass, fail, kind)) = script.as_mut() {
+                if path == p {
+                    if *pass > 0 {
+                        *pass -= 1;
+                    } else if *fail > 0 {
+                        *fail -= 1;
+                        return Err(FsError::at(kind.clone(), Some(p.clone())));
+                    }
+                }
             }
         }
         let mut st = self.inner.stat(p, follow, cx)?;
@@ -291,6 +314,8 @@ impl Backend for TestBackend {
             read: 0,
             path: p.clone(),
             append_on_eof: Arc::clone(&self.append_on_eof),
+            stat_fail: Arc::clone(&self.stat_fail),
+            stat_fail_on_eof: Arc::clone(&self.stat_fail_on_eof),
         }))
     }
     fn open_write(
@@ -392,6 +417,8 @@ struct TestRead {
     read: usize,
     path: BPath,
     append_on_eof: Arc<std::sync::Mutex<Option<(BPath, usize)>>>,
+    stat_fail: StatFail,
+    stat_fail_on_eof: Arc<std::sync::Mutex<Option<(BPath, usize, FsErrorKind)>>>,
 }
 
 impl Read for TestRead {
@@ -415,6 +442,13 @@ impl Read for TestRead {
                         .unwrap();
                     f.write_all(b"+MORE").unwrap();
                 }
+            }
+            let armed = {
+                let mut a = self.stat_fail_on_eof.lock().unwrap();
+                if a.as_ref().is_some_and(|(p, _, _)| *p == self.path) { a.take() } else { None }
+            };
+            if let Some((p, n, kind)) = armed {
+                *self.stat_fail.lock().unwrap() = Some((p, 0, n, kind));
             }
         }
         self.read += n;
@@ -1843,18 +1877,18 @@ mod outcomes {
         assert!(src.exists());
         assert!(!dst.join("m.txt").exists());
 
-        // Same after a Replace: the new copy must stay, and the record says both exist.
+        // Same after a Replace: the new copy must stay, and the record says
+        // it is a complete copy with the source kept (S1: no Retry question,
+        // a retry never copies it again).
         std::fs::write(dst.join("m.txt"), b"OLD").unwrap();
         let id2 = engine.submit(JobSpec::Move { sources: vec![faulty_source(&src)], target_dir: loc(&dst) });
         let (q1, rec1) = wait_parked(&engine, id2);
         assert_eq!(rec1.kind, Q_CONFLICT);
         answer_job(&engine, id2, q1, Answer::Replace { all: false });
-        let (q2, _) = wait_next_question(&engine, id2, Some(q1));
-        answer_job(&engine, id2, q2, Answer::Skip { all: false });
         assert_eq!(wait_finished(&engine, id2), STATE_DONE);
         let r2 = engine.item_report(id2).unwrap();
         let top2 = &r2.items[0];
-        assert!(matches!(top2.outcome, ItemOutcome::Failed { .. }));
+        assert!(matches!(top2.outcome, ItemOutcome::CopiedSourceKept { code, .. } if code == fs_types::FsErrorKind::AccessDenied.code()), "{top2:?}");
         assert_eq!(top2.resolution, Resolution::Existing);
         assert_eq!(top2.src_state, Presence::Present);
         assert_eq!(top2.dst_state, Presence::Present);

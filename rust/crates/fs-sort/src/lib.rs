@@ -1775,6 +1775,10 @@ fn execute_with(
                             RunOutcome::Done => "done",
                             RunOutcome::Skipped => "skipped",
                             RunOutcome::Failed => "failed",
+                            // Counted with the failed items in history; the
+                            // source is still there, the destination holds
+                            // the run's complete file.
+                            RunOutcome::CopiedSourceKept => OUTCOME_COPIED_SOURCE_KEPT,
                         }
                         .to_string(),
                         error: r.error,
@@ -1786,7 +1790,22 @@ fn execute_with(
                 // M1: the item did not complete — the file it would have
                 // replaced goes straight back to its name (never over
                 // anything), else it would sit in the trash until expiry.
-                if let (Some(k), false) = (kept, completed) {
+                // S1: a move whose copy was published but whose source was
+                // kept DID replace the name: the kept file is the replaced
+                // one (normal expiry), never "put back" over the run's file.
+                if let (Some(k), RunOutcome::CopiedSourceKept) = (&kept, r.outcome) {
+                    write_line(
+                        &writer2,
+                        &JournalLine::KeptBack {
+                            run_id,
+                            src: src.clone(),
+                            kept: k.path.clone(),
+                            dst: k.dst.clone(),
+                            state: KEPT_REPLACED.into(),
+                            why: None,
+                        },
+                    )?;
+                } else if let (Some(k), false) = (kept, completed) {
                     put_back(&writer2, run_id, &src, &k)?;
                 }
             }
@@ -1869,6 +1888,10 @@ impl Drop for ActiveKeep {
         active_keep().lock().unwrap_or_else(|e| e.into_inner()).remove(&(self.0.clone(), self.1));
     }
 }
+
+/// `Done.outcome` of a move whose copy is complete at `dst` while its source
+/// was kept (fs-backend S1): counted with the failed items.
+pub const OUTCOME_COPIED_SOURCE_KEPT: &str = "copied-source-kept";
 
 /// `KeptBack.state`: the kept file is back under its name.
 pub const KEPT_RESTORED: &str = "restored";

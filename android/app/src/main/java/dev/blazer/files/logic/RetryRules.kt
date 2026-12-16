@@ -29,6 +29,10 @@ import dev.blazer.files.wire.JobSnapshot
  *   the first run made.  A move also lists the source folders to remove
  *   afterwards IF they are empty then ([Outcome.Plan.prune], a plain rmdir,
  *   deepest first): a folder still holding an item the user skipped stays.
+ * - **A move copied, source kept** (outcome 5, fs-backend S1: the copy is
+ *   complete and published, the source could not be checked or deleted, or
+ *   changed after the publish): never retried — a retry would copy it again
+ *   or replace the finished copy; listed ([Outcome.Plan.copiedSourceKept]).
  * - Items skipped by the user's own answer (a conflict Skip, a copy into
  *   itself) are never retried and never deleted from the source; they are
  *   counted ([Outcome.Plan.yourSkips]).  Items that already were in place are
@@ -68,6 +72,7 @@ object RetryRules {
     const val SKIPPED = 2
     const val CANCELLED = 3
     const val NOT_STARTED = 4
+    const val COPIED_SOURCE_KEPT = 5
 
     const val WHY_USER = 1
     const val WHY_CONFLICT = 2
@@ -161,7 +166,9 @@ object RetryRules {
          * items no longer in the source; [yourSkips]: items the user skipped
          * on purpose (not retried); [prune]: a move's source folders (bridge
          * locations, deepest first) the core removes after the retry IF they
-         * are empty then; [loops]: folder loops, never retried.
+         * are empty then; [loops]: folder loops, never retried;
+         * [copiedSourceKept]: moves whose copy is complete while the source
+         * was kept, never retried.
          */
         class Plan(
             val retry: List<RetryItem>,
@@ -171,8 +178,10 @@ object RetryRules {
             val policy: Int,
             val prune: List<ByteArray> = emptyList(),
             val loops: List<String> = emptyList(),
+            val copiedSourceKept: List<String> = emptyList(),
         ) : Outcome() {
-            val isEmpty: Boolean get() = retry.isEmpty() && byHand.isEmpty() && gone.isEmpty() && loops.isEmpty()
+            val isEmpty: Boolean get() =
+                retry.isEmpty() && byHand.isEmpty() && gone.isEmpty() && loops.isEmpty() && copiedSourceKept.isEmpty()
         }
     }
 
@@ -234,6 +243,7 @@ object RetryRules {
         val byHand = ArrayList<String>()
         val gone = ArrayList<String>()
         val loops = ArrayList<String>()
+        val copiedKept = ArrayList<String>()
         // A move's source folders to rmdir afterwards, by path, with their location.
         val prune = LinkedHashMap<PathBytes, ByteArray>()
         var mayHoldFolder = false
@@ -251,6 +261,10 @@ object RetryRules {
                 NOT_STARTED -> {
                     retry.add(RetryItem(location, ByteArray(0), false, dir, label))
                     if (dir) mayHoldFolder = true
+                    continue
+                }
+                COPIED_SOURCE_KEPT -> {
+                    copiedKept.add(label)
                     continue
                 }
             }
@@ -295,6 +309,12 @@ object RetryRules {
                         if (c.why != WHY_ALREADY_THERE) yourSkips++
                         continue
                     }
+                    COPIED_SOURCE_KEPT -> {
+                        // Complete at its destination: never copied again,
+                        // and its source folder is never pruned (it is not empty).
+                        copiedKept.add(cLabel)
+                        continue
+                    }
                 }
                 if (isLoop(c)) {
                     loops.add(cLabel)
@@ -328,7 +348,7 @@ object RetryRules {
         } else {
             prune.entries.sortedByDescending { depthOf(it.key) }.map { it.value }
         }
-        return Outcome.Plan(retry, byHand, gone, yourSkips, policy, pruneList, loops)
+        return Outcome.Plan(retry, byHand, gone, yourSkips, policy, pruneList, loops, copiedKept)
     }
 
     /**

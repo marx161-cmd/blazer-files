@@ -433,6 +433,7 @@
     <!-- Round 4: exact retry, planned size -->
     <string name="retry_gone">no longer in the source: %1$s</string>
     <string name="retry_loop">not retried: %1$s (a folder loop)</string>
+    <string name="retry_copied_source_kept">copied, source not deleted: %1$s (the copy is complete; delete the source yourself once you have checked it)</string>
     <plurals name="retry_your_skips">
         <item quantity="one">%1$d item you skipped is not retried.</item>
         <item quantity="other">%1$d items you skipped are not retried.</item>

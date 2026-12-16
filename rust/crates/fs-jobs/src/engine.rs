@@ -1041,7 +1041,10 @@ impl Runner {
     ) -> ItemRecord {
         let mut rec = self.item(&f.sp, Some(&f.dp), Some(f.is_dir), outcome, f.resolution);
         rec.children_walked = f.is_dir && (f.walked || f.renamed);
-        if matches!(rec.outcome, ItemOutcome::Failed { .. } | ItemOutcome::Cancelled) {
+        if matches!(
+            rec.outcome,
+            ItemOutcome::Failed { .. } | ItemOutcome::Cancelled | ItemOutcome::CopiedSourceKept { .. }
+        ) {
             self.with_presence(rec, src, dst)
         } else {
             rec
@@ -1760,6 +1763,18 @@ impl Runner {
                     return Ok(ItemOutcome::Done);
                 }
                 Err(e) if e.is_interrupted() => return Err(e),
+                Err(e) if is_move && fs_backend::is_copied_source_kept(&e) => {
+                    // S1: the copy is complete and published, the source was
+                    // kept.  No Retry question: a retry would copy it again.
+                    // Counted as an error so the job offers "Retry these",
+                    // whose plan lists it as copied with the source kept.
+                    self.handle.error();
+                    self.handle.file_done();
+                    self.handle.add_warning(format!("{}: {e}", sp.display_lossy()));
+                    self.handle
+                        .record_change(ChangeKind::Created, target.clone(), None);
+                    return Ok(ItemOutcome::copied_source_kept(&e));
+                }
                 Err(e) => {
                     retries += 1;
                     let ans = self.ask_error(
@@ -2317,6 +2332,23 @@ impl Runner {
                         )?;
                     }
                     return Err(e);
+                }
+                Err(e) if item.op == RunOp::Move && fs_backend::is_copied_source_kept(&e) => {
+                    // S1: the run's file is complete at `target`, the source
+                    // stayed.  Recorded as such: never "both kept" by a guess.
+                    self.handle.error();
+                    self.handle.file_done();
+                    self.handle
+                        .record_change(ChangeKind::Created, target.clone(), None);
+                    emit(
+                        &sink,
+                        RunEvent::Done(RunItemResult {
+                            src: item.src.clone(),
+                            dst: Some(item.dst.with_path(target)),
+                            outcome: RunOutcome::CopiedSourceKept,
+                            error: Some(e.to_string()),
+                        }),
+                    )?;
                 }
                 Err(e) => {
                     self.handle.error();

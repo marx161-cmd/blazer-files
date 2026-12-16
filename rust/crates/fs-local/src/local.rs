@@ -374,6 +374,7 @@ impl Backend for LocalBackend {
                             path: Some(entry_path),
                             other: None,
                             message: e.to_string(),
+                            detail: fs_types::ErrorDetail::None,
                         },
                     );
                     de.stat.kind = FileKind::Unknown;

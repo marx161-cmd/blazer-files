@@ -163,7 +163,9 @@ fn s1_a_source_that_grew_during_the_copy_is_copied_again() {
     *a.append_on_eof.lock().unwrap() = Some((bp(&src), 1));
     let id = engine.submit(JobSpec::Move { sources: vec![on(1, &src)], target_dir: on(2, &out) });
     assert_eq!(wait_finished(&engine, id), STATE_DONE, "{:?}", engine.job_error(id));
-    assert_eq!(std::fs::read(out.join("a.bin")).unwrap(), with(data, b"+MORE"), "the whole file arrived");
+    assert_eq!(std::fs::read(out.join("a.bin")).unwrap(), with(data.clone(), b"+MORE"), "the whole file arrived");
+    let snap = engine.snapshot(id).unwrap();
+    assert_eq!(snap.bytes_done, data.len() as u64 + 5, "the re-copy is not counted twice");
     assert!(!src.exists(), "a complete copy, then the source goes");
     assert!(temps_in(&out).is_empty());
 }
@@ -227,9 +229,130 @@ fn s1_a_change_after_the_publish_keeps_both() {
     let id = engine.submit(JobSpec::Move { sources: vec![on(1, &src)], target_dir: on(2, &out) });
     let asked = skip_errors(&engine, id);
     wait_finished(&engine, id);
-    assert!(asked.iter().any(|m| m.contains("both the source and the copy were kept")), "{asked:?}");
+    assert!(asked.is_empty(), "no Retry question for a complete copy: {asked:?}");
+    let top = &engine.item_report(id).unwrap().items[0];
+    assert!(
+        matches!(&top.outcome, crate::ItemOutcome::CopiedSourceKept { message, .. } if message.contains("both the source and the copy were kept")),
+        "{top:?}"
+    );
+    assert_eq!(top.dst.as_ref().map(|d| d.to_bytes()), Some(bp(&out.join("late.bin")).to_bytes()));
+    assert_eq!(engine.snapshot(id).unwrap().errors, 1);
     assert_eq!(std::fs::read(out.join("late.bin")).unwrap(), data, "the copy is the file as it was copied");
     assert_eq!(std::fs::read(&src).unwrap(), with(data, b"+LATE"), "the source keeps what came after");
+}
+
+#[test]
+fn s1_a_stat_error_before_the_publish_is_that_error_not_a_change() {
+    let (t, a, _b, engine) = two_env();
+    let src = t.path().join("blip.bin");
+    let data = payload(300 * 1024);
+    std::fs::write(&src, &data).unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    // The re-check right after the copy fails once (not transient).
+    *a.stat_fail_on_eof.lock().unwrap() = Some((bp(&src), 1, FsErrorKind::AccessDenied));
+    let id = engine.submit(JobSpec::Move { sources: vec![on(1, &src)], target_dir: on(2, &out) });
+    let asked = skip_errors(&engine, id);
+    wait_finished(&engine, id);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("access-denied") && !asked[0].contains("source changed"), "{asked:?}");
+    assert_eq!(std::fs::read(&src).unwrap(), data, "source untouched");
+    assert!(!out.join("blip.bin").exists(), "nothing published");
+    assert!(temps_in(&out).is_empty(), "temp removed");
+}
+
+#[test]
+fn s1_a_transient_stat_error_before_the_publish_is_retried_and_counted_once() {
+    let (t, a, _b, engine) = two_env();
+    let src = t.path().join("blip.bin");
+    let data = payload(300 * 1024);
+    std::fs::write(&src, &data).unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    *a.stat_fail_on_eof.lock().unwrap() = Some((bp(&src), 2, FsErrorKind::Timeout));
+    let id = engine.submit(JobSpec::Move { sources: vec![on(1, &src)], target_dir: on(2, &out) });
+    assert_eq!(wait_finished(&engine, id), STATE_DONE, "{:?}", engine.job_error(id));
+    assert_eq!(std::fs::read(out.join("blip.bin")).unwrap(), data);
+    assert!(!src.exists());
+    let snap = engine.snapshot(id).unwrap();
+    assert_eq!(snap.bytes_done, data.len() as u64, "copied once");
+}
+
+#[test]
+fn s1_a_stat_error_after_the_publish_says_copied_and_keeps_both() {
+    let (t, a, b, engine) = two_env();
+    let src = t.path().join("smb.bin");
+    let data = payload(200 * 1024);
+    std::fs::write(&src, &data).unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let fail = Arc::clone(&a.stat_fail);
+    let srcb = bp(&src);
+    *b.after_rename.lock().unwrap() = Some(Box::new(move |_from, to| {
+        if to.file_name() == Some(&b"smb.bin"[..]) {
+            *fail.lock().unwrap() = Some((srcb.clone(), 0, usize::MAX, FsErrorKind::Timeout));
+        }
+    }));
+    let id = engine.submit(JobSpec::Move { sources: vec![on(1, &src)], target_dir: on(2, &out) });
+    let asked = skip_errors(&engine, id);
+    wait_finished(&engine, id);
+    assert!(asked.is_empty(), "{asked:?}");
+    let top = &engine.item_report(id).unwrap().items[0];
+    match &top.outcome {
+        crate::ItemOutcome::CopiedSourceKept { code, message } => {
+            assert_eq!(*code, FsErrorKind::Timeout.code());
+            assert!(message.contains("copied, source not deleted"), "{message}");
+        }
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(top.dst_state, crate::Presence::Present);
+    assert!(engine.warnings(id).iter().any(|w| w.contains("copied, source not deleted")));
+    assert_eq!(std::fs::read(out.join("smb.bin")).unwrap(), data, "copy kept");
+    assert_eq!(std::fs::read(&src).unwrap(), data, "source kept");
+    assert_eq!(engine.snapshot(id).unwrap().bytes_done, data.len() as u64);
+}
+
+#[test]
+fn s1_run_plan_copied_source_kept_is_its_own_outcome() {
+    use crate::{RunItem, RunOp, RunOutcome, RunSink, SortConflict, RunEvent};
+    let (t, a, b, engine) = two_env();
+    let src = t.path().join("cam2.jpg");
+    let data = payload(100 * 1024);
+    std::fs::write(&src, &data).unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let fail = Arc::clone(&a.stat_fail);
+    let srcb = bp(&src);
+    *b.after_rename.lock().unwrap() = Some(Box::new(move |_from, to| {
+        if to.file_name() == Some(&b"cam2.jpg"[..]) {
+            *fail.lock().unwrap() = Some((srcb.clone(), 0, usize::MAX, FsErrorKind::Disconnected));
+        }
+    }));
+    let done: Arc<std::sync::Mutex<Vec<(RunOutcome, Option<String>)>>> = Arc::default();
+    let d2 = Arc::clone(&done);
+    let sink = RunSink(Arc::new(move |ev| {
+        if let RunEvent::Done(r) = ev {
+            d2.lock().unwrap().push((r.outcome, r.error));
+        }
+        Ok(())
+    }));
+    let id = engine.submit(JobSpec::RunPlan {
+        items: vec![RunItem {
+            src: on(1, &src),
+            dst: on(2, &out.join("cam2.jpg")),
+            op: RunOp::Move,
+            expected: None,
+            conflict: SortConflict::Skip,
+        }],
+        sink: Some(sink),
+    });
+    wait_finished(&engine, id);
+    let done = done.lock().unwrap().clone();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].0, RunOutcome::CopiedSourceKept, "{done:?}");
+    assert!(done[0].1.as_deref().unwrap_or("").contains("copied, source not deleted"), "{done:?}");
+    assert_eq!(std::fs::read(&src).unwrap(), data);
+    assert_eq!(std::fs::read(out.join("cam2.jpg")).unwrap(), data);
 }
 
 #[test]

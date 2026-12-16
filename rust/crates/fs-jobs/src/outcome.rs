@@ -43,6 +43,11 @@ pub enum ItemOutcome {
     Cancelled,
     /// The job ended before this item was started.
     NotStarted,
+    /// S1: a move whose copy is complete and published at the recorded
+    /// destination, while its source was kept (changed after the publish,
+    /// could not be checked, or could not be deleted).  Not done; a retry
+    /// must never copy it again nor replace that destination.
+    CopiedSourceKept { code: i32, message: String },
 }
 
 impl ItemOutcome {
@@ -50,7 +55,12 @@ impl ItemOutcome {
         ItemOutcome::Failed { code: e.kind.code(), message: e.to_string() }
     }
 
-    /// Wire code: 0 done, 1 failed, 2 skipped, 3 cancelled, 4 not started.
+    pub fn copied_source_kept(e: &fs_types::FsError) -> Self {
+        ItemOutcome::CopiedSourceKept { code: e.kind.code(), message: e.to_string() }
+    }
+
+    /// Wire code: 0 done, 1 failed, 2 skipped, 3 cancelled, 4 not started,
+    /// 5 copied with the source kept.
     pub fn code(&self) -> u8 {
         match self {
             ItemOutcome::Done => 0,
@@ -58,6 +68,7 @@ impl ItemOutcome {
             ItemOutcome::Skipped(_) => 2,
             ItemOutcome::Cancelled => 3,
             ItemOutcome::NotStarted => 4,
+            ItemOutcome::CopiedSourceKept { .. } => 5,
         }
     }
 }

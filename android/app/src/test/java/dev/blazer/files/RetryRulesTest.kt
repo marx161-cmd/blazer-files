@@ -253,6 +253,24 @@ class RetryRulesTest {
         }
     }
 
+    @Test fun a_move_copied_with_its_source_kept_is_never_retried_nor_overwritten() {
+        // S1: the copy is complete (even one the user had said Replace for);
+        // the source could not be checked.  No retry item, listed instead.
+        val s = spec(true, "/s/big.iso" to false, "/s/dir" to true)
+        val r = report(
+            listOf(
+                item(0, "/s/big.iso", "/dst/big.iso", RetryRules.COPIED_SOURCE_KEPT, res = RetryRules.RES_EXISTING, srcState = 2, dstState = 2),
+                item(1, "/s/dir", "/dst/dir", RetryRules.DONE, dir = true, complete = false, walked = true, unfinished = 1, srcState = 2, dstState = 2),
+            ),
+            listOf(item(1, "/s/dir/a.mkv", "/dst/dir/a.mkv", RetryRules.COPIED_SOURCE_KEPT, topLevel = false, srcState = 2, dstState = 2)),
+        )
+        val p = plan(s, r)
+        assertTrue(p.retry.isEmpty())
+        assertTrue("a source folder still holding the kept source is never pruned", p.prune.isEmpty())
+        assertEquals(listOf("big.iso", "dir/a.mkv"), p.copiedSourceKept)
+        assertFalse(p.isEmpty)
+    }
+
     @Test fun a_file_at_the_destination_is_never_replaced_silently_just_because_it_is_there() {
         // The move copied, then could not delete the source: a NEW copy sits at
         // the destination.  The retry asks about it (no pre-answered Replace).

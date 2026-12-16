@@ -60,6 +60,11 @@ pub enum RunOutcome {
     Done,
     Skipped,
     Failed,
+    /// S1: a move's copy is complete and published at `dst`, but the source
+    /// was kept (it changed after the publish, it could not be checked, or
+    /// its delete failed after a replace).  Not done: the source still
+    /// exists; the destination is the run's file.
+    CopiedSourceKept,
 }
 
 #[derive(Clone, Debug)]

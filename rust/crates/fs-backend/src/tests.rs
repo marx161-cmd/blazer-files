@@ -397,6 +397,7 @@ fn d3_failed_source_unlink_keeps_the_new_target_after_replace() {
         .move_(b"/x", b"/x", &CopyOpts { replace: true, ..Default::default() })
         .unwrap_err();
     assert_eq!(e.kind, FsErrorKind::AccessDenied);
+    assert!(is_copied_source_kept(&e), "the copy is complete: never copied again on a retry");
     assert!(f.src.exists(b"/x"), "source must survive");
     assert_eq!(
         f.dst.content(b"/x").unwrap(),
@@ -540,4 +541,92 @@ fn write_at_default_is_unsupported_on_a_backend_without_it() {
         .unwrap();
     let e = w.write_at(0, b"x").unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+}
+
+// ---------------------------------------------------------------------------
+// S1 (review 5): a stat ERROR is not a change
+
+fn move_counting(f: &Fixture, from: &[u8], to: &[u8]) -> (Result<MoveStats, fs_types::FsError>, u64) {
+    let cx = OpCtx::new(&f.token);
+    let mut bytes = 0u64;
+    let r = move_node(
+        f.src.as_ref(),
+        &path(from),
+        f.dst.as_ref(),
+        &path(to),
+        &CopyOpts::default(),
+        &cx,
+        &mut |d| bytes += d,
+    );
+    (r, bytes)
+}
+
+#[test]
+fn s1_unchanged_file_on_a_backend_without_file_keys_moves() {
+    let f = Fixture::new();
+    f.src.file(b"/k.bin", b"steady content");
+    f.src.no_keys.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (r, bytes) = move_counting(&f, b"/k.bin", b"/k.bin");
+    r.unwrap();
+    assert_eq!(bytes, 14);
+    assert!(!f.src.exists(b"/k.bin"));
+    assert_eq!(f.dst.content(b"/k.bin").unwrap(), b"steady content");
+}
+
+#[test]
+fn s1_a_transient_stat_error_before_the_publish_is_retried_not_a_recopy() {
+    let f = Fixture::new();
+    let data = vec![7u8; 3 * 1024 * 1024 + 5];
+    f.src.file(b"/big.bin", &data);
+    // Call 1 = the move's own stat; call 2 = the re-check before the
+    // publish: one timeout, then it answers.
+    *f.src.stat_fail.lock().unwrap() = Some((path(b"/big.bin"), 1, 1, FsErrorKind::Timeout));
+    let (r, bytes) = move_counting(&f, b"/big.bin", b"/big.bin");
+    r.unwrap();
+    assert_eq!(bytes, data.len() as u64, "copied once, counted once");
+    assert!(!f.src.exists(b"/big.bin"));
+    assert_eq!(f.dst.content(b"/big.bin").unwrap(), data);
+    assert!(f.dst.temp_leftovers().is_empty());
+}
+
+#[test]
+fn s1_a_stat_error_before_the_publish_is_returned_as_it_is() {
+    let f = Fixture::new();
+    f.src.file(b"/x.bin", b"payload");
+    // Not transient: never retried, never called a change.
+    *f.src.stat_fail.lock().unwrap() = Some((path(b"/x.bin"), 1, 1, FsErrorKind::AccessDenied));
+    let (r, _) = move_counting(&f, b"/x.bin", b"/x.bin");
+    let e = r.unwrap_err();
+    assert_eq!(e.kind, FsErrorKind::AccessDenied, "{e}");
+    assert!(!is_source_changed(&e) && !is_copied_source_kept(&e));
+    assert_eq!(f.src.content(b"/x.bin").unwrap(), b"payload", "source untouched");
+    assert!(!f.dst.exists(b"/x.bin"), "nothing published");
+    assert!(f.dst.temp_leftovers().is_empty(), "temp removed");
+}
+
+#[test]
+fn s1_a_stat_error_after_the_publish_keeps_both_and_says_copied() {
+    let f = Fixture::new();
+    f.src.file(b"/y.bin", b"complete copy");
+    // Call 1 = the move's stat, 2 = the pre-publish check; then every stat
+    // times out (the retries too).
+    *f.src.stat_fail.lock().unwrap() = Some((path(b"/y.bin"), 2, usize::MAX, FsErrorKind::Timeout));
+    let (r, _) = move_counting(&f, b"/y.bin", b"/y.bin");
+    let e = r.unwrap_err();
+    assert!(is_copied_source_kept(&e), "{e}");
+    assert_eq!(e.kind, FsErrorKind::Timeout, "the real reason, not \"source changed\"");
+    assert!(e.message.starts_with(COPIED_SOURCE_KEPT), "{e}");
+    assert_eq!(f.src.content(b"/y.bin").unwrap(), b"complete copy", "source kept");
+    assert_eq!(f.dst.content(b"/y.bin").unwrap(), b"complete copy", "copy kept");
+}
+
+#[test]
+fn s1_a_transient_stat_error_after_the_publish_is_retried_and_the_move_completes() {
+    let f = Fixture::new();
+    f.src.file(b"/z.bin", b"z");
+    *f.src.stat_fail.lock().unwrap() = Some((path(b"/z.bin"), 2, 2, FsErrorKind::Disconnected));
+    let (r, _) = move_counting(&f, b"/z.bin", b"/z.bin");
+    r.unwrap();
+    assert!(!f.src.exists(b"/z.bin"));
+    assert_eq!(f.dst.content(b"/z.bin").unwrap(), b"z");
 }

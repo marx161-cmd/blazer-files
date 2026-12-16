@@ -223,6 +223,7 @@ pub fn list_strict(
                         path: Some(entry_path),
                         other: None,
                         message: e.to_string(),
+                        detail: fs_types::ErrorDetail::None,
                     }),
                 ));
                 continue;

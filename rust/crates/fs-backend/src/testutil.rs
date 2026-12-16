@@ -52,6 +52,11 @@ pub struct MemBackend {
     pub lie_once: Mutex<Option<BPath>>,
     /// `close_idle_session` calls, and whether they report a closed session.
     pub idle_closes: AtomicUsize,
+    /// Stats carry no file key (like SFTP).
+    pub no_keys: AtomicBool,
+    /// `stat` of `.0`: the next `.1` calls succeed, the `.2` after them fail
+    /// with `.3` (S1 stat-error injection).
+    pub stat_fail: Mutex<Option<(BPath, usize, usize, FsErrorKind)>>,
 }
 
 impl Default for MemBackend {
@@ -89,6 +94,8 @@ impl MemBackend {
             native_partial: AtomicUsize::new(0),
             lie_once: Mutex::new(None),
             idle_closes: AtomicUsize::new(0),
+            no_keys: AtomicBool::new(false),
+            stat_fail: Mutex::new(None),
         }
     }
 
@@ -263,9 +270,26 @@ impl Backend for MemBackend {
                 return Err(FsError::not_found(p.clone()));
             }
         }
+        {
+            let mut script = self.stat_fail.lock().unwrap();
+            if let Some((path, pass, fail, kind)) = script.as_mut() {
+                if path == p {
+                    if *pass > 0 {
+                        *pass -= 1;
+                    } else if *fail > 0 {
+                        *fail -= 1;
+                        return Err(FsError::at(kind.clone(), Some(p.clone())));
+                    }
+                }
+            }
+        }
         let mem = self.mem.lock().unwrap();
         let (_path, node) = MemBackend::resolve(&mem, p, follow)?;
-        Ok(MemBackend::stat_of(&node))
+        let mut st = MemBackend::stat_of(&node);
+        if self.no_keys.load(Ordering::Relaxed) {
+            st.key = None;
+        }
+        Ok(st)
     }
 
     fn list(

@@ -105,7 +105,7 @@ fn put_blob(out: &mut Vec<u8>, b: &[u8]) {
 /// | u32 descendant count | records: top-level ones in source order, then
 ///   the descendants
 /// record: u32 top index | u8 outcome (0 done, 1 failed, 2 skipped,
-///   3 cancelled, 4 not started) | u8 skip why (0, 1 user, 2 conflict,
+///   3 cancelled, 4 not started, 5 copied with the source kept) | u8 skip why (0, 1 user, 2 conflict,
 ///   3 already there) | u8 resolution (0 planned, 1 new, 2 existing,
 ///   3 renamed) | u8 bits (ITEM_*) | u8 src state | u8 dst state
 ///   (0 unknown, 1 absent, 2 present) | i32 error code
@@ -141,6 +141,7 @@ fn encode_record(out: &mut Vec<u8>, rec: &ItemRecord) {
     let (why, code, msg): (u8, i32, &str) = match &rec.outcome {
         ItemOutcome::Skipped(w) => (*w as u8, 0, ""),
         ItemOutcome::Failed { code, message } => (0, *code, message.as_str()),
+        ItemOutcome::CopiedSourceKept { code, message } => (0, *code, message.as_str()),
         _ => (0, 0, ""),
     };
     out.push(why);

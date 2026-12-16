@@ -114,19 +114,37 @@ pub struct FsError {
     pub path: Option<BPath>,
     pub other: Option<BPath>,
     pub message: String,
+    /// What a copy/move already did when it failed ([`ErrorDetail`]); set by
+    /// the transfer layer, never parsed from `message`.  Process-local: the
+    /// wire formats carry `kind` and `message` only.
+    pub detail: ErrorDetail,
+}
+
+/// A transfer outcome an error carries besides its kind (S1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ErrorDetail {
+    #[default]
+    None,
+    /// A move's source changed while it was copied: nothing was published,
+    /// the source is kept.
+    SourceChanged,
+    /// A move's copy is complete and published at the destination, but the
+    /// source was NOT deleted (it changed after the publish, or it could not
+    /// be checked): both are kept.  Never retried as a copy.
+    CopiedSourceKept,
 }
 
 impl FsError {
     pub fn new(kind: FsErrorKind) -> Self {
-        FsError { kind, path: None, other: None, message: String::new() }
+        FsError { kind, path: None, other: None, message: String::new(), detail: ErrorDetail::None }
     }
 
     pub fn with_message(kind: FsErrorKind, message: impl Into<String>) -> Self {
-        FsError { kind, path: None, other: None, message: message.into() }
+        FsError { kind, path: None, other: None, message: message.into(), detail: ErrorDetail::None }
     }
 
     pub fn at(kind: FsErrorKind, path: impl Into<Option<BPath>>) -> Self {
-        FsError { kind, path: path.into(), other: None, message: String::new() }
+        FsError { kind, path: path.into(), other: None, message: String::new(), detail: ErrorDetail::None }
     }
 
     pub fn path(mut self, p: BPath) -> Self {
@@ -141,6 +159,11 @@ impl FsError {
 
     pub fn message(mut self, m: impl Into<String>) -> Self {
         self.message = m.into();
+        self
+    }
+
+    pub fn detail(mut self, d: ErrorDetail) -> Self {
+        self.detail = d;
         self
     }
 
@@ -208,7 +231,7 @@ impl FsError {
             4 | 512 => FsErrorKind::Interrupted,
             other => FsErrorKind::Io { errno: other },
         };
-        FsError { kind, path, other: None, message: String::new() }
+        FsError { kind, path, other: None, message: String::new(), detail: ErrorDetail::None }
     }
 
     /// Map a `std::io::Error` to the shared model.
@@ -227,15 +250,17 @@ impl FsError {
                 path,
                 other: None,
                 message: err.to_string(),
+                detail: ErrorDetail::None,
             }
         } else if err.kind() == std::io::ErrorKind::Interrupted {
-            FsError { kind: FsErrorKind::Interrupted, path, other: None, message: err.to_string() }
+            FsError { kind: FsErrorKind::Interrupted, path, other: None, message: err.to_string(), detail: ErrorDetail::None }
         } else {
             FsError {
                 kind: FsErrorKind::Io { errno: 0 },
                 path,
                 other: None,
                 message: err.to_string(),
+                detail: ErrorDetail::None,
             }
         }
     }

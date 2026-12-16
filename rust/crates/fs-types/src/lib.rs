@@ -11,7 +11,7 @@ pub mod stat;
 pub mod wire;
 
 pub use caps::Caps;
-pub use error::{FsError, FsErrorKind};
+pub use error::{ErrorDetail, FsError, FsErrorKind};
 pub use location::{Location, RootSpec};
 pub use path::{is_valid_utf8, name_ext_off, name_extension, BPath};
 pub use stat::{FileKey, FileKind, FsInfo, Stat, StatFlags, TimeSpec};

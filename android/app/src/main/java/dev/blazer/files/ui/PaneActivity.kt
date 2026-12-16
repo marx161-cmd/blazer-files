@@ -2995,6 +2995,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 bullets(plan.loops) { getString(R.string.retry_loop, it) }
                 append('\n')
             }
+            if (plan.copiedSourceKept.isNotEmpty()) {
+                bullets(plan.copiedSourceKept) { getString(R.string.retry_copied_source_kept, it) }
+                append('\n')
+            }
             if (plan.yourSkips > 0) {
                 append(resources.getQuantityString(R.plurals.retry_your_skips, plan.yourSkips, plan.yourSkips))
             }

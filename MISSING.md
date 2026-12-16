@@ -84,7 +84,15 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
       dialog with the toast before Copy is tapped (was: after). S
 - [x] Favourites (with reorder). M (2026-12-16: root row at the top,
       Move up/down/Remove, removed places greyed; read-only in the picker)
-- [ ] Grid view for media in the pane. M
+- [x] Grid view. M (2026-12-17 round 5, branch `round5-grid`, NOT on the phone yet: strip button
+      Grid/List per pane (persisted per pane index, picker panes own keys, never per folder); one
+      folder as tiles, folders too; root rows as tiles on top; thumbnails photos/videos/audio/PDF
+      through `Thumbnails` (same caches), play badge on videos; middle-ellipsis names; 3 tile sizes
+      in ⋮ -> Display; `ui/GridAdapter.kt`, `logic/GridRules.kt`)
+  - [ ] Grid: video duration badge (needs MediaMetadataRetriever per tile = not cheap; play badge now). S
+  - [ ] Grid: folder item counts / size / date are not shown on tiles (name only). S
+  - [ ] Grid: ticks are not restored after process death (same as the list). S
+  - [ ] Grid: a name with spaces may still end-ellipsize (line breaks at spaces eat the 12 % slack). S
 - [x] Row extras: folder counts. (2026-12-16 round 4: "12 items" on folder rows, ⋮ -> Display
       toggle, default on; phone storage + root daemon only, off the main thread, visible rows only;
       review fix: count-only native call `rust-jni/src/counts.rs`, cap 10,000+, cancel token,

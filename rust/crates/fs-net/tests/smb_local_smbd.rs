@@ -363,7 +363,7 @@ fn list(b: &SmbBackend) -> (Result<Vec<String>, fs_types::FsError>, Duration) {
 /// The op timeout these tests use: long enough for a healthy local call,
 /// and the bound a stuck call would wait.  "Quick" is well below it.
 const OP_TIMEOUT: Duration = Duration::from_secs(10);
-const QUICK: Duration = Duration::from_secs(4);
+const QUICK: Duration = Duration::from_secs(6);
 
 fn assert_lists_quickly(b: &SmbBackend, what: &str) {
     let (r, took) = list(b);

@@ -551,6 +551,68 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_or_silent_connection_never_sticks() {
+        // 2026-12-16 (the SMB phone regression, checked for Immich): a pooled
+        // keep-alive connection the server closed, and a server that went
+        // silent until the op timeout, must not leave the client stuck: the
+        // next request opens a new connection and is quick.
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            let read_request = |s: &std::net::TcpStream| {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+            };
+            let answer = |s: &mut std::net::TcpStream| {
+                // Keep-alive: the client pools this connection.
+                write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{{}}").unwrap();
+            };
+            // 1: answered, then dropped by the server while pooled.
+            let (mut s, _) = l.accept().unwrap();
+            read_request(&s);
+            answer(&mut s);
+            std::thread::sleep(Duration::from_millis(100));
+            drop(s);
+            // 2: the next request must come on a new connection.
+            let (mut s, _) = l.accept().unwrap();
+            read_request(&s);
+            answer(&mut s);
+            drop(s);
+            // 3: silent: the request is read and never answered.
+            let (s, _) = l.accept().unwrap();
+            read_request(&s);
+            let _ = release_rx.recv();
+            drop(s);
+            // 4: answered again.
+            let (mut s, _) = l.accept().unwrap();
+            read_request(&s);
+            answer(&mut s);
+        });
+        let a = Api::new("127.0.0.1", port, "KEY".into(), Duration::from_secs(2), Duration::from_secs(1));
+        a.get_json("/albums").unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let t = std::time::Instant::now();
+        a.get_json("/albums").expect("a new connection after the server dropped the pooled one");
+        assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let e = a.get_json("/albums").unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(3), "the silent server held the call {:?}", t.elapsed());
+        assert_eq!(e.kind, FsErrorKind::Timeout, "{e:?}");
+        release_tx.send(()).unwrap();
+        let t = std::time::Instant::now();
+        a.get_json("/albums").expect("the call after a timeout reconnects");
+        assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
+        h.join().unwrap();
+    }
+
+    #[test]
     fn debug_never_shows_the_key() {
         let a = Api::new("h", 1, "SECRETKEY".into(), Duration::from_secs(1), Duration::from_secs(1));
         assert!(!format!("{a:?}").contains("SECRETKEY"));

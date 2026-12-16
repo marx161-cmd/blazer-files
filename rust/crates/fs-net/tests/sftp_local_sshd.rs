@@ -509,3 +509,195 @@ fn an_idle_session_closes_and_the_next_call_reconnects() {
     w.finish().unwrap();
     assert_eq!(std::fs::read(s.files().join("made/new.txt")).unwrap(), b"after reconnect");
 }
+
+// ---------------------------------------------------------------------------
+// 2026-12-16: a connection that is gone under a cached session (the SMB phone
+// regression, checked for SFTP too).
+
+/// Direct children of `pid` (all threads' child lists).
+fn child_pids(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return out;
+    };
+    for t in tasks.flatten() {
+        if let Ok(s) = std::fs::read_to_string(t.path().join("children")) {
+            out.extend(s.split_whitespace().filter_map(|p| p.parse::<u32>().ok()));
+        }
+    }
+    out
+}
+
+fn descendant_pids(pid: u32) -> Vec<u32> {
+    let mut all = Vec::new();
+    let mut todo = child_pids(pid);
+    while let Some(p) = todo.pop() {
+        todo.extend(child_pids(p));
+        all.push(p);
+    }
+    all
+}
+
+fn send_signal(pid: u32, sig: libc::c_int) {
+    // SAFETY: plain kill(2) on a process this test started (or its child).
+    unsafe {
+        libc::kill(pid as libc::pid_t, sig);
+    }
+}
+
+impl Sshd {
+    /// The server side of every client connection (sshd's children).
+    fn connection_pids(&self) -> Vec<u32> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let p = descendant_pids(self.child.id());
+            if !p.is_empty() || Instant::now() > until {
+                return p;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The server drops every client connection; the listener stays.
+    fn drop_connections(&self) {
+        let conns = self.connection_pids();
+        assert!(!conns.is_empty(), "no client connection to drop");
+        for p in conns {
+            send_signal(p, libc::SIGKILL);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while !descendant_pids(self.child.id()).is_empty() {
+            assert!(Instant::now() < until, "connection processes still alive");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stop the server and start it again on the same port.
+    fn restart(&mut self) {
+        for p in descendant_pids(self.child.id()) {
+            send_signal(p, libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        std::thread::sleep(Duration::from_millis(200));
+        self.child = spawn_sshd(self.dir.path());
+        let until = Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
+            assert!(Instant::now() < until, "sshd did not restart: {}", read_log(self.dir.path()));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Well below the 10 s op timeout a stuck call would wait.  A reconnect is
+/// a full SSH handshake (debug build): ~0.5 s idle, measured up to 3.7 s
+/// while other builds load this machine.
+const QUICK: Duration = Duration::from_secs(6);
+
+fn list_quickly(s: &Sshd, b: &SftpBackend, what: &str) {
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    let mut got = Vec::new();
+    let start = Instant::now();
+    b.list(&s.remote(""), &cx, &mut |e| {
+        got.push(String::from_utf8_lossy(&e.name).into_owned());
+        std::ops::ControlFlow::Continue(())
+    })
+    .unwrap_or_else(|e| panic!("{what}: list failed after {:?}: {e}", start.elapsed()));
+    let took = start.elapsed();
+    eprintln!("{what}: {took:?}");
+    got.sort();
+    assert_eq!(got, ["a.txt"], "{what}");
+    assert!(took < QUICK, "{what}: list took {took:?}");
+}
+
+fn dead_link_config() -> NetConfig {
+    NetConfig { op_timeout: Duration::from_secs(10), ..NetConfig::default() }
+}
+
+#[test]
+fn a_connection_the_server_dropped_is_replaced_at_once() {
+    if !enabled("a_connection_the_server_dropped_is_replaced_at_once") {
+        return;
+    }
+    let s = Sshd::start();
+    std::fs::write(s.files().join("a.txt"), b"x").unwrap();
+    let b = s.backend_with(dead_link_config());
+    list_quickly(&s, &b, "first list");
+    s.drop_connections();
+    std::thread::sleep(Duration::from_millis(300));
+    list_quickly(&s, &b, "list after the server dropped the connection");
+    list_quickly(&s, &b, "second list after the drop");
+}
+
+#[test]
+fn a_create_on_a_dropped_connection_runs_exactly_once() {
+    if !enabled("a_create_on_a_dropped_connection_runs_exactly_once") {
+        return;
+    }
+    let s = Sshd::start();
+    std::fs::write(s.files().join("a.txt"), b"x").unwrap();
+    let b = s.backend_with(dead_link_config());
+    list_quickly(&s, &b, "first list");
+    s.drop_connections();
+    std::thread::sleep(Duration::from_millis(300));
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    let start = Instant::now();
+    let r = b.mkdir(&s.remote("made"), None, &cx);
+    let took = start.elapsed();
+    assert!(took < QUICK, "mkdir took {took:?}: {r:?}");
+    r.expect("mkdir on a fresh connection");
+    assert!(s.files().join("made").is_dir());
+    // It ran once: a second mkdir is refused (OpenSSH's protocol-3
+    // sftp-server answers a plain FAILURE, not "exists").
+    assert!(b.mkdir(&s.remote("made"), None, &cx).is_err());
+}
+
+#[test]
+fn a_restarted_server_is_reconnected_at_once() {
+    if !enabled("a_restarted_server_is_reconnected_at_once") {
+        return;
+    }
+    let mut s = Sshd::start();
+    std::fs::write(s.files().join("a.txt"), b"x").unwrap();
+    let b = s.backend_with(dead_link_config());
+    list_quickly(&s, &b, "first list");
+    s.restart();
+    list_quickly(&s, &b, "list after the restart");
+    list_quickly(&s, &b, "second list after the restart");
+}
+
+#[test]
+fn a_silent_server_times_out_once_and_the_next_call_reconnects() {
+    if !enabled("a_silent_server_times_out_once_and_the_next_call_reconnects") {
+        return;
+    }
+    let s = Sshd::start();
+    std::fs::write(s.files().join("a.txt"), b"x").unwrap();
+    let op = Duration::from_secs(3);
+    let b = s.backend_with(NetConfig { op_timeout: op, ..NetConfig::default() });
+    list_quickly(&s, &b, "first list");
+    let frozen = s.connection_pids();
+    assert!(!frozen.is_empty());
+    for p in &frozen {
+        send_signal(*p, libc::SIGSTOP);
+    }
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    let start = Instant::now();
+    let r = b.list(&s.remote(""), &cx, &mut |_| std::ops::ControlFlow::Continue(()));
+    let took = start.elapsed();
+    assert!(took < op * 2 + QUICK, "list on a frozen server took {took:?}");
+    if let Err(e) = &r {
+        assert!(
+            matches!(e.kind, FsErrorKind::Timeout | FsErrorKind::Disconnected),
+            "a timeout must be a transport failure: {e:?}"
+        );
+    }
+    list_quickly(&s, &b, "list after the timeout");
+    for p in &frozen {
+        send_signal(*p, libc::SIGCONT);
+        send_signal(*p, libc::SIGKILL);
+    }
+}

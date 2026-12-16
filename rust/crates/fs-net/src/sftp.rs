@@ -492,10 +492,21 @@ impl SftpBackend {
     }
 
     fn ensure(&self, cx: &OpCtx<'_>) -> Result<(), FsError> {
-        // Fast path: an existing session is enough.  Connecting happens
-        // outside the lock so a slow handshake does not block other readers.
-        if self.session.lock().unwrap().is_some() {
-            return Ok(());
+        // Fast path: an existing session is enough, unless its transport is
+        // known to be gone (the server closed the connection: russh's
+        // session task ended).  Such a session is dropped *before* anything
+        // is sent on it, so a non-idempotent call (mkdir, rename, write)
+        // after a server-side drop reconnects instead of failing with
+        // "session closed" (2026-12-16, the SMB phone regression checked for
+        // SFTP).  Connecting happens outside the lock so a slow handshake
+        // does not block other readers.
+        {
+            let mut guard = self.session.lock().unwrap();
+            match guard.as_ref() {
+                Some(c) if !c._handle.is_closed() => return Ok(()),
+                Some(_) => *guard = None,
+                None => {}
+            }
         }
         cx.check()?;
         let conn = Arc::new(self.connect(cx)?);

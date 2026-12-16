@@ -1520,6 +1520,73 @@ pub fn execute_keep(
     run_id: u64,
     keep_root: Option<&Path>,
 ) -> Result<u64, FsError> {
+    execute_with(engine, rule, p, journal, run_id, &ExecOpts { keep_root: keep_root.map(Path::to_path_buf), unattended: false })
+}
+
+/// How a run executes beyond its plan.
+#[derive(Clone, Debug, Default)]
+pub struct ExecOpts {
+    /// Where a Replace run keeps the files it replaces (default: the
+    /// destination volume's trash).
+    pub keep_root: Option<PathBuf>,
+    /// Nobody is watching (on arrival, catch-up, schedule): see
+    /// [`held_for_engine_fix`].
+    pub unattended: bool,
+}
+
+/// [`execute`] for a run nobody watches (on arrival, catch-up, schedule).
+pub fn execute_unattended(engine: &JobEngine, rule: &SortRule, p: &Plan, journal: &Path, run_id: u64) -> Result<u64, FsError> {
+    execute_with(engine, rule, p, journal, run_id, &ExecOpts { keep_root: None, unattended: true })
+}
+
+/// The `error` of a Done line [`held_for_engine_fix`] skipped.
+pub const HELD_FOR_ENGINE_FIX: &str =
+    "not replaced: an unattended run replaces only by a same-volume move until the engine fix (Copy and cross-volume replaces wait)";
+
+/// INTERIM GATE — TODO(round4-engine): remove once fs-jobs has a no-replace
+/// conflict mode (M2: after the keep-aside the engine still writes with
+/// replace=true, so a file newly arrived at that name during a copy is
+/// overwritten) and re-checks the source before a cross-volume move deletes
+/// it (S1).  Until then a run NOBODY watches does not replace with a Copy
+/// rule or across volumes: such an item is a conflict, skipped and reported
+/// (`RunSummary::held`).  Manual runs are unchanged.
+pub fn held_for_engine_fix(rule: &SortRule, item: &PlanItem, unattended: bool) -> bool {
+    if !unattended || !matches!(item.conflict, ConflictOutcome::Overwrite(_)) {
+        return false;
+    }
+    match rule.action {
+        Action::Copy { .. } => true,
+        Action::Move { .. } => !same_volume(Path::new(&item.src), Path::new(&item.dst)),
+        Action::Delete => false,
+    }
+}
+
+/// True when `dst` (or its nearest existing folder) is on `src`'s device.
+fn same_volume(src: &Path, dst: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(a) = std::fs::symlink_metadata(src) else { return false };
+    let mut cur = dst.to_path_buf();
+    loop {
+        if let Ok(m) = std::fs::metadata(&cur) {
+            return m.dev() == a.dev();
+        }
+        if !cur.pop() {
+            return false;
+        }
+    }
+}
+
+fn execute_with(
+    engine: &JobEngine,
+    rule: &SortRule,
+    p: &Plan,
+    journal: &Path,
+    run_id: u64,
+    opts: &ExecOpts,
+) -> Result<u64, FsError> {
+    let keep_root = opts.keep_root.as_deref();
+    let held: HashSet<usize> =
+        p.items.iter().enumerate().filter(|(_, i)| held_for_engine_fix(rule, i, opts.unattended)).map(|(n, _)| n).collect();
     // W5: never execute an invalid rule, even if the caller skipped plan().
     let errors = validate(rule);
     if !errors.is_empty() {
@@ -1547,7 +1614,7 @@ pub fn execute_keep(
     }
     let keep_run: Option<PathBuf> = match (&rule.action, rule.conflict) {
         (Action::Move { dest } | Action::Copy { dest }, ConflictPolicy::Overwrite)
-            if p.items.iter().any(|i| matches!(i.conflict, ConflictOutcome::Overwrite(_))) =>
+            if p.items.iter().enumerate().any(|(n, i)| matches!(i.conflict, ConflictOutcome::Overwrite(_)) && !held.contains(&n)) =>
         {
             keep_root
                 .map(Path::to_path_buf)
@@ -1593,7 +1660,29 @@ pub fn execute_keep(
         Action::Delete => (RunOp::Delete, rule.conflict),
     };
     let mut items = Vec::new();
-    for item in &p.items {
+    for (n, item) in p.items.iter().enumerate() {
+        if held.contains(&n) {
+            write_line(
+                &writer,
+                &JournalLine::Done {
+                    run_id,
+                    op: match rule.action {
+                        Action::Copy { .. } => "copy",
+                        _ => "move",
+                    }
+                    .into(),
+                    kept: None,
+                    src: item.src.clone(),
+                    dst: Some(item.dst.clone()),
+                    outcome: "skipped".into(),
+                    error: Some(HELD_FOR_ENGINE_FIX.into()),
+                    size: None,
+                    mtime_ns: None,
+                    key: None,
+                },
+            )?;
+            continue;
+        }
         let dst = match item.conflict {
             ConflictOutcome::Proceed(ref path) | ConflictOutcome::Overwrite(ref path) => {
                 path.clone()
@@ -1620,6 +1709,13 @@ pub fn execute_keep(
                 // Replace only what the plan showed as a replace, and only
                 // with somewhere to keep the old file; any other taken name
                 // is left alone (the item is skipped).
+                // TODO(round4-engine) M2: after the keep-aside the engine
+                // still writes with replace=true, so a file that arrives at
+                // this name during a Copy / cross-volume Move is overwritten;
+                // needs a no-replace conflict mode in fs-jobs.  Until then
+                // unattended runs hold such items (held_for_engine_fix).
+                // TODO(round4-engine) S1: a cross-volume move_node deletes
+                // the source without re-checking size/mtime after the copy.
                 ConflictPolicy::Overwrite if planned_replace && keep_run.is_some() => SortConflict::Overwrite,
                 ConflictPolicy::Overwrite => SortConflict::Skip,
                 ConflictPolicy::RenameSuffix => SortConflict::RenameSuffix,
@@ -2610,6 +2706,9 @@ pub struct RunSummary {
     /// Replaced files whose kept copy is gone (trash expired or emptied):
     /// undo cannot put those back.
     pub kept_gone: usize,
+    /// Items an unattended run did not replace ([`held_for_engine_fix`]);
+    /// also counted in `skipped`.
+    pub held: usize,
 }
 
 /// Every run in `journal`, newest first.  Torn lines are skipped, never fatal
@@ -2641,8 +2740,11 @@ pub fn journal_runs(journal: &Path) -> Result<Vec<RunSummary>, FsError> {
                 r.rule_id = h.rule_id;
                 r.rule_name = h.rule_name;
             }
-            JournalLine::Done { run_id, op, outcome, kept, src, .. } => {
+            JournalLine::Done { run_id, op, outcome, kept, src, error, .. } => {
                 let r = slot(&mut runs, &mut at, run_id);
+                if error.as_deref() == Some(HELD_FOR_ENGINE_FIX) {
+                    r.held += 1;
+                }
                 if r.op.is_empty() {
                     r.op = op;
                 }
@@ -3619,7 +3721,7 @@ pub fn watch_rule_with(
                 if !p.items.iter().any(|i| !matches!(i.conflict, ConflictOutcome::Skip(_))) {
                     return Ok(None);
                 }
-                let job = match execute(&engine, &rule, &p, &journal, run_id) {
+                let job = match execute_unattended(&engine, &rule, &p, &journal, run_id) {
                     Ok(job) => job,
                     Err(e) if is_busy(&e) => {
                         let other = active_run(&engine, &journal, rule.id).unwrap_or(0);

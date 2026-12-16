@@ -1052,6 +1052,8 @@ class SorterUi(
                             if (failed > 0) append(" · ").append(failed).append(" failed")
                             val aside = MiniJson.long(r["kept_aside"])
                             if (aside > 0) append(" · ").append(ctx.getString(R.string.sorter_history_kept_aside, aside))
+                            val held = MiniJson.long(r["held"])
+                            if (held > 0) append(" · ").append(ctx.getString(R.string.sorter_history_held, held))
                             if (undone > 0) append(" · undone ").append(undone)
                         }
                     }.toTypedArray()

@@ -359,3 +359,70 @@ fn s2_an_arrival_burst_waits_for_the_running_manual_run() {
     drop(w);
     assert_eq!(names(&f.dest), vec!["a.bin", "y.pdf", "z.txt"], "each file once");
 }
+
+// ---------------------------------------------------------------------------
+// Interim gate (M2 / S1 wait for the engine): no unattended Copy or
+// cross-volume replace
+
+/// An unattended Copy + Replace run leaves the destination file alone and
+/// reports the item as held; the same plan run by hand still replaces.
+#[test]
+fn gate_an_unattended_copy_does_not_replace() {
+    let f = fx();
+    std::fs::write(f.src.join("a.pdf"), b"new").unwrap();
+    std::fs::write(f.src.join("b.pdf"), b"plain").unwrap();
+    std::fs::write(f.dest.join("a.pdf"), b"old").unwrap();
+    let r = rule(8, &s(&f.src), &s(&f.dest), true, ConflictPolicy::Overwrite);
+    let p = preview(&r);
+    let e = engine();
+    let id = execute_unattended(&e, &r, &p, &f.journal, 60).unwrap();
+    assert_eq!(wait(&e, id), STATE_DONE);
+    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"old", "not replaced");
+    assert_eq!(std::fs::read(f.dest.join("b.pdf")).unwrap(), b"plain", "a plain copy still runs");
+    let runs = journal_runs(&f.journal).unwrap();
+    assert_eq!((runs[0].done, runs[0].skipped, runs[0].held, runs[0].replaced), (1, 1, 1, 0), "{runs:?}");
+    // by hand: replaced (kept in the trash)
+    let id = execute_keep(&e, &r, &preview(&r), &f.journal, 61, Some(&f.keep)).unwrap();
+    assert_eq!(wait(&e, id), STATE_DONE);
+    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"new");
+}
+
+/// Unattended Move + Replace: a same-volume move still replaces (a rename);
+/// a move to another volume (tmpfs -> the build disk) is held.
+#[test]
+fn gate_an_unattended_cross_volume_move_does_not_replace() {
+    let f = fx();
+    let far = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let cross = std::fs::metadata(far.path()).unwrap().dev() != std::fs::metadata(f.t.path()).unwrap().dev();
+    std::fs::write(f.src.join("a.pdf"), b"new").unwrap();
+    std::fs::write(f.dest.join("a.pdf"), b"old").unwrap();
+    let near = rule(9, &s(&f.src), &s(&f.dest), false, ConflictPolicy::Overwrite);
+    let e = engine();
+    let id = execute_with_keep_unattended(&e, &near, &f);
+    assert_eq!(wait(&e, id), STATE_DONE);
+    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"new", "same volume: replaced");
+    if !cross {
+        eprintln!("no second volume here; the cross-volume half is skipped");
+        return;
+    }
+    std::fs::write(f.src.join("c.pdf"), b"new c").unwrap();
+    std::fs::write(far.path().join("c.pdf"), b"old c").unwrap();
+    let r = rule(10, &s(&f.src), &s(far.path()), false, ConflictPolicy::Overwrite);
+    let mut r2 = r.clone();
+    r2.matcher.name = Some(NamePattern::Globs(vec!["c.pdf".into()]));
+    let p = preview(&r2);
+    let id = execute_unattended(&e, &r2, &p, &f.journal, 71).unwrap();
+    assert_eq!(wait(&e, id), STATE_DONE);
+    assert_eq!(std::fs::read(far.path().join("c.pdf")).unwrap(), b"old c", "held");
+    assert_eq!(std::fs::read(f.src.join("c.pdf")).unwrap(), b"new c");
+    let runs = journal_runs(&f.journal).unwrap();
+    assert_eq!(runs.iter().find(|x| x.run_id == 71).unwrap().held, 1);
+}
+
+/// Unattended, with the replaced file kept in the fixture's trash.
+fn execute_with_keep_unattended(e: &JobEngine, r: &SortRule, f: &Fx) -> u64 {
+    let p = preview(r);
+    assert!(held_for_engine_fix(r, &p.items[0], true) == false);
+    execute_keep(e, r, &p, &f.journal, 70, Some(&f.keep)).unwrap()
+}

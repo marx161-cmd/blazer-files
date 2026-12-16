@@ -156,7 +156,7 @@ pub fn run(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> 
 
 /// [`run`], also returning the run id (0 with job 0).
 fn run_with_id(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> Result<(u64, u64), FsError> {
-    run_parts(&ctx.registry, &ctx.engine, rule, journal, trash)
+    run_parts(&ctx.registry, &ctx.engine, rule, journal, trash, false)
 }
 
 fn run_parts(
@@ -165,6 +165,7 @@ fn run_parts(
     rule: &SortRule,
     journal: &Path,
     trash: Option<&Path>,
+    unattended: bool,
 ) -> Result<(u64, u64), FsError> {
     let errors = validate(rule);
     if let Some(first) = errors.first() {
@@ -190,7 +191,14 @@ fn run_parts(
     if acts == 0 {
         return Ok((0, 0));
     }
-    Ok((fs_sort::execute(engine, rule, &p, journal, run_id)?, run_id))
+    let job = if unattended {
+        // the interim gate: no Copy / cross-volume replace without the
+        // engine fix (fs_sort::held_for_engine_fix, TODO(round4-engine))
+        fs_sort::execute_unattended(engine, rule, &p, journal, run_id)?
+    } else {
+        fs_sort::execute(engine, rule, &p, journal, run_id)?
+    };
+    Ok((job, run_id))
 }
 
 fn busy(rule: &SortRule) -> FsError {
@@ -212,7 +220,7 @@ pub fn run_reported(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&P
         2 => "schedule",
         _ => "catch-up",
     };
-    match run_with_id(ctx, rule, journal, trash) {
+    match run_parts(&ctx.registry, &ctx.engine, rule, journal, trash, true) {
         Ok((job, run_id)) => {
             if job > 0 {
                 report_when_done(ctx.engine.clone(), job, run_id, rule.id, journal.to_path_buf(), what);
@@ -239,7 +247,7 @@ fn requeue_once(ctx: &Ctx, rule: SortRule, journal: PathBuf, trash: Option<PathB
         while fs_sort::active_run(&engine, &journal, rule.id).is_some() {
             std::thread::sleep(Duration::from_millis(500));
         }
-        if let Ok((job, run_id)) = run_parts(&registry, &engine, &rule, &journal, trash.as_deref()) {
+        if let Ok((job, run_id)) = run_parts(&registry, &engine, &rule, &journal, trash.as_deref(), true) {
             if job > 0 {
                 report_when_done((*engine).clone(), job, run_id, rule.id, journal.clone(), what);
             }
@@ -296,7 +304,7 @@ pub fn report_when_done(engine: fs_jobs::JobEngine, job: u64, run_id: u64, rule_
         }
         let Ok(runs) = fs_sort::journal_runs(&journal) else { return };
         let Some(r) = runs.into_iter().find(|r| r.run_id == run_id) else { return };
-        if r.done == 0 && r.failed == 0 && r.kept_aside == 0 {
+        if r.done == 0 && r.failed == 0 && r.kept_aside == 0 && r.held == 0 {
             return;
         }
         push_event(json!({
@@ -310,6 +318,7 @@ pub fn report_when_done(engine: fs_jobs::JobEngine, job: u64, run_id: u64, rule_
             "skipped": r.skipped,
             "replaced": r.replaced,
             "kept_aside": r.kept_aside,
+            "held": r.held,
             "trigger": trigger,
         }));
     });

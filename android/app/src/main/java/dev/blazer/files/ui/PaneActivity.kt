@@ -1946,6 +1946,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         onPaneTouched(if (other === paneA) 0 else 1)
     }
 
+    override fun isPaneShown(index: Int): Boolean = !isPicker() && (panes.dual || panes.shownPane == index)
+
     override fun onFavouritesChanged() {
         paneA.reloadFavourites()
         paneB.reloadFavourites()

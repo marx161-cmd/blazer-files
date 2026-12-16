@@ -101,6 +101,11 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         fun onShowInOtherPane(source: PaneFragment, folder: SavedLocation, reveal: ByteArray?) {}
         /** A favourite's own menu: move up / down, remove ([available] = its place exists). */
         fun onFavouriteLongPress(source: PaneFragment, favourite: SavedLocation, available: Boolean) {}
+        /**
+         * True when pane [index] is on screen (dual layout, or the shown pane
+         * of the single layout).  Only a visible pane records Recent.
+         */
+        fun isPaneShown(index: Int): Boolean = true
     }
 
     /** Picker face hook: return true from onFile to consume the click. */
@@ -768,6 +773,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         syncWatch(key)
         rebuildRows()
         renderPath()
+        noteVisit()
     }
 
     /** Drops every listing/watch of this pane and starts from the root rows. */
@@ -1177,6 +1183,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             rebuildRows()
             renderPath()
             pickHandler?.onFolderChanged(key)
+            noteVisit()
         } else if (isContainer(row)) {
             toggleArchive(row)
         } else if (pickHandler != null) {
@@ -1771,8 +1778,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private val recentCheck = Runnable {
         val due = recentDue ?: return@Runnable
         recentDue = null
-        // Re-checked here: the gate may have become known after scheduling.
-        if (!isBrowserPane) return@Runnable
+        // Re-checked here: the gate may have become known after scheduling,
+        // and a pane swiped out of view meanwhile does not record.
+        if (!isBrowserPane || !host.isPaneShown(paneIndex)) return@Runnable
         if (!ready() || isSearching() || dirs[currentDir]?.error != null) return@Runnable
         if (currentSaved() != due) return@Runnable
         val live = NetSession.places.map { it.id }.toSet()
@@ -1781,14 +1789,18 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     /**
-     * A folder becomes a recent location once it stayed the current one for a
-     * moment; folders only passed through on the way down do not.  The browser
-     * only: a picker never writes the list.
+     * The USER navigated this pane to a folder: it becomes a recent location
+     * once it stayed the current one for a moment (folders only passed through
+     * on the way down do not).  Called only from the user's own navigation —
+     * a row tap, a root row, the path bar, Up / Back, a saved
+     * location.  Never from a redraw: it used to run in `renderPath`, so every
+     * listing, refresh, job end or restore re-recorded the (possibly hidden)
+     * pane's folder at the top of the list (round 4).  The browser only, and
+     * only a pane that is on screen.
      */
-    private fun scheduleRecent() {
-        if (!isBrowserPane || !ready()) return
+    private fun noteVisit() {
+        if (!isBrowserPane || !ready() || !host.isPaneShown(paneIndex)) return
         val loc = currentSaved() ?: return
-        if (loc == recentDue) return
         recentDue = loc
         handler.removeCallbacks(recentCheck)
         handler.postDelayed(recentCheck, SavedLocations.RECENT_DWELL_MS)
@@ -1891,6 +1903,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         pickHandler?.onFolderChanged(clean)
         host.onPaneTouched(paneIndex)
+        noteVisit()
         return true
     }
 
@@ -1898,7 +1911,6 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     // path bar
 
     private fun renderPath() {
-        scheduleRecent()
         val kind = currentKind()
         val place = if (kind == Core.KIND_NET) placeFor(currentDir) else null
         val mount = if (kind == Core.KIND_ARCHIVE) mountOf(currentDir) else null
@@ -1967,7 +1979,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             if (path == currentDir) tv.setBackgroundColor(
                 (activity as? BlazerActivity)?.themeColor(R.attr.blazerSelection) ?: 0x4066FFE8
             )
-            tv.setOnClickListener { goTo(path) }
+            tv.setOnClickListener { goTo(path); noteVisit() }
             pathSegments.addView(tv)
         }
     }
@@ -1986,6 +1998,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                     toast("Not a valid path")
                 } else {
                     goTo(PathBytes.of(canonical))
+                    noteVisit()
                 }
             }
             .setNegativeButton(R.string.action_cancel, null)
@@ -2368,6 +2381,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // desktop's `/` is not the phone's `/`.
         val parent = currentDir.parent ?: return false
         goTo(parent)
+        noteVisit()
         return true
     }
 
@@ -2428,6 +2442,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // Keep the folder just left in view: it is where the eye is.
         val idx = Row.indexOfPath(rows, leaving, dirOnly = false)
         if (idx >= 0) list.scrollToPosition(idx) else scrollToPath(parent)
+        noteVisit()
     }
 
     fun refresh() {

@@ -2470,3 +2470,51 @@ mod presence_bounds {
         assert!(f.exists());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Review nit 5a: a subfolder cancelled during its post-order source delete
+
+mod post_order_cancel {
+    use super::*;
+    use crate::outcome::ItemOutcome;
+
+    #[test]
+    fn a_subfolder_cancelled_while_its_emptied_source_is_removed_is_recorded() {
+        let dir = tmp();
+        let backend = Arc::new(TestBackend::new(None, None));
+        let registry = Arc::new(Registry::new());
+        registry.register(RootSpec::Local, Arc::new(LocalBackend::new()));
+        registry.register(RootSpec::Host { tree: 1 }, Arc::clone(&backend) as Arc<dyn Backend>);
+        let engine = JobEngine::new(registry, 1);
+        let src = dir.path().join("dir");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a"), b"a").unwrap();
+        std::fs::write(src.join("sub/f"), b"f").unwrap();
+        std::fs::write(src.join("z"), b"z").unwrap();
+        let dst = dir.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        *backend.fail_remove.lock().unwrap() = Some(bp(&src.join("sub")));
+
+        let id = engine.submit(JobSpec::Move { sources: vec![faulty_source(&src)], target_dir: loc(&dst) });
+        let (q, rec) = wait_parked(&engine, id);
+        assert_eq!(rec.kind, Q_ERROR, "removing the emptied sub/ failed");
+        answer_job(&engine, id, q, Answer::Cancel);
+        assert_eq!(wait_finished(&engine, id), STATE_CANCELLED);
+
+        // On disk: sub/f moved, the emptied source sub/ still there, z not moved.
+        assert_eq!(std::fs::read(dst.join("dir/sub/f")).unwrap(), b"f");
+        assert!(src.join("sub").is_dir());
+        assert!(!src.join("sub/f").exists());
+        assert!(src.join("z").exists());
+        let r = engine.item_report(id).unwrap();
+        let sub = r.descendants.iter().find(|d| d.src == bp(&src.join("sub"))).expect("sub/ is recorded");
+        assert_eq!(sub.outcome, ItemOutcome::Cancelled);
+        assert_eq!(sub.is_dir, Some(true));
+        assert!(sub.children_walked, "its children are all accounted for");
+        assert_eq!(sub.dst, Some(bp(&dst.join("dir/sub"))));
+        let z = r.descendants.iter().find(|d| d.src == bp(&src.join("z"))).expect("z is recorded");
+        assert_eq!(z.outcome, ItemOutcome::NotStarted);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Cancelled);
+        assert_eq!(r.items[0].unfinished_descendants as usize, r.descendants.len());
+    }
+}

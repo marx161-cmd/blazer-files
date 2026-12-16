@@ -776,15 +776,17 @@ impl Runner {
                 let rec = self.item(&csp, Some(&cdp), None, ItemOutcome::NotStarted, Resolution::Planned);
                 self.note(f.depth + 1, rec);
             }
-            if f.depth == 0 {
+            if f.depth == 0 || f.post_failed {
                 let mut rec = self.item(&f.sp, Some(&f.dp), Some(true), outcome.clone(), f.resolution);
                 rec.children_walked = true;
                 if self.presence_allowed(&outcome) {
                     rec.src_state = self.presence(src, &f.sp);
                 }
                 rec.dst_state = Presence::Present;
-                self.note(0, rec);
-                top_set = true;
+                self.note(f.depth, rec);
+                if f.depth == 0 {
+                    top_set = true;
+                }
             }
         }
         if !top_set {
@@ -1320,28 +1322,32 @@ impl Runner {
                     if frame.is_dir && !frame.renamed {
                         if is_move && frame.all_ok {
                             let mut retries = 0usize;
-                            loop {
+                            let removed: Result<(), FsError> = loop {
                                 match src.remove_dir_checked(&frame.sp, frame.st.key, cx) {
                                     Ok(()) => {
                                         self.handle
                                             .record_change(ChangeKind::Removed, frame.sp.clone(), None);
-                                        break;
+                                        break Ok(());
                                     }
-                                    Err(e) if e.is_not_found() => break,
+                                    Err(e) if e.is_not_found() => break Ok(()),
                                     Err(e) if matches!(e.kind, FsErrorKind::NotEmpty) => {
                                         frame.all_ok = false;
-                                        break;
+                                        break Ok(());
                                     }
+                                    Err(e) if e.is_interrupted() => break Err(e),
                                     Err(e) => {
                                         retries += 1;
-                                        let ans = self.ask_error(
+                                        let ans = match self.ask_error(
                                             frame.sp.file_name().unwrap_or_default(),
                                             &frame.st,
                                             frame.dp.file_name().unwrap_or_default(),
                                             None,
                                             &e,
                                             false,
-                                        )?;
+                                        ) {
+                                            Ok(a) => a,
+                                            Err(e) => break Err(e),
+                                        };
                                         match ans {
                                             Answer::Retry | Answer::Remount if retries < 10 => continue,
                                             Answer::Skip { .. } | Answer::Retry | Answer::Remount => {
@@ -1352,16 +1358,25 @@ impl Runner {
                                                 if frame.fail.is_none() {
                                                     frame.fail = Some(ItemOutcome::failed(&e));
                                                 }
-                                                break;
+                                                break Ok(());
                                             }
                                             Answer::Cancel => {
                                                 self.handle.cancel();
-                                                return Err(FsError::interrupted());
+                                                break Err(FsError::interrupted());
                                             }
-                                            _ => return Err(answer_protocol_error()),
+                                            _ => break Err(answer_protocol_error()),
                                         }
                                     }
                                 }
+                            };
+                            if let Err(e) = removed {
+                                // Back on the stack, so the abort records this
+                                // folder: its children are all moved, the
+                                // emptied source folder is still there.
+                                frame.all_ok = false;
+                                frame.post_failed = true;
+                                stack.push(frame);
+                                return Err(e);
                             }
                         }
                         let mut warnings = fs_backend::CopyStats::default();
@@ -2690,6 +2705,9 @@ struct XFrame {
     /// The folder failed after it was created (its children unread, or the
     /// emptied source not removed): recorded post-order.
     fail: Option<ItemOutcome>,
+    /// Its post-order step (removing the emptied source folder of a move)
+    /// ended the walk: [`Runner::note_abort`] records it.
+    post_failed: bool,
 }
 
 impl XFrame {
@@ -2714,6 +2732,7 @@ impl XFrame {
             recorded: false,
             walked: false,
             fail: None,
+            post_failed: false,
         }
     }
 }

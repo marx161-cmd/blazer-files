@@ -219,6 +219,20 @@ class RetryRulesTest {
         assertEquals("z may be a folder: Replace all dropped, Skip all kept", 2, p.policy)
     }
 
+    @Test fun an_emptied_subfolder_whose_removal_was_cancelled_is_only_pruned() {
+        val s = spec(true, "/s/dir" to true)
+        val r = report(
+            listOf(item(0, "/s/dir", "/dst/dir", RetryRules.CANCELLED, dir = true, complete = false, walked = true, unfinished = 2, dstState = 2)),
+            listOf(
+                item(0, "/s/dir/sub", "/dst/dir/sub", RetryRules.CANCELLED, dir = true, topLevel = false, walked = true, dstState = 2),
+                item(0, "/s/dir/z", "/dst/dir/z", RetryRules.NOT_STARTED, dir = null, topLevel = false, res = RetryRules.RES_PLANNED),
+            ),
+        )
+        val p = plan(s, r)
+        assertEquals(listOf("dir/z"), p.retry.map { it.label })
+        assertEquals(listOf("/s/dir/sub", "/s/dir"), p.prune.map { RetryRules.pathOf(it)!!.display })
+    }
+
     @Test fun a_copy_never_prunes() {
         val s = spec(false, "/s/dir" to true)
         val r = report(

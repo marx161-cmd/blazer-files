@@ -336,3 +336,64 @@ fn prune_removes_its_own_leftover_temp_files() {
     assert!(!old.exists() && !mine.exists());
     assert!(fresh_other.exists() && unrelated.exists());
 }
+
+/// The Kotlin editor's wildcard -> RegEx rewrites (the RegEx switch), as the
+/// committed fixture `android/app/src/test/resources/fixtures/sort_patterns.json`
+/// lists them (written by the JVM test `SortPatternsExactTest`): every
+/// RegEx compiles here and matches exactly the names (and folders) its
+/// wildcard matches, through the real matcher, as include and as exclude.
+/// Names holding a literal `*` are skipped: `glob_match` takes a pattern `*`
+/// facing a name `*` as a plain character (documented limit, MISSING.md §2).
+#[test]
+fn kotlin_wildcard_to_regex_rewrites_match_the_same_names() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../android/app/src/test/resources/fixtures/sort_patterns.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let strs = |k: &str| -> Vec<String> {
+        v[k].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+    };
+    let pairs = |k: &str| -> Vec<(String, String)> {
+        v[k].as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["wildcard"].as_str().unwrap().to_string(), p["regex"].as_str().unwrap().to_string()))
+            .collect()
+    };
+    let names = strs("names");
+    let dirs = strs("dirs");
+    let now = SystemTime::now();
+    let files = pairs("files");
+    assert!(files.len() >= 20 && names.len() >= 30, "fixture too small");
+    let mut compared = 0;
+    for (w, r) in &files {
+        let inc_g = compile(&Matcher { name: Some(NamePattern::Globs(vec![w.clone()])), ..Default::default() }).unwrap();
+        let inc_r = compile(&Matcher { name: Some(NamePattern::Regexes(vec![r.clone()])), ..Default::default() })
+            .unwrap_or_else(|e| panic!("{r:?} does not compile: {e}"));
+        let exc_g = compile(&Matcher { exclude: vec![NamePattern::Globs(vec![w.clone()])], ..Default::default() }).unwrap();
+        let exc_r = compile(&Matcher { exclude: vec![NamePattern::Regexes(vec![r.clone()])], ..Default::default() }).unwrap();
+        for n in names.iter().filter(|n| !n.contains('*')) {
+            let f = FileFacts { name: n.clone(), rel_path: n.clone(), size: 1, mtime: now, hidden_path: false };
+            assert_eq!(matches(&inc_g, &f, now), matches(&inc_r, &f, now), "include {w:?} / {r:?} on {n:?}");
+            assert_eq!(matches(&exc_g, &f, now), matches(&exc_r, &f, now), "exclude {w:?} / {r:?} on {n:?}");
+            compared += 1;
+        }
+    }
+    for (w, r) in pairs("folders") {
+        // the editor stores folder lines without their trailing `/`
+        let g = compile(&Matcher {
+            exclude_dirs: vec![NamePattern::Globs(vec![w.trim_end_matches('/').to_string()])],
+            ..Default::default()
+        })
+        .unwrap();
+        let x = compile(&Matcher {
+            exclude_dirs: vec![NamePattern::Regexes(vec![r.trim_end_matches('/').to_string()])],
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| panic!("{r:?} does not compile: {e}"));
+        for d in &dirs {
+            assert_eq!(g.excludes_dir(d), x.excludes_dir(d), "folder {w:?} / {r:?} on {d:?}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 1000, "{compared}");
+}

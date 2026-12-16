@@ -101,15 +101,19 @@ class SorterRound2Test {
 
     @Test
     fun patternBoxesConvertLikeFilePipe() {
-        assertEquals("^IMG_.*\\.jpg$\n\n^a?b$".replace("?", "."), SortPatterns.toRegex("IMG_*.jpg\n\na?b", folders = false))
-        assertEquals("^\\(1\\)\\+$", SortPatterns.toRegex("(1)+", folders = false))
-        assertEquals("^cache$/\n/^to.*$/\n^\\.x$", SortPatterns.toRegex("cache/\n/to*/\n.x", folders = true))
-        val (back, kept) = SortPatterns.toWildcards("^IMG_.*\\.jpg$\n\\d{4}\n/^to.*$/", folders = true)
-        assertEquals("IMG_*.jpg\n\\d{4}\n/to*/", back)
-        assertEquals(listOf(2), kept)
+        fun re(t: String, folders: Boolean) = SortPatterns.convert(t, folders, toRegex = true).text
+        fun wc(t: String, folders: Boolean) = SortPatterns.convert(t, folders, toRegex = false)
+        assertEquals("(?s)^IMG_.*\\.jpg$\n\n(?s)^a.b$", re("IMG_*.jpg\n\na?b", false))
+        assertEquals("(?s)^\\(1\\)\\+$", re("(1)+", false))
+        assertEquals("(?s)^cache$/\n/(?s)^to.*$/\n(?s)^\\.x$", re("cache/\n/to*/\n.x", true))
+        // one real RegEx line refuses the whole switch; the text is not rewritten
+        val refused = wc("(?s)^IMG_.*\\.jpg$\n\\d{4}\n/(?s)^to.*$/", true)
+        assertNull(refused.text)
+        assertEquals(listOf(2), refused.badLines)
+        assertEquals("IMG_*.jpg\n/to*/", wc("(?s)^IMG_.*\\.jpg$\n/(?s)^to.*$/", true).text)
         // round trip for any wildcard text
         for (w in listOf("*.tmp", "a?c", "x(1)[2]{3}^$|+.y", "/cache/", "a/b*/")) {
-            assertEquals(w, SortPatterns.toWildcards(SortPatterns.toRegex(w, true), true).first)
+            assertEquals(w, wc(re(w, true)!!, true).text)
         }
         assertEquals(listOf("a", "b c"), SortPatterns.lines("  a \n\n b c\n"))
         assertTrue(SortPatterns.isFolderLine("x/", regex = true))
@@ -148,7 +152,7 @@ class SorterRound2Test {
         r!!
         assertEquals(listOf("^a"), r.namePatterns)
         assertTrue(r.nameRegex && r.excludeRegex)
-        assertEquals(listOf("^.*\\.bak$", "^draft", "^cache$/", "/^top$/"), r.excludePatterns)
+        assertEquals(listOf("(?s)^.*\\.bak$", "^draft", "(?s)^cache$/", "/(?s)^top$/"), r.excludePatterns)
         assertFalse(r.enabled)
         assertEquals(3, r.minAgeDays)
     }

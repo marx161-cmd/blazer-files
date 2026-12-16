@@ -269,8 +269,11 @@ data class SortRuleSpec(
             // One switch for the Exclude box: RegEx when either part needs it.
             val exRegex = fileRe || dirRe
             val folderLines = dirEx.map { it.trimEnd('/') + "/" }
-            val exclude = (if (exRegex && !fileRe) fileEx.map { SortPatterns.toRegex(it, false) } else fileEx) +
-                (if (exRegex && !dirRe) folderLines.map { SortPatterns.toRegex(it, true) } else folderLines)
+            val fileLines = (if (exRegex && !fileRe) SortPatterns.toRegexLines(fileEx, false) else fileEx)
+                ?: return null to "exclude pattern cannot be rewritten as RegEx exactly"
+            val dirLines = (if (exRegex && !dirRe) SortPatterns.toRegexLines(folderLines, true) else folderLines)
+                ?: return null to "folder pattern cannot be rewritten as RegEx exactly"
+            val exclude = fileLines + dirLines
             val conflict = Conflict.values().firstOrNull { it.serde == MiniJson.str(json["conflict"]) } ?: Conflict.SKIP
             fun optLong(v: Any?): Long? = (v as? Long)?.takeIf { it >= 0 }
             return SortRuleSpec(
@@ -317,17 +320,18 @@ data class SortRuleSpec(
                 }
             }
             val regex = parts.any { it.second }
-            val lines = parts.flatMap { (ls, re) ->
+            val lines = ArrayList<String>()
+            for ((ls, re) in parts) {
                 if (regex && !re) {
-                    ls.map {
-                        // a folder glob keeps its `/` marker through the rewrite
-                        if (folders) SortPatterns.toRegex(it.trimEnd('/') + "/", true).trimEnd('/') else SortPatterns.toRegex(it, false)
-                    }
+                    // a folder glob keeps its `/` marker through the rewrite
+                    val marked = if (folders) ls.map { it.trimEnd('/') + "/" } else ls
+                    val conv = SortPatterns.toRegexLines(marked, folders) ?: return null
+                    lines.addAll(if (folders) conv.map { it.trimEnd('/') } else conv)
                 } else {
-                    ls
+                    lines.addAll(ls)
                 }
-            }.map { it.trim() }.filter { it.isNotEmpty() }
-            return lines to regex
+            }
+            return lines.map { it.trim() }.filter { it.isNotEmpty() } to regex
         }
 
         /**

@@ -13,8 +13,17 @@ package dev.blazer.files.logic
  *   folder directly in it).  In RegEx mode an escaped `\/` at the end is a
  *   literal slash, not a folder line.
  * - flipping the switch rewrites the box so the rule matches exactly the same
- *   names: every wildcard has a RegEx (`IMG_*` -> `^IMG_.*$`); a RegEx turns
- *   back only when it is one of those, other lines stay and are reported.
+ *   names: every wildcard has a RegEx (`IMG_*` -> `(?s)^IMG_.*$`; `(?s)` so
+ *   `.` also matches a line break inside a name, as `*` and `?` do).  If ANY
+ *   line cannot be rewritten exactly (a real RegEx, a blank line, a folder
+ *   line naming no folder, …) the switch is refused as a whole ([convert]
+ *   names the lines) and the box stays as it is.
+ *
+ * Exact here means: the same names for the Rust matcher (`fs_sort::compile`,
+ * `glob_match` vs the `regex` crate, case-insensitive both).  The one known
+ * difference left is Unicode case mapping beyond simple 1:1 folding (Turkish
+ * dotted I, final sigma, long s), where the wildcard lower-cases the whole
+ * name and the RegEx folds per character.
  *
  * Our own code; the behaviour mirrors FilePipe's `FileScanFilters.kt`.
  */
@@ -25,6 +34,9 @@ object SortPatterns {
 
     /** RegEx syntax with no wildcard counterpart (besides `.` and `.*`). */
     private const val REGEX_ONLY = "()[]^$+{}|*?"
+
+    /** Every converted RegEx starts with this: `.` matches any character, line breaks too. */
+    const val DOT_ALL = "(?s)"
 
     /** The patterns of a box: trimmed, non-blank lines. */
     fun lines(text: String): List<String> = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -38,7 +50,7 @@ object SortPatterns {
     fun splitExclude(lines: List<String>, regex: Boolean): Pair<List<String>, List<String>> =
         lines.partition { !isFolderLine(it, regex) }
 
-    /** The RegEx body for a wildcard, without anchors. */
+    /** The RegEx body for a wildcard, without anchors and flag. */
     fun globToRegexBody(glob: String): String = buildString {
         for (c in glob) {
             when {
@@ -50,10 +62,18 @@ object SortPatterns {
         }
     }
 
-    /** The wildcard a `^…$` RegEx stands for when it is exactly [globToRegexBody]'s output, else null. */
+    /** The RegEx matching exactly the names a wildcard matches. */
+    fun globToRegex(glob: String): String = DOT_ALL + "^" + globToRegexBody(glob) + "$"
+
+    /**
+     * The wildcard a RegEx stands for when it is exactly [globToRegex]'s
+     * output, else null.  A RegEx without `(?s)` is not one: its `.` does not
+     * match a line break, a wildcard's `?` does.
+     */
     fun regexToWildcard(regex: String): String? {
-        if (regex.length < 2 || !regex.startsWith('^') || !regex.endsWith('$')) return null
-        val inner = regex.substring(1, regex.length - 1)
+        val head = DOT_ALL + "^"
+        if (regex.length < head.length + 1 || !regex.startsWith(head) || !regex.endsWith('$')) return null
+        val inner = regex.substring(head.length, regex.length - 1)
         val out = StringBuilder()
         var i = 0
         while (i < inner.length) {
@@ -82,42 +102,67 @@ object SortPatterns {
         return out.toString()
     }
 
-    private fun lineToRegex(line: String, folders: Boolean): String {
-        val p = line.trim()
-        if (folders && isFolderLine(p, regex = false)) {
-            val folder = p.trimEnd('/')
+    /** One wildcard line as RegEx, or null when it cannot be one exactly. */
+    private fun lineToRegex(line: String, folders: Boolean): String? {
+        if (line.isBlank()) return null
+        if (folders && isFolderLine(line, regex = false)) {
+            val folder = line.trimEnd('/')
             val rooted = folder.startsWith('/')
             val body = folder.trimStart('/')
-            if (body.isEmpty()) return p
-            return (if (rooted) "/" else "") + "^" + globToRegexBody(body) + "$/"
+            if (body.isBlank()) return null
+            return (if (rooted) "/" else "") + globToRegex(body) + "/"
         }
-        return "^" + globToRegexBody(p) + "$"
+        return globToRegex(line)
     }
 
+    /** One RegEx line as wildcard, or null when it cannot be one exactly. */
     private fun lineToWildcard(line: String, folders: Boolean): String? {
-        val p = line.trim()
-        if (folders && isFolderLine(p, regex = true)) {
-            val folder = p.trimEnd('/')
+        if (line.isBlank()) return null
+        if (folders && isFolderLine(line, regex = true)) {
+            val folder = line.trimEnd('/')
             val rooted = folder.startsWith('/')
-            val w = regexToWildcard(folder.trimStart('/')) ?: return null
+            val body = folder.trimStart('/')
+            if (body.isBlank()) return null
+            val w = regexToWildcard(body) ?: return null
+            if (w.isBlank() || w.endsWith('/')) return null
             return (if (rooted) "/" else "") + w + "/"
         }
-        return regexToWildcard(p)
+        val w = regexToWildcard(line) ?: return null
+        // a file line must stay a file line (a wildcard ending in `/` is a folder)
+        if (folders && isFolderLine(w, regex = false)) return null
+        // a leading `/` belongs to folder lines only; as a file name it never matches either way
+        return w
     }
-
-    /** A box's text for RegEx on: each wildcard line as the RegEx matching the same names. */
-    fun toRegex(text: String, folders: Boolean): String =
-        text.lines().joinToString("\n") { if (it.isBlank()) it else lineToRegex(it, folders) }
 
     /**
-     * A box's text for RegEx off.  Lines that are no wildcard in disguise stay
-     * as typed; their 1-based numbers come back as the second value.
+     * The result of flipping a box's RegEx switch: the new text, or null with
+     * the 1-based numbers of the lines that cannot be rewritten exactly.
      */
-    fun toWildcards(text: String, folders: Boolean): Pair<String, List<Int>> {
+    data class Conversion(val text: String?, val badLines: List<Int>)
+
+    /**
+     * A box's text rewritten for RegEx on ([toRegex] true) or off, all lines
+     * or none: any line that cannot be rewritten exactly — checked both ways,
+     * a line must also turn back into itself — refuses the whole switch.
+     * Fully empty lines stay as they are.
+     */
+    fun convert(text: String, folders: Boolean, toRegex: Boolean): Conversion {
         val bad = ArrayList<Int>()
         val out = text.lines().mapIndexed { i, line ->
-            if (line.isBlank()) line else lineToWildcard(line, folders) ?: line.trim().also { bad.add(i + 1) }
+            if (line.isEmpty()) return@mapIndexed line
+            val there = if (toRegex) lineToRegex(line, folders) else lineToWildcard(line, folders)
+            val back = there?.let { if (toRegex) lineToWildcard(it, folders) else lineToRegex(it, folders) }
+            if (there == null || back != line) {
+                bad.add(i + 1)
+                line
+            } else {
+                there
+            }
         }
-        return out.joinToString("\n") to bad
+        return if (bad.isEmpty()) Conversion(out.joinToString("\n"), emptyList()) else Conversion(null, bad)
     }
+
+    /** [convert] to RegEx of single lines; null when any cannot be rewritten exactly. */
+    fun toRegexLines(lines: List<String>, folders: Boolean): List<String>? =
+        if (lines.isEmpty()) emptyList() else convert(lines.joinToString("\n"), folders, toRegex = true).text?.lines()
 }

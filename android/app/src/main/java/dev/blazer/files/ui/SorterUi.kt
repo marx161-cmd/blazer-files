@@ -369,17 +369,30 @@ class SorterUi(
         setText(value.joinToString("\n"))
     }
 
-    /** A RegEx switch that rewrites its box (FilePipe: the rule keeps matching the same names). */
+    /**
+     * A RegEx switch that rewrites its box so the rule keeps matching exactly
+     * the same names (FilePipe).  If any line cannot be rewritten exactly, the
+     * switch is refused: it flips back, the text stays untouched, and the
+     * lines are named (a wildcard left over from a RegEx would match other
+     * names — for an Exclude box of a Delete rule, trash more files).
+     */
     private fun regexSwitch(box: EditText, on: Boolean, folders: Boolean) = CheckBox(activity).apply {
         text = ctx.getString(R.string.sorter_regex)
         isChecked = on
-        setOnCheckedChangeListener { _, checked ->
-            if (checked) {
-                box.setText(SortPatterns.toRegex(box.text.toString(), folders))
+        var reverting = false
+        setOnCheckedChangeListener { button, checked ->
+            if (reverting) return@setOnCheckedChangeListener
+            val c = SortPatterns.convert(box.text.toString(), folders, toRegex = checked)
+            if (c.text == null) {
+                reverting = true
+                button.isChecked = !checked
+                reverting = false
+                val why = ctx.getString(R.string.sorter_regex_kept, c.badLines.joinToString(", "))
+                box.error = why
+                toast(why)
             } else {
-                val (text, kept) = SortPatterns.toWildcards(box.text.toString(), folders)
-                box.setText(text)
-                if (kept.isNotEmpty()) toast(ctx.getString(R.string.sorter_regex_kept, kept.joinToString(", ")))
+                box.setText(c.text)
+                box.error = null
             }
         }
     }

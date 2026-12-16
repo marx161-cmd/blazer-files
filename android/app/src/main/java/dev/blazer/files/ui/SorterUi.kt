@@ -1035,13 +1035,17 @@ class SorterUi(
             val bytes = NativeBridge.nativeSortHistory(journal)
             val runs = bytes?.let { MiniJson.arr(MiniJson.parse(String(it, Charsets.UTF_8))) }.orEmpty()
                 .map { MiniJson.obj(it) }
+            // S3: a scheduled run that could not start is never silent
+            val failed = SorterSchedules.failures(ctx).map { (at, rule, why) ->
+                ctx.getString(R.string.sorter_history_sched_failed, Format.date(at * 1_000_000L), rule.ifEmpty { "schedule" }, why)
+            }
             Core.main {
                 if (activity.isFinishing) return@main
                 val builder = AlertDialog.Builder(activity).setTitle(R.string.sorter_history)
-                if (runs.isEmpty()) {
+                if (runs.isEmpty() && failed.isEmpty()) {
                     builder.setMessage(R.string.sorter_history_empty)
                 } else {
-                    val labels = runs.map { r ->
+                    val labels = failed + runs.map { r ->
                         val id = MiniJson.long(r["run_id"])
                         val done = MiniJson.long(r["done"])
                         val undone = MiniJson.long(r["undone"])
@@ -1064,21 +1068,35 @@ class SorterUi(
                             if (held > 0) append(" · ").append(ctx.getString(R.string.sorter_history_held, held))
                             if (undone > 0) append(" · undone ").append(undone)
                         }
-                    }.toTypedArray()
-                    builder.setItems(labels) { _, which -> confirmUndo(runs[which]) }
+                    }
+                    builder.setItems(labels.toTypedArray()) { _, which ->
+                        if (which < failed.size) clearScheduleFailures() else confirmUndo(runs[which - failed.size])
+                    }
                 }
                 builder.setNeutralButton(R.string.sorter_trash) { _, _ -> showTrash() }
                 builder.setNegativeButton(R.string.action_cancel) { _, _ -> onClose?.invoke() ?: showRules() }
                 builder.setOnCancelListener { onClose?.invoke() }
                 val dialog = builder.show()
                 val at = runs.indexOfFirst { MiniJson.long(it["run_id"]) == focus }
-                if (at >= 0) dialog.listView?.setSelection(at)
+                if (at >= 0) dialog.listView?.setSelection(at + failed.size)
             }
         }
     }
 
     /** Null = the source volume's own `.blazer-trash` (chosen in Rust). */
     private fun trashBytes(): ByteArray? = null
+
+    /** Tapping a "scheduled run could not start" note offers to clear the notes. */
+    private fun clearScheduleFailures() {
+        AlertDialog.Builder(activity)
+            .setMessage(R.string.sorter_history_sched_failed_clear)
+            .setPositiveButton(R.string.action_ok) { _, _ ->
+                SorterSchedules.clearFailures(ctx)
+                showHistory()
+            }
+            .setNegativeButton(R.string.action_cancel) { _, _ -> showHistory() }
+            .show()
+    }
 
     /** The trash's size, and Empty trash (asks first; runs in it can no longer be undone). */
     private fun showTrash() {

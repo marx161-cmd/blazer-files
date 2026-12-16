@@ -6,10 +6,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.PersistableBundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -19,6 +25,8 @@ import dev.blazer.files.NativeBridge
 import dev.blazer.files.R
 import dev.blazer.files.logic.MiniJson
 import dev.blazer.files.logic.SortRuleSpec
+import dev.blazer.files.wire.JobSnapshot
+import java.time.ZoneId
 
 /**
  * Sort on arrival.  While at least one rule is on and set to "run on
@@ -49,17 +57,16 @@ import dev.blazer.files.logic.SortRuleSpec
  * that run ([SorterHistoryActivity]).  A thread waits in Rust for finished runs
  * (`nativeSortEventsWait`, no wake-ups while none finishes).
  *
- * Schedules: a rule with a schedule keeps this service up too.  Each tick
- * (service start = boot / app update / rule change, the alarm, the 6-hour
- * sweep) runs every scheduled rule whose next slot has passed — once, however
- * many slots were missed — as a background run (plan + run in one go: Delete
- * into the trash, journal + Undo, files undone by hand left alone, a run with
- * nothing to do starts no job), then arms ONE inexact allow-while-idle
- * RTC_WAKEUP alarm ([SorterAlarmReceiver]) for the earliest next slot.  The
- * slot base (last run, or when the schedule was set or turned on) lives in
- * [SCHED_PREFS]; changing the schedule or turning the rule off resets it, so
- * an edit never runs at once.  Alarms do not survive a reboot: the boot
- * receiver starts the service, whose first tick runs missed slots and re-arms.
+ * Schedules ([SorterSchedules]): each tick (service start = boot / app
+ * update / rule change, the 6-hour sweep) runs every scheduled rule whose
+ * next slot has passed — once, however many slots were missed — as a
+ * background run (plan + run in one go: Delete into the trash, journal +
+ * Undo, files undone by hand left alone, a run with nothing to do starts no
+ * job), and arms ONE inexact allow-while-idle RTC_WAKEUP alarm for the
+ * earliest next slot.  The alarm ([SorterAlarmReceiver]) does NOT depend on
+ * this service: on Android 12+ an inexact alarm may not start a foreground
+ * service from the background, so the receiver re-arms first and hands the
+ * due rules to a JobScheduler job ([SorterScheduleJob]) that runs them.
  *
  * All watcher bookkeeping happens on `Core.background` (one thread).
  */
@@ -91,6 +98,8 @@ class SorterService : Service() {
                 expireTrash()
                 catchUp(SorterStore.rules(this@SorterService).filter { it.watched })
                 tickSchedules()
+                // a source folder that went away makes its rule partial (S4b)
+                refreshStatus()
             }
             handler.postDelayed(this, CATCH_UP_MS)
         }
@@ -195,61 +204,14 @@ class SorterService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    /** The alarm went off: run the due scheduled rules, then [done]. */
-    fun alarm(done: () -> Unit) {
-        Core.background {
-            try {
-                tickSchedules()
-            } finally {
-                done()
-            }
-        }
-    }
-
     /**
      * Background thread: run each scheduled rule whose next slot has passed
-     * (once), then arm the alarm for the earliest next slot (or cancel it).
+     * (once) and arm the alarm for the earliest next slot (or cancel it).
      */
     private fun tickSchedules() {
-        val prefs = getSharedPreferences(SCHED_PREFS, MODE_PRIVATE)
-        val now = System.currentTimeMillis()
-        val rules = SorterStore.rules(this).filter { it.scheduled }
-        val edit = prefs.edit()
-        // a rule off, deleted or without a schedule starts afresh when it comes back
-        val keep = rules.map { it.id.toString() }.toSet()
-        for (k in prefs.all.keys) if (k.substringAfter('_') !in keep) edit.remove(k)
-        var next: Long? = null
-        for (rule in rules) {
-            val s = rule.schedule ?: continue
-            val sig = s.encode()
-            var base = prefs.getLong("base_${rule.id}", -1L)
-            // new, changed, or the clock went back past it: from now on
-            if (prefs.getString("sig_${rule.id}", null) != sig || base < 0 || base > now) {
-                base = now
-                edit.putString("sig_${rule.id}", sig).putLong("base_${rule.id}", base)
-            }
-            if (now >= s.nextAfter(base)) {
-                val job = NativeBridge.nativeSortRunBackground(
-                    Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), journal(), trash(), TRIGGER_SCHEDULE,
-                )
-                when {
-                    job > 0 -> Log.i(TAG, "scheduled run of rule ${rule.id}: job $job")
-                    job < 0 -> Log.w(TAG, "scheduled run of rule ${rule.id} failed: ${Core.lastError()}")
-                }
-                base = now
-                edit.putLong("base_${rule.id}", base)
-            }
-            val at = s.nextAfter(base)
-            next = if (next == null) at else minOf(next, at)
-        }
-        edit.apply()
-        scheduledCount = rules.size
-        val alarms = getSystemService(AlarmManager::class.java)
-        val pi = PendingIntent.getBroadcast(
-            this, 0, Intent(this, SorterAlarmReceiver::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        if (next == null) alarms.cancel(pi) else alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pi)
+        val due = SorterSchedules.tick(this, run = true)
+        scheduledCount = SorterStore.rules(this).count { it.scheduled }
+        for (rule in due) SorterSchedules.runNow(this, rule)
     }
 
     /** Background thread: match the running watchers to the stored rules. */
@@ -404,10 +366,7 @@ class SorterService : Service() {
         /** Catch-up period (deferred while the phone sleeps; that is fine). */
         const val CATCH_UP_MS = 6L * 60 * 60 * 1000
 
-        /** Slot bases of scheduled rules: `sig_<id>` (the schedule) and `base_<id>` (ms). */
-        const val SCHED_PREFS = "sorter_schedule"
-
-        /** The running service, for the alarm (main thread writes). */
+        /** The running service (main thread writes). */
         @Volatile
         var instance: SorterService? = null
             private set
@@ -433,27 +392,236 @@ class SorterService : Service() {
 }
 
 /**
- * A scheduled rule's slot (the inexact alarm [SorterService] arms).  The
- * running service runs the due rules; if it is not running (killed), it is
- * started and its first tick does the same.
+ * A scheduled rule's slot (the inexact alarm [SorterSchedules] arms).  It never
+ * relies on starting the foreground service (not allowed from an inexact
+ * alarm on Android 12+): the next alarm is armed FIRST, then the due rules go
+ * to a JobScheduler job ([SorterScheduleJob]); a failure is logged and shows
+ * in the History ("scheduled run could not start").
  */
 class SorterAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val service = SorterService.instance
-        if (service == null) {
-            SorterService.sync(context)
-            return
-        }
+        val app = context.applicationContext
         val pending = goAsync()
-        service.alarm { pending.finish() }
+        Thread({
+            try {
+                val due = SorterSchedules.tick(app, run = true)
+                if (due.isNotEmpty()) SorterSchedules.enqueue(app, due)
+            } catch (e: Throwable) {
+                Log.w("blazer-sorter", "schedule alarm: $e")
+                SorterSchedules.recordFailure(app, null, e.toString())
+            } finally {
+                pending.finish()
+            }
+        }, "blazer-sort-alarm").start()
     }
 }
 
-/** Boot and app update: bring the on-arrival and scheduled rules back. */
+/**
+ * Boot, app update, clock or time zone change: re-arm the schedule alarm
+ * first (a changed clock moves every slot; alarms do not survive a reboot),
+ * then bring the on-arrival and scheduled rules back.
+ */
 class SorterBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> SorterService.sync(context)
+            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED,
+            Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
+                val app = context.applicationContext
+                val pending = goAsync()
+                Thread({
+                    try {
+                        runCatching { SorterSchedules.tick(app, run = false) }
+                            .onFailure { Log.w("blazer-sorter", "re-arm: $it") }
+                        // these broadcasts may start a foreground service
+                        SorterService.sync(app)
+                    } finally {
+                        pending.finish()
+                    }
+                }, "blazer-sort-boot").start()
+            }
         }
+    }
+}
+
+/**
+ * Runs the scheduled rules an alarm found due (rule ids in the extras), as
+ * background runs, and stays until their jobs end (at most [MAX_WAIT_MS]).
+ * A rule that cannot start is recorded for the History.
+ */
+class SorterScheduleJob : JobService() {
+    override fun onStartJob(params: JobParameters): Boolean {
+        val ids = params.extras.getLongArray(EXTRA_RULES)?.toSet().orEmpty()
+        Thread({
+            try {
+                val rules = SorterStore.rules(this).filter { it.id in ids && it.scheduled }
+                val jobs = rules.mapNotNull { SorterSchedules.runNow(this, it).takeIf { j -> j > 0 } }
+                val t0 = System.currentTimeMillis()
+                while (jobs.any { running(it) } && System.currentTimeMillis() - t0 < MAX_WAIT_MS) Thread.sleep(1000)
+            } catch (e: Throwable) {
+                Log.w("blazer-sorter", "schedule job: $e")
+                SorterSchedules.recordFailure(this, null, e.toString())
+            } finally {
+                jobFinished(params, false)
+            }
+        }, "blazer-sort-schedule").start()
+        return true
+    }
+
+    /** The runs go on in the process; nothing to reschedule. */
+    override fun onStopJob(params: JobParameters): Boolean = false
+
+    private fun running(job: Long): Boolean =
+        NativeBridge.nativeJobSnapshot(Core.ctx, job)?.let { JobSnapshot.decode(it) }?.isFinished == false
+
+    companion object {
+        const val EXTRA_RULES = "rules"
+        const val JOB_ID = 0x50f8
+        private const val MAX_WAIT_MS = 9L * 60 * 1000
+    }
+}
+
+/**
+ * The schedule clock, pure (tested): per scheduled rule a slot base and the
+ * schedule it was set for.  A rule new, changed, turned on or imported starts
+ * from now (never runs at once); a clock set back past the base starts from
+ * now too; a slot that has passed runs ONCE, however many were missed (also
+ * after a clock jump forward), and the base becomes now.
+ */
+object ScheduleClock {
+    data class Slot(val sig: String, val base: Long)
+
+    /** [due] to run now, the new [slots] (rules no longer scheduled dropped), the [next] alarm. */
+    data class Tick(val due: List<SortRuleSpec>, val slots: Map<Long, Slot>, val next: Long?)
+
+    fun tick(rules: List<SortRuleSpec>, slots: Map<Long, Slot>, now: Long, run: Boolean, zone: ZoneId = ZoneId.systemDefault()): Tick {
+        val out = HashMap<Long, Slot>()
+        val due = ArrayList<SortRuleSpec>()
+        var next: Long? = null
+        for (rule in rules) {
+            if (!rule.scheduled) continue
+            val s = rule.schedule ?: continue
+            val sig = s.encode()
+            var base = slots[rule.id]?.takeIf { it.sig == sig && it.base <= now }?.base ?: now
+            if (run && now >= s.nextAfter(base, zone)) {
+                due.add(rule)
+                base = now
+            }
+            out[rule.id] = Slot(sig, base)
+            val at = s.nextAfter(base, zone)
+            next = if (next == null) at else minOf(next, at)
+        }
+        return Tick(due, out, next)
+    }
+}
+
+/** The schedule's state ([ScheduleClock] slots in [PREFS]), alarm and failures. */
+object SorterSchedules {
+    private const val TAG = "blazer-sorter"
+
+    /** Slot bases: `sig_<id>` (the schedule) and `base_<id>` (ms). */
+    const val PREFS = "sorter_schedule"
+
+    /** "scheduled run could not start" records for the History. */
+    private const val FAIL_PREFS = "sorter_schedule_failures"
+    private const val FAILS_KEPT = 20
+    private val LOCK = Any()
+
+    /**
+     * Takes the due rules (with [run]; their base becomes now) and ARMS the
+     * next alarm before anything runs.  Serialized: an alarm and the service
+     * never both take the same slot.
+     */
+    fun tick(context: Context, run: Boolean): List<SortRuleSpec> = synchronized(LOCK) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val slots = HashMap<Long, ScheduleClock.Slot>()
+        for (k in prefs.all.keys) {
+            val id = k.substringAfter('_').toLongOrNull() ?: continue
+            if (!k.startsWith("base_")) continue
+            val sig = prefs.getString("sig_$id", null) ?: continue
+            slots[id] = ScheduleClock.Slot(sig, prefs.getLong(k, -1L))
+        }
+        val t = ScheduleClock.tick(SorterStore.rules(context), slots, System.currentTimeMillis(), run)
+        val edit = prefs.edit().clear()
+        for ((id, slot) in t.slots) edit.putString("sig_$id", slot.sig).putLong("base_$id", slot.base)
+        edit.commit()
+        arm(context, t.next)
+        t.due
+    }
+
+    private fun arm(context: Context, at: Long?) {
+        val alarms = context.getSystemService(AlarmManager::class.java)
+        val pi = PendingIntent.getBroadcast(
+            context, 0, Intent(context, SorterAlarmReceiver::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (at == null) alarms.cancel(pi) else alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+    }
+
+    /** Starts [rule]'s background run here and now; its job (0 nothing to do / queued, -1 failed and recorded). */
+    fun runNow(context: Context, rule: SortRuleSpec): Long {
+        val job = runCatching {
+            NativeBridge.nativeSortRunBackground(
+                Core.ctx,
+                rule.toJson().toByteArray(Charsets.UTF_8),
+                SorterStore.journal(context).absolutePath.toByteArray(Charsets.UTF_8),
+                null,
+                SorterService.TRIGGER_SCHEDULE,
+            )
+        }.getOrElse {
+            recordFailure(context, rule, it.toString())
+            return -1
+        }
+        when {
+            job > 0 -> Log.i(TAG, "scheduled run of rule ${rule.id}: job $job")
+            job < 0 -> recordFailure(context, rule, Core.lastError())
+        }
+        return job
+    }
+
+    /** Hands [due] to the JobScheduler job (merged with one still pending). */
+    fun enqueue(context: Context, due: List<SortRuleSpec>) {
+        val js = context.getSystemService(JobScheduler::class.java)
+        val ids = (js.getPendingJob(SorterScheduleJob.JOB_ID)?.extras?.getLongArray(SorterScheduleJob.EXTRA_RULES)?.toList().orEmpty() +
+            due.map { it.id }).distinct().toLongArray()
+        val extras = PersistableBundle().apply { putLongArray(SorterScheduleJob.EXTRA_RULES, ids) }
+        val component = ComponentName(context, SorterScheduleJob::class.java)
+        // expedited first (runs at once); without quota a plain job with a deadline
+        val expedited = JobInfo.Builder(SorterScheduleJob.JOB_ID, component).setExtras(extras).setExpedited(true).build()
+        var result = runCatching { js.schedule(expedited) }.getOrDefault(JobScheduler.RESULT_FAILURE)
+        if (result != JobScheduler.RESULT_SUCCESS) {
+            val plain = JobInfo.Builder(SorterScheduleJob.JOB_ID, component).setExtras(extras)
+                .setOverrideDeadline(10L * 60 * 1000).build()
+            result = runCatching { js.schedule(plain) }
+                .onFailure { Log.w(TAG, "schedule job: $it") }
+                .getOrDefault(JobScheduler.RESULT_FAILURE)
+        }
+        if (result != JobScheduler.RESULT_SUCCESS) {
+            for (rule in due) recordFailure(context, rule, "the system refused the job")
+        }
+    }
+
+    /** Logs and keeps "scheduled run could not start" for the History (the last [FAILS_KEPT]). */
+    fun recordFailure(context: Context, rule: SortRuleSpec?, why: String) {
+        Log.w(TAG, "scheduled run of ${rule?.name ?: "the schedule"} could not start: $why")
+        synchronized(LOCK) {
+            val prefs = context.getSharedPreferences(FAIL_PREFS, Context.MODE_PRIVATE)
+            val line = listOf(System.currentTimeMillis().toString(), rule?.name.orEmpty(), why.replace('\n', ' '))
+                .joinToString("\t")
+            val all = (prefs.getString("list", "").orEmpty().lines().filter { it.isNotBlank() } + line).takeLast(FAILS_KEPT)
+            prefs.edit().putString("list", all.joinToString("\n")).commit()
+        }
+    }
+
+    /** The recorded failures, newest first: (time ms, rule name, why). */
+    fun failures(context: Context): List<Triple<Long, String, String>> =
+        context.getSharedPreferences(FAIL_PREFS, Context.MODE_PRIVATE).getString("list", "").orEmpty()
+            .lines().filter { it.isNotBlank() }.mapNotNull {
+                val f = it.split('\t', limit = 3)
+                val t = f.getOrNull(0)?.toLongOrNull() ?: return@mapNotNull null
+                Triple(t, f.getOrNull(1).orEmpty(), f.getOrNull(2).orEmpty())
+            }.reversed()
+
+    fun clearFailures(context: Context) {
+        context.getSharedPreferences(FAIL_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
     }
 }

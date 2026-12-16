@@ -244,6 +244,8 @@
     <string name="sorter_preview_title">Preview · %1$s</string>
     <string name="sorter_plan_counts">%1$d to %2$s · %3$d replace · %4$d skip · %5$d not matching</string>
     <string name="sorter_history_empty">No runs yet.</string>
+    <string name="sorter_history_sched_failed">⚠ %1$s · %2$s: scheduled run could not start (%3$s)</string>
+    <string name="sorter_history_sched_failed_clear">Clear these notes?</string>
     <string name="sorter_nothing_to_undo">Nothing left to undo in this run</string>
     <string name="sorter_undo">Undo run</string>
     <string name="sorter_undo_message">Put back the %1$d files of “%2$s”?</string>

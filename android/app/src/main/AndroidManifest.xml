@@ -62,14 +62,25 @@
             android:name=".ui.SorterAlarmReceiver"
             android:exported="false" />
 
+        <!-- Boot, app update, clock / time zone change: re-arm the schedule
+             alarm and bring the sorter service back (ui/SorterService). -->
         <receiver
             android:name=".ui.SorterBootReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
+
+        <!-- Runs the scheduled sorter rules an alarm found due (an inexact
+             alarm may not start a foreground service; ui/SorterService). -->
+        <service
+            android:name=".ui.SorterScheduleJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <provider
             android:name=".provider.BlazerDocumentsProvider"

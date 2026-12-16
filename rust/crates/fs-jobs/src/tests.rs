@@ -1965,3 +1965,69 @@ mod outcomes_listing {
         assert_eq!(d.dst_state, Presence::Present, "created before the listing failed");
     }
 }
+
+mod listing_retry {
+    use super::*;
+
+    #[test]
+    fn retry_after_a_listing_error_lists_again_without_a_loop_or_a_conflict() {
+        use std::os::unix::fs::PermissionsExt;
+        if read_uid() == 0 {
+            eprintln!("skipping: root lists a mode-000 folder");
+            return;
+        }
+        let (t, engine) = local_env();
+        let src = t.path().join("shut");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("x"), b"x").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        // Listable for the scan, then not for the transfer: answer the scan
+        // question only after closing it.
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let id = engine.submit(JobSpec::Copy { sources: vec![loc(&src)], target_dir: loc(&dst), preserve: Preserve::Basic });
+        // Scan error (listing) first: skip it, the transfer lists again.
+        let (q1, r1) = wait_parked(&engine, id);
+        assert_eq!(r1.kind, Q_ERROR);
+        answer_job(&engine, id, q1, Answer::Skip { all: false });
+        // The transfer's listing error: open the folder, then Retry.
+        let (q2, r2) = wait_next_question(&engine, id, Some(q1));
+        assert_eq!(r2.kind, Q_ERROR, "a listing error, not a conflict");
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        answer_job(&engine, id, q2, Answer::Retry);
+        assert_eq!(wait_finished(&engine, id), STATE_DONE, "{:?}", engine.job_error(id));
+        assert!(engine.question(id).is_none());
+        assert_eq!(std::fs::read(dst.join("shut/x")).unwrap(), b"x");
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1, "no second folder");
+        let r = engine.item_report(id).unwrap();
+        assert_eq!(r.items[0].outcome, crate::outcome::ItemOutcome::Done);
+        assert!(r.items[0].complete);
+        assert_eq!(engine.snapshot(id).unwrap().errors, 2, "the two answered errors");
+    }
+
+    #[test]
+    fn retry_after_a_failed_mkdir_creates_the_folder_instead_of_reporting_a_loop() {
+        use std::os::unix::fs::PermissionsExt;
+        if read_uid() == 0 {
+            eprintln!("skipping: root writes into a mode-500 folder");
+            return;
+        }
+        let (t, engine) = local_env();
+        let src = t.path().join("dir");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("x"), b"x").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let id = engine.submit(JobSpec::Copy { sources: vec![loc(&src)], target_dir: loc(&dst), preserve: Preserve::Basic });
+        let (q, r) = wait_parked(&engine, id);
+        assert_eq!(r.kind, Q_ERROR);
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+        answer_job(&engine, id, q, Answer::Retry);
+        assert_eq!(wait_finished(&engine, id), STATE_DONE, "{:?}", engine.job_error(id));
+        assert_eq!(std::fs::read(dst.join("dir/x")).unwrap(), b"x");
+        let rep = engine.item_report(id).unwrap();
+        assert_eq!(rep.items[0].outcome, crate::outcome::ItemOutcome::Done);
+        assert!(rep.items[0].complete);
+    }
+}

@@ -13,21 +13,24 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
 
 ## 1. Browser basics (biggest gaps)
 
-- [ ] **Open a file.** Tapping a file only ticks it; Open exists only for
-      Immich files (`ui/PaneFragment.kt:1063`, row menu `:1200-1266`). S-M
-- [ ] Share (`ACTION_SEND`) selected files. S
-- [ ] Name dialogs close before the core answers "exists", the typed name is
-      lost (`ui/PaneActivity.kt:507` New, `:547` Rename). S
-- [ ] Back goes up a folder / back action setting. S
+- [x] **Open a file.** (2026-12-16, branch `round1-browser`) Tap opens with
+      nothing ticked, icon tap ticks; row menu Open / Open with… for every
+      provider-served kind (not inside archives).
+- [x] Share (`ACTION_SEND`) selected files. (2026-12-16: row menu + strip "Share")
+- [x] Name dialogs close before the core answers "exists", the typed name is
+      lost (`ui/PaneActivity.kt:507` New, `:547` Rename). S (2026-12-16: stay
+      open until the job succeeded)
+- [x] Back goes up a folder (2026-12-16: search, ticks, up the tree, leave;
+      no setting — twig's "Up then close" is the fixed behaviour). S
 - [ ] Recent locations. S
 - [ ] "Show in other pane". S
 - [ ] Long-press range tick, folder tick cycle, tap the count to review the
       selection. S
-- [ ] Select by pattern / invert selection (new in twig). S
-- [ ] Scrollbar drag-to-scroll (new in twig; ours is display-only,
-      `res/layout/fragment_pane.xml:82`). S
-- [ ] APK opens as an archive (new in twig; add `.apk` to
-      `logic/ArchiveFormats.kt:27-31`). S
+- [x] Select by pattern / invert selection (new in twig). S (2026-12-16)
+- [x] Scrollbar drag-to-scroll (new in twig; ours is display-only,
+      `res/layout/fragment_pane.xml:82`). S (2026-12-16: `ui/FastScrollBar.kt`)
+- [x] APK opens as an archive (new in twig). S (2026-12-16: row menu "Open as
+      archive" for .apk/.apks/.xapk/.jar; fs-archive reads them as zip)
 - [ ] "Retry unfinished items" after a failed transfer. S
 - [ ] Copy confirm shows planned size. S
 - [ ] Favourites (with reorder). M
@@ -140,6 +143,11 @@ empty (`logic/SortRules.kt:63-86`).
       `~/homelab/docs-consolidated/80-pixel-apps.md` "Blazer Files",
       `70-crdroid-rom.md` (:185, :203), manifest comment
       `android/app/src/system/AndroidManifest.xml:76-81`.
+- [ ] comrade `/home` is 99 % full (19 GB free, 2026-12-16): fs-archive's
+      extract floor (2 % of the volume) makes `ArchiveUiTest`
+      `packBrowseTreeCopyOutAndExtract` and
+      `encryptedZipExtractFailsWithPasswordRequiredThenWorks` fail with
+      NoSpace (code 11) on the host. Not a code defect.
 - [ ] Test leftovers: `dev.blazer.probe` on the phone (unverified),
       `/sdcard/blazer-test/`, Immich album `blazer-test`, 10 APK copies in
       `~/tmp_flash/blazer-files` (209 MB).

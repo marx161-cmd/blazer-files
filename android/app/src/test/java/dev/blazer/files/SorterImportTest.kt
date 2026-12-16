@@ -9,6 +9,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * Import never changes what a rule matches (review 2026-12-16): a rule the
@@ -168,5 +169,36 @@ class SorterImportTest {
         assertEquals(first.id, s.add(first, keepId = true, uniqueName = false).id)
         assertEquals("one", s.add(first, keepId = true, uniqueName = false).name)
         assertTrue(s.rules().count { it.name == "one" } == 2)
+    }
+
+    /**
+     * Run-of-a-preview checks the rule as STORED (SorterUi.runPreview sends
+     * the stored rule): an edit saved after the preview refuses the run.
+     */
+    @Test
+    fun aRuleEditedAfterItsPreviewDoesNotRun() {
+        HostTestSupport.requireLibrary()
+        val ctx = HostTestSupport.context()
+        val root = HostTestSupport.workDir("sorter-preview-stored")
+        val src = File(root, "in").apply { mkdirs() }
+        val dest = File(root, "out").apply { mkdirs() }
+        File(src, "a.jpg").writeText("a")
+        val backing = java.util.concurrent.atomic.AtomicReference("")
+        val store = RuleStore({ backing.get() }, { backing.set(it) })
+        val rule = store.add(
+            SortRuleSpec(
+                id = 0, name = "p", source = src.absolutePath, recursive = false, action = SortRuleSpec.Act.MOVE,
+                dest = dest.absolutePath, template = "", extensions = emptyList(), kinds = emptyList(),
+                conflict = SortRuleSpec.Conflict.SKIP, minAgeDays = null,
+            )
+        )
+        val journal = File(root, "journal.jsonl").absolutePath.toByteArray()
+        val plan = MiniJson.obj(MiniJson.parse(String(NativeBridge.nativeSortPreview(ctx, rule.toJson().toByteArray(), journal, null)!!)))
+        val planId = MiniJson.long(plan["plan_id"])
+        // edited and saved while the preview dialog was open
+        store.save(rule.copy(extensions = listOf("png")))
+        val stored = store.rules().first { it.id == rule.id }
+        assertNull(NativeBridge.nativeSortRunPreview(ctx, planId, stored.toJson().toByteArray(), journal))
+        assertTrue(File(src, "a.jpg").exists())
     }
 }

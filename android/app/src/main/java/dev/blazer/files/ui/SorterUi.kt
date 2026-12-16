@@ -762,12 +762,26 @@ class SorterUi(
         builder.show()
     }
 
-    /** Runs the previewed plan [planId] as it was shown. */
+    /**
+     * Runs the previewed plan [planId] as it was shown.  Rust compares the
+     * previewed rule with the rule as STORED now (not this dialog's copy): if
+     * it was edited, turned off or deleted since the preview, nothing runs.
+     */
     private fun runPreview(rule: SortRuleSpec, planId: Long) {
         val journal = SorterStore.journal(ctx).absolutePath.toByteArray(Charsets.UTF_8)
         Core.background {
+            val stored = SorterStore.rules(ctx).firstOrNull { it.id == rule.id }
+            val refusal = when {
+                stored == null -> ctx.getString(R.string.sorter_deleted)
+                !stored.enabled -> ctx.getString(R.string.sorter_is_off)
+                else -> null
+            }
+            if (refusal != null) {
+                Core.main { toast(ctx.getString(R.string.sorter_preview_gone, refusal)) }
+                return@background
+            }
             val bytes = runCatching {
-                NativeBridge.nativeSortRunPreview(Core.ctx, planId, rule.toJson().toByteArray(Charsets.UTF_8), journal)
+                NativeBridge.nativeSortRunPreview(Core.ctx, planId, stored!!.toJson().toByteArray(Charsets.UTF_8), journal)
             }.getOrNull()
             val error = if (bytes == null) Core.lastError() else null
             val r = bytes?.let { runCatching { MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8))) }.getOrNull() }

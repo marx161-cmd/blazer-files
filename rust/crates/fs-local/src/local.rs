@@ -167,6 +167,48 @@ impl LocalBackend {
     }
 }
 
+/// `caseren`'s operations inside one directory fd.
+struct DirOps<'a> {
+    dir: &'a OwnedFd,
+}
+
+impl crate::caseren::CaseRenameOps for DirOps<'_> {
+    fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Errno> {
+        rfs::renameat(self.dir, from, self.dir, to)
+    }
+
+    fn rename_noreplace(&mut self, from: &[u8], to: &[u8]) -> Result<(), Errno> {
+        match rfs::renameat_with(self.dir, from, self.dir, to, RRenameFlags::NOREPLACE) {
+            Err(Errno::INVAL) | Err(Errno::NOSYS) => {
+                // FUSE / old kernels: pre-check (the names here are a unique
+                // temp and the old spelling, which nobody else creates).
+                match rfs::statat(self.dir, to, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => Err(Errno::EXIST),
+                    Err(Errno::NOENT) => rfs::renameat(self.dir, from, self.dir, to),
+                    Err(e) => Err(e),
+                }
+            }
+            r => r,
+        }
+    }
+
+    fn has_exact(&mut self, name: &[u8]) -> Result<bool, Errno> {
+        // `dir` is an O_PATH fd, which cannot be read: open the folder itself.
+        let readable = rfs::openat(
+            self.dir,
+            c".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        for e in Dir::read_from(&readable)? {
+            if e?.file_name().to_bytes() == name {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 impl Backend for LocalBackend {
     fn caps(&self, at: &BPath) -> Caps {
         let mut c = Caps::SYMLINKS
@@ -719,6 +761,33 @@ impl Backend for LocalBackend {
         }
         let (ffd, fname) = open_parent(from)?;
         let (tfd, tname) = open_parent(to)?;
+        // Case-only rename of one entry in one folder (`a` -> `A`): on
+        // case-insensitive storage both names are the same entry.  Rename,
+        // then check the folder really holds the new spelling (round-3
+        // item 2); see `caseren`.  Both flags: replacing the entry with itself
+        // replaces nothing.
+        if crate::caseren::is_case_variant(&fname, &tname)
+            && key_of_fd(&ffd).ok().is_some_and(|k| key_of_fd(&tfd).ok() == Some(k))
+            && self.same_key_at((&ffd, fname.as_slice()), (&tfd, tname.as_slice()))
+        {
+            let tmp = fs_backend::transfer::temp_name();
+            let mut ops = DirOps { dir: &ffd };
+            return crate::caseren::case_only_rename(&mut ops, &fname, &tname, &tmp).map_err(|e| {
+                use crate::caseren::CaseRenameError as E;
+                match e {
+                    E::Failed(errno) => errno_err(errno, to),
+                    E::StrandedAs { tmp, errno } => errno_err(errno, to).message(format!(
+                        "case-only rename failed half way; the file is kept as {}",
+                        String::from_utf8_lossy(&tmp)
+                    )),
+                    E::StorageKeptOldName => FsError::at(
+                        FsErrorKind::NotSupported,
+                        Some(to.clone()),
+                    )
+                    .message("this storage keeps the old letter case of the name"),
+                }
+            });
+        }
         if !f.no_replace {
             return rfs::renameat(&ffd, fname.as_slice(), &tfd, tname.as_slice())
                 .map_err(|e| errno_err(e, to));

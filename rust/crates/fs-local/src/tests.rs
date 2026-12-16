@@ -607,6 +607,32 @@ fn case_only_rename_uses_the_real_no_replace_call() {
 }
 
 #[test]
+fn case_variant_hardlinks_keep_posix_rename_semantics() {
+    // Round-3 item 2 routes same-entry case variants through a verified
+    // rename.  On case-sensitive storage `a` and `A` can be two hard links of
+    // one inode: POSIX rename of one onto the other is a no-op success, and
+    // the verification must not turn that into a two-step rename (both names
+    // stay, nothing is lost, no temp is left behind).
+    let t = tmp();
+    let c = Ctx::new();
+    std::fs::write(t.path().join("a"), b"x").unwrap();
+    std::fs::hard_link(t.path().join("a"), t.path().join("A")).unwrap();
+    let d = bp(t.path());
+    for no_replace in [true, false] {
+        c.backend
+            .rename(&d.join(b"a").unwrap(), &d.join(b"A").unwrap(), RenameFlags { no_replace }, &c.cx())
+            .unwrap();
+    }
+    let mut names: Vec<_> = std::fs::read_dir(t.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["A", "a"]);
+    assert_eq!(std::fs::read(t.path().join("A")).unwrap(), b"x");
+}
+
+#[test]
 fn hardlink_rename_with_no_replace_is_a_noop_success() {
     // Same (dev, ino) on both names: POSIX rename is a no-op success even with
     // NOREPLACE.  This exercises the EEXIST -> same-key branch on any FS.

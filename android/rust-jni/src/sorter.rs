@@ -382,6 +382,7 @@ pub fn undo_json(ctx: &Ctx, journal: &Path, run_id: u64) -> Result<Value, FsErro
         "failed": r.failed,
         "removed_dirs": r.removed_dirs,
         "lost_overwrites": r.lost_overwrites,
+        "restored_replaced": r.restored_replaced,
         "unparsable": r.unparsable,
     }))
 }

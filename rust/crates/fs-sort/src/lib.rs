@@ -946,7 +946,10 @@ pub fn trash_roots_from_journal(journal: &Path) -> Vec<PathBuf> {
     for line in text.lines() {
         match serde_json::from_str::<JournalLine>(line) {
             Ok(JournalLine::Start(h)) => starts.push((h.run_id, h.dest_roots)),
-            Ok(JournalLine::Intent { run_id, op, .. }) | Ok(JournalLine::Done { run_id, op, .. }) if op == "trash" => {
+            Ok(JournalLine::Intent { run_id, op, kept, .. }) | Ok(JournalLine::Done { run_id, op, kept, .. })
+                if op == "trash" || kept.is_some() =>
+            {
+                // a Delete run's trash, or the files a Replace run kept
                 trash_runs.insert(run_id);
             }
             _ => {}
@@ -1402,6 +1405,8 @@ pub struct RunHeader {
     pub created_dirs: Vec<String>,
 }
 
+/// Runs a plan as one job (see [`execute_keep`]); a file a Replace rule
+/// replaces is kept in the destination volume's trash ([`volume_trash`]).
 pub fn execute(
     engine: &JobEngine,
     rule: &SortRule,
@@ -1409,11 +1414,77 @@ pub fn execute(
     journal: &Path,
     run_id: u64,
 ) -> Result<u64, FsError> {
+    execute_keep(engine, rule, p, journal, run_id, None)
+}
+
+/// The trash root that keeps the files a Replace run replaces: the
+/// destination volume's `.blazer-trash` (found from the nearest existing
+/// folder of the destination when it is not there yet).
+fn keep_root_for(dest_root: &str) -> Option<PathBuf> {
+    let mut cur = PathBuf::from(dest_root.trim_end_matches('/'));
+    loop {
+        if let Some(t) = volume_trash(&cur.to_string_lossy()) {
+            return Some(t);
+        }
+        if !cur.pop() || cur.as_os_str().is_empty() || cur == Path::new("/") {
+            return None;
+        }
+    }
+}
+
+/// A free name for `name` in `dir` (`name`, `name (1)`, …).
+fn free_in(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if std::fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    let (stem, ext) = split_suffix(name);
+    let mut n = 1u32;
+    loop {
+        let c = dir.join(format!("{stem} ({n}){ext}"));
+        if std::fs::symlink_metadata(&c).is_err() || n == u32::MAX {
+            return c;
+        }
+        n += 1;
+    }
+}
+
+/// Runs a plan as ONE job of the engine, journalled item by item.
+///
+/// The journal records what the run DID, not what the plan said: a
+/// destination is `replaced` only when a file really stood there when this
+/// item ran.  Such a file is never destroyed: right before the item runs it
+/// is renamed into `<keep root>/<run id>/` (the destination volume's
+/// `.blazer-trash` unless `keep_root` is given), and the journal names where
+/// it went (`kept`), so undo puts it back.  A run never does more than its
+/// plan showed: an item planned as a plain move/copy whose destination name
+/// is taken by the time it runs is skipped under the Replace policy (the
+/// preview did not show a replace), and a planned replace with no trash to
+/// keep the old file in is skipped too.
+pub fn execute_keep(
+    engine: &JobEngine,
+    rule: &SortRule,
+    p: &Plan,
+    journal: &Path,
+    run_id: u64,
+    keep_root: Option<&Path>,
+) -> Result<u64, FsError> {
     // W5: never execute an invalid rule, even if the caller skipped plan().
     let errors = validate(rule);
     if !errors.is_empty() {
         return Err(FsError::invalid_name(&errors[0].0));
     }
+    let keep_run: Option<PathBuf> = match (&rule.action, rule.conflict) {
+        (Action::Move { dest } | Action::Copy { dest }, ConflictPolicy::Overwrite)
+            if p.items.iter().any(|i| matches!(i.conflict, ConflictOutcome::Overwrite(_))) =>
+        {
+            keep_root
+                .map(Path::to_path_buf)
+                .or_else(|| keep_root_for(&dest.root))
+                .map(|r| r.join(run_id.to_string()))
+        }
+        _ => None,
+    };
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -1428,11 +1499,17 @@ pub fn execute(
     // NEW-2: a torn last line from a full disk must not be glued to the next
     // run's Start line.
     ensure_newline(&writer)?;
+    let mut dest_roots = p.dest_roots.clone();
+    if let Some(k) = &keep_run {
+        // Named like a trash run folder (`…/<run id>`): prune keeps the run
+        // while it exists, and usage / Empty trash / expiry find it.
+        dest_roots.push(k.to_string_lossy().into_owned());
+    }
     let header = RunHeader {
         run_id,
         rule_id: rule.id,
         rule_name: rule.name.clone(),
-        dest_roots: p.dest_roots.clone(),
+        dest_roots,
         created_dirs: Vec::new(),
     };
     write_line(&writer, &JournalLine::Start(header))?;
@@ -1445,7 +1522,6 @@ pub fn execute(
         Action::Delete => (RunOp::Delete, rule.conflict),
     };
     let mut items = Vec::new();
-    let mut planned_replace: HashMap<String, bool> = HashMap::new();
     for item in &p.items {
         let dst = match item.conflict {
             ConflictOutcome::Proceed(ref path) | ConflictOutcome::Overwrite(ref path) => {
@@ -1459,9 +1535,7 @@ pub fn execute(
         } else {
             local_location(&dst.to_string_lossy())?
         };
-        if matches!(item.conflict, ConflictOutcome::Overwrite(_)) {
-            planned_replace.insert(src.path.display_lossy(), true);
-        }
+        let planned_replace = matches!(item.conflict, ConflictOutcome::Overwrite(_));
         items.push(RunItem {
             src,
             dst: dst_loc,
@@ -1472,13 +1546,21 @@ pub fn execute(
                 key: item.key,
             }),
             conflict: match conflict {
-                ConflictPolicy::Overwrite => SortConflict::Overwrite,
+                // Replace only what the plan showed as a replace, and only
+                // with somewhere to keep the old file; any other taken name
+                // is left alone (the item is skipped).
+                ConflictPolicy::Overwrite if planned_replace && keep_run.is_some() => SortConflict::Overwrite,
+                ConflictPolicy::Overwrite => SortConflict::Skip,
                 ConflictPolicy::RenameSuffix => SortConflict::RenameSuffix,
                 ConflictPolicy::SkipIfIdentical => SortConflict::SkipIfIdentical,
                 ConflictPolicy::Skip => SortConflict::Skip,
             },
         });
     }
+    // src -> (where the replaced file went, its size and (dev, ino)), filled
+    // at each item's intent and read back for its done line.
+    let kept_at: Arc<Mutex<HashMap<String, Kept>>> = Arc::new(Mutex::new(HashMap::new()));
+    let keep_root_dir: Option<PathBuf> = keep_run.as_ref().and_then(|k| k.parent().map(Path::to_path_buf));
     let writer2 = Arc::clone(&writer);
     let op_name = match op {
         RunOp::Move if to_trash => "trash",
@@ -1490,22 +1572,74 @@ pub fn execute(
         match ev {
             RunEvent::Intent(item) => {
                 let src = item.src.path.display_lossy();
-                let replaced = planned_replace.get(&src).copied().unwrap_or(false);
                 let dst = if item.op == RunOp::Delete {
                     None
                 } else {
                     Some(item.dst.path.display_lossy())
                 };
-                write_line(
-                    &writer2,
-                    &JournalLine::Intent {
-                        run_id,
-                        op: op_name.to_string(),
-                        src,
-                        dst,
-                        replaced,
-                    },
-                )?;
+                // What stands at the destination NOW decides: the engine
+                // replaces only under Overwrite, and only then is anything
+                // moved aside (journalled first, then renamed).
+                let standing = match (&dst, item.conflict) {
+                    (Some(d), SortConflict::Overwrite) => std::fs::symlink_metadata(d).ok().map(|m| (d.clone(), m)),
+                    _ => None,
+                };
+                let kept = match (standing, &keep_run, &keep_root_dir) {
+                    (Some((d, m)), Some(run_dir), Some(root)) => {
+                        use std::os::unix::fs::MetadataExt;
+                        prepare_trash(root)?;
+                        std::fs::create_dir_all(run_dir).map_err(|e| FsError::from_io(&e, None))?;
+                        let name = Path::new(&d).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "replaced".into());
+                        let to = free_in(run_dir, &name);
+                        let k = Kept {
+                            path: to.to_string_lossy().into_owned(),
+                            size: m.len(),
+                            key: Some((m.dev(), m.ino())),
+                        };
+                        write_line(
+                            &writer2,
+                            &JournalLine::Intent {
+                                run_id,
+                                op: op_name.to_string(),
+                                src: src.clone(),
+                                dst: dst.clone(),
+                                replaced: true,
+                                kept: Some(k.path.clone()),
+                                kept_size: Some(k.size),
+                                kept_key: k.key,
+                            },
+                        )?;
+                        // A failed rename fails the run: the old file is
+                        // never replaced without a copy kept.
+                        std::fs::rename(&d, &to).map_err(|e| FsError::from_io(&e, None))?;
+                        Some(k)
+                    }
+                    (Some(_), _, _) => {
+                        return Err(FsError::with_message(
+                            fs_types::FsErrorKind::NotSupported,
+                            "no trash to keep the replaced file in",
+                        ));
+                    }
+                    _ => None,
+                };
+                match kept {
+                    Some(k) => {
+                        kept_at.lock().unwrap_or_else(|e| e.into_inner()).insert(src, k);
+                    }
+                    None => write_line(
+                        &writer2,
+                        &JournalLine::Intent {
+                            run_id,
+                            op: op_name.to_string(),
+                            src,
+                            dst,
+                            replaced: false,
+                            kept: None,
+                            kept_size: None,
+                            kept_key: None,
+                        },
+                    )?,
+                }
             }
             RunEvent::Done(r) => {
                 let meta = if r.outcome == RunOutcome::Done {
@@ -1513,12 +1647,15 @@ pub fn execute(
                 } else {
                     None
                 };
+                let src = r.src.path.display_lossy();
+                let kept = kept_at.lock().unwrap_or_else(|e| e.into_inner()).remove(&src);
                 write_line(
                     &writer2,
                     &JournalLine::Done {
                         run_id,
                         op: op_name.to_string(),
-                        src: r.src.path.display_lossy(),
+                        kept: kept.map(|k| k.path),
+                        src,
                         dst: r.dst.as_ref().map(|d| d.path.display_lossy()),
                         outcome: match r.outcome {
                             RunOutcome::Done => "done",
@@ -1635,6 +1772,13 @@ fn write_line(writer: &JournalWriter, line: &JournalLine) -> Result<(), FsError>
     Ok(())
 }
 
+/// A file a run moved aside before replacing its name.
+struct Kept {
+    path: String,
+    size: u64,
+    key: Option<(u64, u64)>,
+}
+
 type MetaTuple = (u64, Option<i64>, Option<(u64, u64)>);
 
 fn meta_of(path: &BPath) -> Option<MetaTuple> {
@@ -1666,7 +1810,10 @@ fn local_location(path: &str) -> Result<Location, FsError> {
 #[derive(Serialize, Deserialize)]
 pub enum JournalLine {
     Start(RunHeader),
-    /// Written and fsynced before the filesystem operation.
+    /// Written and fsynced before the filesystem operation.  `replaced`: a
+    /// file stood at `dst` when the item ran and was moved to `kept` (its
+    /// size and (dev, ino) then) before the run's file took its name.  Old
+    /// journals have `replaced` without `kept`: that file was overwritten.
     Intent {
         run_id: u64,
         #[serde(default)]
@@ -1675,12 +1822,21 @@ pub enum JournalLine {
         dst: Option<String>,
         #[serde(default)]
         replaced: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept_size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept_key: Option<(u64, u64)>,
     },
-    /// Written after the operation, with the resulting metadata.
+    /// Written after the operation, with the resulting metadata (`kept`:
+    /// where the file it replaced went, as in the intent).
     Done {
         run_id: u64,
         #[serde(default)]
         op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept: Option<String>,
         src: String,
         dst: Option<String>,
         outcome: String,
@@ -1722,7 +1878,7 @@ pub fn undone_files(journal: &Path) -> HashMap<String, (u64, Option<i64>)> {
             Ok(JournalLine::Done { run_id, src, size: Some(size), mtime_ns, outcome, .. }) if outcome == "done" => {
                 done.insert((run_id, src), (size, mtime_ns));
             }
-            Ok(JournalLine::Undone { run_id, src, .. }) => {
+            Ok(JournalLine::Undone { run_id, src, kind }) if kind != KEPT_UNDONE => {
                 if let Some(v) = done.get(&(run_id, src.clone())) {
                     out.insert(src, *v);
                 }
@@ -2045,6 +2201,8 @@ pub struct RunSummary {
     /// "move", "copy", "trash" or "delete" (from the first item), empty when
     /// unknown.
     pub op: String,
+    /// Items that replaced a file (kept in the trash, undo puts it back).
+    pub replaced: usize,
 }
 
 /// Every run in `journal`, newest first.  Torn lines are skipped, never fatal
@@ -2072,10 +2230,13 @@ pub fn journal_runs(journal: &Path) -> Result<Vec<RunSummary>, FsError> {
                 r.rule_id = h.rule_id;
                 r.rule_name = h.rule_name;
             }
-            JournalLine::Done { run_id, op, outcome, .. } => {
+            JournalLine::Done { run_id, op, outcome, kept, .. } => {
                 let r = slot(&mut runs, &mut at, run_id);
                 if r.op.is_empty() {
                     r.op = op;
+                }
+                if kept.is_some() && outcome == "done" {
+                    r.replaced += 1;
                 }
                 match outcome.as_str() {
                     "done" => r.done += 1,
@@ -2083,7 +2244,11 @@ pub fn journal_runs(journal: &Path) -> Result<Vec<RunSummary>, FsError> {
                     _ => r.failed += 1,
                 }
             }
-            JournalLine::Undone { run_id, .. } => slot(&mut runs, &mut at, run_id).undone += 1,
+            JournalLine::Undone { run_id, kind, .. } => {
+                if kind != KEPT_UNDONE {
+                    slot(&mut runs, &mut at, run_id).undone += 1;
+                }
+            }
             JournalLine::Intent { .. } | JournalLine::Dir { .. } => {}
         }
     }
@@ -2100,12 +2265,86 @@ pub struct UndoReport {
     pub modified: usize,
     pub failed: usize,
     pub removed_dirs: usize,
-    /// Destinations this run overwrote on purpose (undo cannot restore the
-    /// previous file, and reports it).
+    /// Files this run replaced that undo cannot put back: an older run that
+    /// overwrote them, or the kept copy is gone (trash emptied or expired).
     pub lost_overwrites: usize,
+    /// Files this run replaced (kept in the trash) put back under their name.
+    pub restored_replaced: usize,
     /// Lines that could not be parsed (a torn write).  They are skipped; the
     /// runs whose records are complete are still undone.
     pub unparsable: usize,
+}
+
+/// `Undone.kind` of a replaced file put back (the item's own undo line has
+/// the op as its kind).
+const KEPT_UNDONE: &str = "kept";
+
+/// Puts the file a run replaced (`kept`, in the trash) back at `dst`: only
+/// when `dst` is free, and only the very file kept (size and (dev, ino) as
+/// journalled).  Recorded with an `Undone` line of kind [`KEPT_UNDONE`].
+#[allow(clippy::too_many_arguments)]
+fn restore_kept(
+    backend: &dyn Backend,
+    writer: &JournalWriter,
+    run_id: u64,
+    it: &IntentRec,
+    kept: &str,
+    dst: &str,
+    item_failed: bool,
+    report: &mut UndoReport,
+) -> Result<(), FsError> {
+    let token = CancelToken::new();
+    let cx = OpCtx::new(&token);
+    let (Ok(kept_b), Ok(dst_b)) = (BPath::parse_normalizing(kept.as_bytes()), BPath::parse_normalizing(dst.as_bytes())) else {
+        report.failed += 1;
+        return Ok(());
+    };
+    if kept_b.is_root() || dst_b.is_root() {
+        report.failed += 1;
+        return Ok(());
+    }
+    let st = match backend.stat(&kept_b, false, &cx) {
+        Ok(st) => st,
+        Err(e) if e.is_not_found() => {
+            report.lost_overwrites += 1;
+            return Ok(());
+        }
+        Err(_) => {
+            report.failed += 1;
+            return Ok(());
+        }
+    };
+    let same = it.kept_size.is_none_or(|s| s == st.size)
+        && it.kept_key.is_none_or(|(a, b)| st.key == Some(fs_types::FileKey::new(a, b)));
+    if !same {
+        report.modified += 1;
+        report.failed += 1;
+        return Ok(());
+    }
+    if backend.stat(&dst_b, false, &cx).is_ok() {
+        // The name is taken (the run's file is still there, or a new one):
+        // the kept file stays in the trash (counted once with its item).
+        if !item_failed {
+            report.failed += 1;
+        }
+        return Ok(());
+    }
+    let opts = fs_backend::CopyOpts {
+        preserve: fs_backend::Preserve::Basic,
+        replace: false,
+        fsync: true,
+        follow_links: false,
+        atomic_replace: true,
+    };
+    let mut prog = |_: u64| {};
+    match fs_backend::move_node(backend, &kept_b, backend, &dst_b, &opts, &cx, &mut prog) {
+        Ok(_) => {
+            report.restored_replaced += 1;
+            write_line(writer, &JournalLine::Undone { run_id, src: it.src.clone(), kind: KEPT_UNDONE.into() })?;
+        }
+        Err(_) => report.failed += 1,
+    }
+    Ok(())
 }
 
 struct IntentRec {
@@ -2113,6 +2352,9 @@ struct IntentRec {
     dst: Option<String>,
     op: String,
     replaced: bool,
+    kept: Option<String>,
+    kept_size: Option<u64>,
+    kept_key: Option<(u64, u64)>,
 }
 
 struct DoneRec {
@@ -2123,6 +2365,7 @@ struct DoneRec {
     size: Option<u64>,
     mtime_ns: Option<i64>,
     key: Option<(u64, u64)>,
+    kept: Option<String>,
 }
 
 /// Undo exactly one run.  Moves — and deletes into the trash (op `trash`) —
@@ -2143,6 +2386,7 @@ pub fn undo(
     let mut dones: HashMap<String, DoneRec> = HashMap::new();
     let mut dirs: Vec<(String, Option<fs_types::FileKey>)> = Vec::new();
     let mut undone: HashSet<String> = HashSet::new();
+    let mut undone_kept: HashSet<String> = HashSet::new();
     let lines: Vec<&str> = text.lines().collect();
     for (idx, line) in lines.iter().enumerate() {
         let v = match serde_json::from_str::<JournalLine>(line) {
@@ -2163,9 +2407,12 @@ pub fn undo(
                 src,
                 dst,
                 replaced,
+                kept,
+                kept_size,
+                kept_key,
             } if r == run_id => {
                 // The last intent for a source carries the resolved target.
-                let rec = IntentRec { src, dst, op, replaced };
+                let rec = IntentRec { src, dst, op, replaced, kept, kept_size, kept_key };
                 if let Some(pos) = intents.iter().position(|x| x.src == rec.src) {
                     intents[pos] = rec;
                 } else {
@@ -2181,28 +2428,36 @@ pub fn undo(
                 size,
                 mtime_ns,
                 key,
+                kept,
                 ..
             } if r == run_id => {
                 // A torn Intent is reconstructed from a complete Done line,
                 // so the run is still undone as far as its Done lines prove.
-                if outcome == "done" && !intents.iter().any(|x| x.src == src) {
+                if (outcome == "done" || kept.is_some()) && !intents.iter().any(|x| x.src == src) {
                     intents.push(IntentRec {
                         src: src.clone(),
                         dst: dst.clone(),
                         op,
-                        replaced: false,
+                        replaced: kept.is_some(),
+                        kept: kept.clone(),
+                        kept_size: None,
+                        kept_key: None,
                     });
                 }
                 dones.insert(
                     src,
-                    DoneRec { outcome, dst, size, mtime_ns, key },
+                    DoneRec { outcome, dst, size, mtime_ns, key, kept },
                 );
             }
             JournalLine::Dir { run_id: r, path, key } if r == run_id => {
                 dirs.push((path, key.map(|(a, b)| fs_types::FileKey::new(a, b))));
             }
-            JournalLine::Undone { run_id: r, src, .. } if r == run_id => {
-                undone.insert(src);
+            JournalLine::Undone { run_id: r, src, kind } if r == run_id => {
+                if kind == KEPT_UNDONE {
+                    undone_kept.insert(src);
+                } else {
+                    undone.insert(src);
+                }
             }
             _ => {}
         }
@@ -2218,114 +2473,151 @@ pub fn undo(
     });
 
     for it in intents.iter().rev() {
-        if undone.contains(&it.src) {
-            continue;
-        }
-        if it.op == "delete" {
-            // The design makes DELETE permanent; undo refuses it.
-            report.failed += 1;
-            continue;
-        }
-        let done = dones.get(&it.src);
-        // H2: the done line records the destination actually written; the
-        // intent is only a fallback for a run that died mid-operation.
-        let Some(dst) = done.and_then(|d| d.dst.as_ref()).or(it.dst.as_ref()) else {
-            report.failed += 1;
-            continue;
-        };
-        let Ok(src_b) = BPath::parse_normalizing(it.src.as_bytes()) else {
-            report.failed += 1;
-            continue;
-        };
-        let Ok(dst_b) = BPath::parse_normalizing(dst.as_bytes()) else {
-            report.failed += 1;
-            continue;
-        };
-        if src_b.is_root() || dst_b.is_root() {
-            report.failed += 1;
-            continue;
-        }
-        let completed = match done {
-            Some(d) => d.outcome == "done",
-            None => {
-                // Intent-only: the process died between the rename and the
-                // done line.  Ask the filesystem where the file is.
-                let src_exists = backend.stat(&src_b, false, cx).is_ok();
-                let dst_exists = backend.stat(&dst_b, false, cx).is_ok();
-                !src_exists && dst_exists
+        let kept = dones.get(&it.src).and_then(|d| d.kept.clone()).or_else(|| it.kept.clone());
+        let failed_before = report.failed;
+        'item: {
+            if undone.contains(&it.src) {
+                break 'item;
             }
-        };
-        if !completed {
-            continue;
-        }
-        if it.replaced {
-            report.lost_overwrites += 1;
-        }
-        let src_exists = backend.stat(&src_b, false, cx).is_ok();
-        let dst_exists = backend.stat(&dst_b, false, cx).is_ok();
-        if !dst_exists {
-            if src_exists {
-                write_line(
-                    &writer,
-                    &JournalLine::Undone {
-                        run_id,
-                        src: it.src.clone(),
-                        kind: it.op.clone(),
-                    },
-                )?;
-            } else {
+            if it.op == "delete" {
+                // The design makes DELETE permanent; undo refuses it.
                 report.failed += 1;
+                break 'item;
             }
-            continue;
-        }
-        // H2: never move a file that is not the one this run wrote.  The done
-        // line's key/size is the identity check; a mismatch means the user
-        // replaced or edited it, so undo refuses instead of moving the wrong
-        // file back into the source folder.
-        if it.op != "copy" {
-            if let Some(d) = done {
-                if d.outcome == "done" {
-                    let cur = backend.stat(&dst_b, false, cx).ok();
-                    let same = match (cur, d.size, d.key) {
-                        (Some(st), Some(size), Some((ka, kb))) => {
-                            st.size == size && st.key == Some(fs_types::FileKey::new(ka, kb))
+            let done = dones.get(&it.src);
+            // H2: the done line records the destination actually written; the
+            // intent is only a fallback for a run that died mid-operation.
+            let Some(dst) = done.and_then(|d| d.dst.as_ref()).or(it.dst.as_ref()) else {
+                report.failed += 1;
+                break 'item;
+            };
+            let Ok(src_b) = BPath::parse_normalizing(it.src.as_bytes()) else {
+                report.failed += 1;
+                break 'item;
+            };
+            let Ok(dst_b) = BPath::parse_normalizing(dst.as_bytes()) else {
+                report.failed += 1;
+                break 'item;
+            };
+            if src_b.is_root() || dst_b.is_root() {
+                report.failed += 1;
+                break 'item;
+            }
+            let completed = match done {
+                Some(d) => d.outcome == "done",
+                None => {
+                    // Intent-only: the process died between the rename and the
+                    // done line.  Ask the filesystem where the file is.
+                    let src_exists = backend.stat(&src_b, false, cx).is_ok();
+                    let dst_exists = backend.stat(&dst_b, false, cx).is_ok();
+                    !src_exists && dst_exists
+                }
+            };
+            if !completed {
+                break 'item;
+            }
+            let src_exists = backend.stat(&src_b, false, cx).is_ok();
+            let dst_exists = backend.stat(&dst_b, false, cx).is_ok();
+            if !dst_exists {
+                if src_exists {
+                    write_line(
+                        &writer,
+                        &JournalLine::Undone {
+                            run_id,
+                            src: it.src.clone(),
+                            kind: it.op.clone(),
+                        },
+                    )?;
+                } else {
+                    report.failed += 1;
+                }
+                break 'item;
+            }
+            // H2: never move a file that is not the one this run wrote.  The done
+            // line's key/size is the identity check; a mismatch means the user
+            // replaced or edited it, so undo refuses instead of moving the wrong
+            // file back into the source folder.
+            if it.op != "copy" {
+                if let Some(d) = done {
+                    if d.outcome == "done" {
+                        let cur = backend.stat(&dst_b, false, cx).ok();
+                        let same = match (cur, d.size, d.key) {
+                            (Some(st), Some(size), Some((ka, kb))) => {
+                                st.size == size && st.key == Some(fs_types::FileKey::new(ka, kb))
+                            }
+                            (Some(st), Some(size), None) => {
+                                st.size == size
+                                    && (d.mtime_ns.is_none() || st.mtime_ns == d.mtime_ns)
+                            }
+                            _ => false,
+                        };
+                        if !same {
+                            report.modified += 1;
+                            report.failed += 1;
+                            break 'item;
                         }
-                        (Some(st), Some(size), None) => {
-                            st.size == size
-                                && (d.mtime_ns.is_none() || st.mtime_ns == d.mtime_ns)
-                        }
-                        _ => false,
-                    };
-                    if !same {
-                        report.modified += 1;
-                        report.failed += 1;
-                        continue;
                     }
                 }
             }
-        }
-        if it.op == "copy" {
-            // D2: delete the copy only if it is still exactly what we wrote.
-            let want = done.and_then(|d| match (d.size, d.key) {
-                (Some(size), Some(key)) => Some((size, d.mtime_ns, key)),
-                _ => None,
-            });
-            let matches = match (want, backend.stat(&dst_b, false, cx).ok()) {
-                (Some((size, mtime, (ka, kb))), Some(st)) => {
-                    st.size == size
-                        && st.mtime_ns == mtime
-                        && st.key == Some(fs_types::FileKey::new(ka, kb))
+            if it.op == "copy" {
+                // D2: delete the copy only if it is still exactly what we wrote.
+                let want = done.and_then(|d| match (d.size, d.key) {
+                    (Some(size), Some(key)) => Some((size, d.mtime_ns, key)),
+                    _ => None,
+                });
+                let matches = match (want, backend.stat(&dst_b, false, cx).ok()) {
+                    (Some((size, mtime, (ka, kb))), Some(st)) => {
+                        st.size == size
+                            && st.mtime_ns == mtime
+                            && st.key == Some(fs_types::FileKey::new(ka, kb))
+                    }
+                    _ => false,
+                };
+                if !matches {
+                    report.modified += 1;
+                    report.failed += 1;
+                    break 'item;
                 }
-                _ => false,
-            };
-            if !matches {
-                report.modified += 1;
-                report.failed += 1;
-                continue;
+                match backend.remove(&dst_b, false, cx) {
+                    Ok(()) => {
+                        report.deleted_copies += 1;
+                        write_line(
+                            &writer,
+                            &JournalLine::Undone {
+                                run_id,
+                                src: it.src.clone(),
+                                kind: it.op.clone(),
+                            },
+                        )?;
+                    }
+                    Err(_) => report.failed += 1,
+                }
+                break 'item;
             }
-            match backend.remove(&dst_b, false, cx) {
-                Ok(()) => {
-                    report.deleted_copies += 1;
+            // Move: restore through move_node so an EXDEV sort still undoes.
+            if src_exists {
+                // The original slot is occupied; never overwrite it.
+                report.failed += 1;
+                break 'item;
+            }
+            if let Some(parent) = src_b.parent() {
+                if backend.stat(&parent, false, cx).is_err() {
+                    let _ = backend.mkdir(&parent, None, cx);
+                }
+            }
+            let opts = fs_backend::CopyOpts {
+                preserve: fs_backend::Preserve::Basic,
+                replace: false,
+                fsync: true,
+                follow_links: false,
+                atomic_replace: true,
+            };
+            let token = CancelToken::new();
+            let ucx = OpCtx::new(&token);
+            let mut prog = |_: u64| {};
+            match fs_backend::move_node(backend, &dst_b, backend, &src_b, &opts, &ucx, &mut prog) {
+                Ok(_) => {
+                    report.restored += 1;
                     write_line(
                         &writer,
                         &JournalLine::Undone {
@@ -2337,42 +2629,21 @@ pub fn undo(
                 }
                 Err(_) => report.failed += 1,
             }
-            continue;
         }
-        // Move: restore through move_node so an EXDEV sort still undoes.
-        if src_exists {
-            // The original slot is occupied; never overwrite it.
-            report.failed += 1;
-            continue;
-        }
-        if let Some(parent) = src_b.parent() {
-            if backend.stat(&parent, false, cx).is_err() {
-                let _ = backend.mkdir(&parent, None, cx);
+        // The file this run replaced goes back to its name once that name
+        // is free again (the run's file moved back, its copy removed, or
+        // gone) — never over anything, and only the very file kept.
+        if let Some(kept) = kept {
+            if !undone_kept.contains(&it.src) {
+                let dst = dones.get(&it.src).and_then(|d| d.dst.clone()).or_else(|| it.dst.clone());
+                if let Some(dst) = dst {
+                    let item_failed = report.failed > failed_before;
+                    restore_kept(backend, &writer, run_id, it, &kept, &dst, item_failed, &mut report)?;
+                }
             }
-        }
-        let opts = fs_backend::CopyOpts {
-            preserve: fs_backend::Preserve::Basic,
-            replace: false,
-            fsync: true,
-            follow_links: false,
-            atomic_replace: true,
-        };
-        let token = CancelToken::new();
-        let ucx = OpCtx::new(&token);
-        let mut prog = |_: u64| {};
-        match fs_backend::move_node(backend, &dst_b, backend, &src_b, &opts, &ucx, &mut prog) {
-            Ok(_) => {
-                report.restored += 1;
-                write_line(
-                    &writer,
-                    &JournalLine::Undone {
-                        run_id,
-                        src: it.src.clone(),
-                        kind: it.op.clone(),
-                    },
-                )?;
-            }
-            Err(_) => report.failed += 1,
+        } else if it.replaced && dones.get(&it.src).is_some_and(|d| d.outcome == "done") {
+            // an older journal: that file was overwritten, nothing kept
+            report.lost_overwrites += 1;
         }
     }
 

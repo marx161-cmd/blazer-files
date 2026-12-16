@@ -305,6 +305,10 @@
     <string name="sorter_preview_count">%1$d files</string>
     <string name="sorter_stale">%1$d files changed since the preview and were left out.</string>
     <string name="sorter_preview_gone">The preview is out of date: %1$s</string>
+    <!-- Round 4: sorter -->
+    <string name="sorter_undo_replaced_back">Replaced files put back: %1$d</string>
+    <string name="sorter_undo_replaced_lost">Replaced files that cannot come back (trash emptied or too old): %1$d</string>
+    <string name="sorter_history_replaced">%1$d replaced (kept in trash)</string>
     <string name="chooser_use_folder">Use this folder</string>
     <string name="chooser_unreadable">(cannot read this folder)</string>
     <!-- Round 3: favourites -->

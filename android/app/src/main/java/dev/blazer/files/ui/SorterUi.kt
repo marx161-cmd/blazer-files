@@ -831,6 +831,8 @@ class SorterUi(
                             append(" · ").append(Format.date(id * 1_000_000L))
                             val op = MiniJson.str(r["op"]).let { if (it == "trash") "to trash" else it.ifEmpty { "done" } }
                             append("\n").append(done).append(' ').append(op)
+                            val replaced = MiniJson.long(r["replaced"])
+                            if (replaced > 0) append(" · ").append(ctx.getString(R.string.sorter_history_replaced, replaced))
                             if (failed > 0) append(" · ").append(failed).append(" failed")
                             if (undone > 0) append(" · undone ").append(undone)
                         }
@@ -908,13 +910,21 @@ class SorterUi(
                     return@main
                 }
                 val r = MiniJson.obj(MiniJson.parse(String(bytes, Charsets.UTF_8)))
-                val text = ctx.getString(
-                    R.string.sorter_undo_report,
-                    MiniJson.long(r["restored"]),
-                    MiniJson.long(r["deleted_copies"]),
-                    MiniJson.long(r["modified"]),
-                    MiniJson.long(r["failed"]),
-                )
+                val text = buildString {
+                    append(
+                        ctx.getString(
+                            R.string.sorter_undo_report,
+                            MiniJson.long(r["restored"]),
+                            MiniJson.long(r["deleted_copies"]),
+                            MiniJson.long(r["modified"]),
+                            MiniJson.long(r["failed"]),
+                        )
+                    )
+                    val back = MiniJson.long(r["restored_replaced"])
+                    val lost = MiniJson.long(r["lost_overwrites"])
+                    if (back > 0) append("\n").append(ctx.getString(R.string.sorter_undo_replaced_back, back))
+                    if (lost > 0) append("\n").append(ctx.getString(R.string.sorter_undo_replaced_lost, lost))
+                }
                 AlertDialog.Builder(activity)
                     .setTitle(R.string.sorter_undo)
                     .setMessage(text)

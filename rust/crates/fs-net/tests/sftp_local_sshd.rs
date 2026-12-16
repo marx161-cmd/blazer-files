@@ -41,6 +41,17 @@ fn enabled(test: &str) -> bool {
 
 /// One throwaway sshd plus a scratch folder the tests write in (on this
 /// machine, so the test can check the server's files directly).
+///
+/// Cleanup does not depend on the test ending normally:
+/// * the sshd gets `PR_SET_PDEATHSIG(SIGKILL)` before it execs, so it dies
+///   with the thread that started it even when the test process is killed
+///   or aborts (no `Drop` runs then); `Drop` kills it on a normal end;
+/// * every scratch dir holds an `owner` file with the test process's pid,
+///   and [`remove_stale_dirs`] deletes the dirs of dead owners on the next
+///   run;
+/// * the port is picked free and sshd started on it; if sshd still loses
+///   the port to someone else (it exits with a bind error), a new port is
+///   tried.
 struct Sshd {
     child: Child,
     port: u16,
@@ -51,6 +62,40 @@ impl Drop for Sshd {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+const DIR_PREFIX: &str = "blazer-sshd-";
+
+/// Delete scratch dirs a killed earlier run left: only dirs with our prefix
+/// and our layout (`sshd_config`), whose `owner` process is gone (or, from
+/// before the owner file existed, older than an hour).
+fn remove_stale_dirs() {
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let path = e.path();
+        if !name.starts_with(DIR_PREFIX) || !path.join("sshd_config").exists() {
+            continue;
+        }
+        let stale = match std::fs::read_to_string(path.join("owner")) {
+            Ok(pid) => {
+                let pid = pid.trim();
+                !pid.is_empty() && !Path::new("/proc").join(pid).exists()
+            }
+            Err(_) => e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(3600)),
+        };
+        if stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
     }
 }
 
@@ -65,49 +110,85 @@ fn keygen(path: &Path) {
     assert!(ok, "ssh-keygen failed");
 }
 
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+/// Spawn sshd so that it dies with the thread that spawned it.
+fn spawn_sshd(d: &Path) -> Child {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id() as libc::pid_t;
+    let mut cmd = Command::new(SSHD);
+    cmd.arg("-D")
+        .arg("-e")
+        .arg("-f")
+        .arg(d.join("sshd_config"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(d.join("sshd.log")).unwrap());
+    // SAFETY: only async-signal-safe calls (prctl, getppid, _exit) between
+    // fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent may already be gone (then no signal would come).
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn().expect("spawn sshd")
+}
+
 impl Sshd {
     fn start() -> Sshd {
         assert!(Path::new(SSHD).exists() && Path::new(SFTP_SERVER).exists(), "no OpenSSH server installed");
-        let dir = tempfile::Builder::new().prefix("blazer-sshd-").tempdir().unwrap();
+        remove_stale_dirs();
+        let dir = tempfile::Builder::new().prefix(DIR_PREFIX).tempdir().unwrap();
         let d = dir.path();
+        std::fs::write(d.join("owner"), std::process::id().to_string()).unwrap();
         keygen(&d.join("host"));
         keygen(&d.join("client"));
         std::fs::copy(d.join("client.pub"), d.join("authorized_keys")).unwrap();
         std::fs::create_dir(d.join("files")).unwrap();
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let cfg = format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {host}\nAuthorizedKeysFile {ak}\n\
-             StrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
-             PidFile none\nSubsystem sftp {SFTP_SERVER}\n",
-            host = d.join("host").display(),
-            ak = d.join("authorized_keys").display(),
-        );
-        std::fs::write(d.join("sshd_config"), cfg).unwrap();
-        let child = Command::new(SSHD)
-            .arg("-D")
-            .arg("-e")
-            .arg("-f")
-            .arg(d.join("sshd_config"))
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(d.join("sshd.log")).unwrap())
-            .spawn()
-            .expect("spawn sshd");
-        let s = Sshd { child, port, dir };
-        let until = Instant::now() + Duration::from_secs(10);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < until, "sshd did not start: {}", s.log());
-            std::thread::sleep(Duration::from_millis(50));
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let port = free_port();
+            let cfg = format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {host}\nAuthorizedKeysFile {ak}\n\
+                 StrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+                 PidFile none\nSubsystem sftp {SFTP_SERVER}\n",
+                host = d.join("host").display(),
+                ak = d.join("authorized_keys").display(),
+            );
+            std::fs::write(d.join("sshd_config"), cfg).unwrap();
+            let mut child = spawn_sshd(d);
+            let until = Instant::now() + Duration::from_secs(10);
+            let up = loop {
+                if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    break true;
+                }
+                if child.try_wait().ok().flatten().is_some() {
+                    break false;
+                }
+                assert!(Instant::now() < until, "sshd did not start: {}", read_log(d));
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            if up {
+                return Sshd { child, port, dir };
+            }
+            let _ = child.wait();
+            let log = read_log(d);
+            // Lost the port between the probe and sshd's bind: try another.
+            let bind_failed = log.contains("Bind to port") || log.contains("Cannot bind");
+            assert!(bind_failed && attempt < 5, "sshd exited: {log}");
         }
-        s
     }
-
-    fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.path().join("sshd.log")).unwrap_or_default()
-    }
-
     fn root(&self) -> RootSpec {
         RootSpec::Sftp { host: "127.0.0.1".into(), port: self.port, user: user() }
     }
@@ -144,6 +225,10 @@ impl Sshd {
     }
 }
 
+fn read_log(d: &Path) -> String {
+    std::fs::read_to_string(d.join("sshd.log")).unwrap_or_default()
+}
+
 fn user() -> String {
     std::env::var("USER").unwrap_or_else(|_| "comrade".into())
 }
@@ -153,6 +238,58 @@ fn names(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     v.sort();
     v
+}
+
+// ---------------------------------------------------------------------------
+// The harness itself (review nit 4d)
+
+#[test]
+fn a_stale_scratch_dir_of_a_dead_run_is_removed() {
+    // Needs no sshd: runs always.
+    let stale = tempfile::Builder::new().prefix(DIR_PREFIX).tempdir().unwrap().keep();
+    std::fs::write(stale.join("sshd_config"), "").unwrap();
+    std::fs::write(stale.join("host"), "secret key").unwrap();
+    // A pid above pid_max (4194304) is never alive.
+    std::fs::write(stale.join("owner"), "999999999").unwrap();
+    let live = tempfile::Builder::new().prefix(DIR_PREFIX).tempdir().unwrap();
+    std::fs::write(live.path().join("sshd_config"), "").unwrap();
+    std::fs::write(live.path().join("owner"), std::process::id().to_string()).unwrap();
+    let foreign = tempfile::Builder::new().prefix(DIR_PREFIX).tempdir().unwrap();
+    std::fs::write(foreign.path().join("owner"), "999999999").unwrap();
+    remove_stale_dirs();
+    assert!(!stale.exists(), "the dead run's dir stayed");
+    assert!(live.path().exists(), "a live run's dir was removed");
+    assert!(foreign.path().exists(), "a dir without our layout was touched");
+}
+
+#[test]
+fn the_sshd_dies_with_the_thread_that_started_it() {
+    if !enabled("the_sshd_dies_with_the_thread_that_started_it") {
+        return;
+    }
+    // A test that never reaches `Drop` (killed, aborted): simulated by
+    // forgetting the guard in a thread that then ends.
+    let (pid, dir) = std::thread::spawn(|| {
+        let s = Sshd::start();
+        let pid = s.child.id();
+        let dir = s.dir.path().to_path_buf();
+        std::mem::forget(s);
+        (pid, dir)
+    })
+    .join()
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        // Killed = gone or a zombie (this process never reaps it).
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat.rsplit(") ").next().and_then(|r| r.chars().next());
+        if stat.is_empty() || state == Some('Z') {
+            break;
+        }
+        assert!(Instant::now() < until, "sshd {pid} outlived its thread: {stat}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 // ---------------------------------------------------------------------------

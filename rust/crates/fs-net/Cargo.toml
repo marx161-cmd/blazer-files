@@ -26,6 +26,8 @@ chrono.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# tests/sftp_local_sshd.rs: the throwaway sshd dies with the test (PDEATHSIG).
+libc = "0.2"
 fs-local.workspace = true
 fs-archive.workspace = true
 zip.workspace = true

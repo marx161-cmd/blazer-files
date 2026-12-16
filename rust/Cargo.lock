@@ -1191,6 +1191,7 @@ dependencies = [
  "fs-local",
  "fs-types",
  "hmac 0.12.1",
+ "libc",
  "russh",
  "russh-sftp",
  "serde_json",

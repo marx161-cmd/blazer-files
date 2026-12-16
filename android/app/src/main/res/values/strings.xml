@@ -199,7 +199,6 @@
     <string name="archive_compress_to">%1$s\ninto %2$s</string>
     <!-- sorter (step 4) -->
     <string name="sorter_title">Sorter</string>
-    <string name="sorter_empty">No rules yet. A rule moves, copies or deletes (into a hidden .blazer-trash) matching files from one folder, when you run it or as they arrive.</string>
     <string name="sorter_new">New rule</string>
     <string name="sorter_history">History</string>
     <string name="sorter_preview">Preview</string>
@@ -249,4 +248,43 @@
     <string name="sorter_trash_empty">Empty trash</string>
     <string name="sorter_trash_empty_message">Delete the %1$d files in the trash for good? Their runs can no longer be undone.</string>
     <string name="sorter_trash_emptied">Trash emptied</string>
+    <!-- sorter round 2 -->
+    <string name="sorter_advanced">Advanced</string>
+    <string name="sorter_name_patterns">Name patterns, one per line (empty = any name). Wildcards: * any text, ? one character</string>
+    <string name="sorter_exclude_patterns">Leave out, one per line. A line ending in / is a folder: cache/ at any depth, /cache/ only directly in the source</string>
+    <string name="sorter_regex">RegEx</string>
+    <string name="sorter_regex_kept">Lines %1$s are real RegEx and stay as typed: as wildcards they would only match that exact text.</string>
+    <string name="sorter_min_size">Minimum size in MB (optional)</string>
+    <string name="sorter_max_size">Maximum size in MB (optional)</string>
+    <string name="sorter_max_age">Only files at most … days old (optional)</string>
+    <string name="sorter_include_hidden">Include hidden files (names or folders starting with a dot)</string>
+    <string name="sorter_mirror">Keep the subfolder structure in the destination</string>
+    <string name="sorter_more_sources">More source folders</string>
+    <string name="sorter_add_source">Add a folder</string>
+    <string name="sorter_remove">Remove</string>
+    <string name="sorter_browse">Browse…</string>
+    <string name="sorter_bad_size">A number of MB, e.g. 1.5</string>
+    <string name="sorter_bad_days">Whole days</string>
+    <string name="sorter_choose_types">Types</string>
+    <string name="sorter_duplicate">Duplicate</string>
+    <string name="sorter_copy_suffix">%1$s (copy)</string>
+    <string name="sorter_duplicated">Copy saved off: edit it, then turn it on.</string>
+    <string name="sorter_undo_delete">↶ Undo delete: %1$s</string>
+    <string name="sorter_deleted">Rule deleted. “Undo delete” in the rule list brings it back.</string>
+    <string name="sorter_restored">Rule restored</string>
+    <string name="sorter_restored_off">Rule restored, OFF: turn it on in its menu.</string>
+    <string name="sorter_import">Import rules…</string>
+    <string name="sorter_export">Export rules…</string>
+    <string name="sorter_export_to">Export rules to</string>
+    <string name="sorter_import_from">Import rules from</string>
+    <string name="sorter_exported">%1$d rules written to %2$s</string>
+    <string name="sorter_imported">Imported %1$d rules (all OFF).</string>
+    <string name="sorter_import_refused">Not imported: %1$d</string>
+    <string name="sorter_import_bad_file">Not a Blazer sorter rules file</string>
+    <string name="sorter_empty_new">No rules yet: tap to make one</string>
+    <string name="sorter_preview_count">%1$d files</string>
+    <string name="sorter_stale">%1$d files changed since the preview and were left out.</string>
+    <string name="sorter_preview_gone">The preview is out of date: %1$s</string>
+    <string name="chooser_use_folder">Use this folder</string>
+    <string name="chooser_unreadable">(cannot read this folder)</string>
 </resources>

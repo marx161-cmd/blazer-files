@@ -65,7 +65,6 @@
     <string name="set_reset">Reset to default</string>
     <string name="set_reset_desc">Default order, everything shown.</string>
     <string name="set_strip_desc">Tap an item to show or hide it. Paste still appears only when there is something to paste.</string>
-    <string name="set_place_state">%1$s · %2$s</string>
 
     <string name="set_tap">A tap on a file</string>
     <string name="set_tap_desc">Open: the row opens, the icon ticks. Tick: the row ticks, the icon opens.</string>

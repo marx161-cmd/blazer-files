@@ -97,15 +97,42 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
 - [ ] Edit permissions / owner (new in twig; core has `Backend::set_attrs`). M
 - [x] Sort per folder. (2026-12-16 round 4: Sort dialog "Remember for <folder>" / "Clear",
       `logic/FolderSorts.kt`, 200 folders max)
-- [ ] Folder order (folders first / mixed) as a setting. S
+- [ ] Folder order (folders first / mixed) as a setting. S — still open after round 5: the
+      order is decided by the Rust core's resort (`nativeResort` has no folders-first switch);
+      the Settings page says "Folders always come first".
 - [x] Duplicate, batch / regex rename. (2026-12-16 round 4: row menu Duplicate = copy into the
       same folder, engine names `x (1).ext`; Rename with 2+ ticked = batch dialog, `logic/BatchRename.kt`;
       review fix: RegEx in Rust's linear-time `regex` crate, `rust-jni/src/batch_rename.rs`)
 - [ ] Batch rename: a chain or swap (a->b while b->c) is refused, not ordered; renaming runs one
       job per item (no single core job, no undo). S
-- [ ] Settings page (date format, hidden files default, bar positions). M
+- [x] Settings page (date format, hidden files default, bar positions). M (2026-12-17 round 5,
+      branch `round5-settings`: `ui/SettingsActivity.kt`, ⋮ → Settings, browser only, not exported.
+      View: row height, text size, theme, holo, folder counts, date format (phone default /
+      dd/MM/yyyy / ISO / relative 7 days), size units (binary as before / decimal; all sizes go
+      through `Format.size`), Hidden now + Hidden at start (as last left / always hidden / always
+      shown). Panes: layout, path bar top/bottom. Behaviour: tap on a file opens / ticks (icon
+      does the other), default sort key + direction, forget per-folder sorts (N), Recent on/off +
+      clear, clear favourites (confirm). Sorter line (service state, rules on/total) opens the
+      rules; Network: Add a place (back in the browser) + places with state; About: version,
+      install source, Copy debug info (no paths/places/secrets). Logic `logic/DisplayFormats.kt`,
+      `logic/RowOrder.kt`, `logic/SettingsRules.kt`; option lists shared with the ⋮ dialogs in
+      `ui/SettingsOptions.kt`. Applied on return without restart (`Prefs.settingsStamp`; theme /
+      sizes recreate the browser like the menu does).)
+- [ ] Settings left out in round 5: (a) strip on the LEFT — in single mode the strip already
+      sits right of pane A and left of pane B (PaneLayout scrolls A|strip|B), so a side option
+      needs a layout rework; (b) "confirm before delete off for trash deletes" — every browser
+      delete is permanent (no trash in the browser), so the confirm stays always; (c) folders
+      first / mixed (Rust core); (d) build commit in About (BuildConfig has none); (e) grid
+      tile size row (the grid agent's Display option; add a row on the page after merge).
 - [ ] "Save here" target for shares coming from other apps. M
-- [ ] Root-row and strip-item visibility / order dialogs. M
+- [x] Root-row and strip-item visibility / order dialogs. M (2026-12-17 round 5, on the
+      Settings page: tap = show/hide, ▲/▼ = order, Reset. Root rows keyed `fav`, `<kind>:<path>`,
+      `net:<id>`, `host:<provider identity>` (`RootItem.hostKey`, not the runtime tree number);
+      new rows show at the end, absent rows keep their slot, a hidden row stays while open, all
+      hidden = all shown, store bounded (300 lines, 512-char keys). BROWSER only — the picker
+      keeps all its rows. Strip items read from `action_strip.xml` at runtime (id names), so the
+      Grid/List button appears by itself; Paste keeps its "only with a clipboard" rule; strip
+      settings never apply in the picker.)
 - [ ] Media rescan after changes; Keystore-encrypted place secrets (plain
       prefs today, `logic/PlaceStore.kt:26`). M
 - [ ] SPEC §4.2 extras: BLAKE3 check after copy, tabs, drag between panes,
@@ -351,6 +378,21 @@ Known limits after the round-2 review fixes (2026-12-16, open):
   replace window.
 
 ## 5. Built, never tested on the phone
+
+- [ ] Round 5 Settings page (2026-12-17, branch `round5-settings`), not run on the phone. Checks:
+      (1) ⋮ → Settings opens in the theme's look (Glass: wallpaper behind); the picker's ⋮ has no
+      Settings; (2) Date format ISO → back: rows show `2026-12-17 10:05`; Relative → "3 h ago";
+      Size Decimal → `1.5 MB` where binary showed `1.4 MB`; (3) Path bar Bottom → back: both panes
+      have it under the list, hairline on its top; (4) Root rows: hide Termux home + move comrade
+      to the top → back: order applied, Termux gone; open a file picker (e.g. Signal attach): ALL
+      rows still there in the default order; hide every row → browser shows all; (5) Strip: hide
+      Share + Rename, move Delete to the top → back: applied; copy a file: Paste appears; hide
+      Paste: it stays hidden with a clipboard; (6) Hidden at start = Always hidden, toggle Hidden
+      on, swipe the app away and reopen → hidden files off; (7) Tap on a file = Ticks → row tap
+      ticks, icon tap opens; (8) Theme / Row height from the page → back: browser rebuilt with it;
+      (9) Forget per-folder sorts, Clear favourites (confirm), Recent off → no new Recent entries;
+      (10) Sorter line opens the rules; Add a network place returns to the browser with the dialog;
+      (11) Copy debug info → paste: no path, place name or host.
 
 - [ ] Round 4 (2026-12-16, branch `round4-jobs`), not run on the phone: exact retry and planned size.
       (Host: rust workspace 514 pass, rust-jni 91 pass, gradle `:app:testDevDebugUnitTest` 435 run /

@@ -105,3 +105,44 @@ fn prune_keeps_a_run_whose_trash_volume_is_missing_or_unreadable() {
     assert!(ids.contains(&locked), "unreadable volume dropped its run: {ids:?}");
     assert!(!ids.contains(&gone), "a trash folder surely gone keeps its run: {ids:?}");
 }
+
+/// Stopping a watcher while its start-up walk (seeding the young files of a
+/// minimum-age rule) runs over a big recursive source returns promptly: the
+/// walk shares the watcher's stop flag.  Compared with stopping the same
+/// watcher without a walk (the inotify shutdown has its own fixed cost).
+#[test]
+fn stopping_a_watcher_during_a_slow_start_up_walk_returns_promptly() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("big");
+    for a in 0..150 {
+        for b in 0..100 {
+            std::fs::create_dir_all(src.join(format!("d{a}/e{b}"))).unwrap();
+        }
+    }
+    let dest = t.path().join("out");
+    std::fs::create_dir_all(&dest).unwrap();
+    let mut r = rule_with_sources(&[(&s(&src), true)]);
+    r.action = Action::Move { dest: DestSpec { root: s(&dest), template: String::new(), mirror_source_subdirs: false } };
+    r.triggers.on_arrival = Some(ArrivalCfg { quiet_ms: 150, settle_checks: 2 });
+    let stop_after_5ms = |r: SortRule, j: &str| {
+        let engine = fs_jobs::JobEngine::new(Arc::new(local_registry()), 1);
+        let w = watch_rule(engine, r, t.path().join(j)).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let t0 = Instant::now();
+        drop(w);
+        t0.elapsed()
+    };
+    // no minimum age: no start-up walk
+    let plain = stop_after_5ms(r.clone(), "a.jsonl");
+    r.matcher.min_age_days = Some(1);
+    // how long the whole walk takes here (warm cache)
+    let token = fs_backend::CancelToken::new();
+    let t0 = Instant::now();
+    list_rule_files(&fs_local::LocalBackend::new(), &r, SystemTime::now(), &fs_backend::OpCtx::new(&token)).unwrap();
+    let walk = t0.elapsed();
+    let seeded = stop_after_5ms(r, "b.jsonl");
+    eprintln!("walk {walk:?}, stop {seeded:?}, stop without a walk {plain:?}");
+    assert!(seeded < plain + walk / 4, "stop took {seeded:?} (without a walk {plain:?}), a whole walk {walk:?}");
+}

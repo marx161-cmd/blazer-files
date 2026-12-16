@@ -2507,7 +2507,9 @@ impl DestView for DiskDestView {
 /// a file to settle, then plans and executes one run for it.  The returned
 /// guard stops the watcher when dropped.
 pub struct RuleWatcher {
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    /// The stop flag; also cancels the start-up walk (seeding the young
+    /// files), so a stop on a huge recursive source returns promptly.
+    stop: CancelToken,
     /// Wakes the (otherwise untimed) wait so a stop is immediate.
     wake: std::sync::mpsc::Sender<WatchMsg>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -2520,8 +2522,7 @@ enum WatchMsg {
 
 impl Drop for RuleWatcher {
     fn drop(&mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stop.cancel();
         let _ = self.wake.send(WatchMsg::Wake);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -2577,8 +2578,8 @@ pub fn watch_rule_opts(
     });
     let quiet = Duration::from_millis(already.quiet_ms as u64);
     let settle = Duration::from_millis((already.quiet_ms / 2).max(50) as u64);
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop2 = Arc::clone(&stop);
+    let stop = CancelToken::new();
+    let stop2 = stop.clone();
     let join = std::thread::Builder::new()
         .name("blazer-sort-watch".into())
         .spawn(move || {
@@ -2598,9 +2599,9 @@ pub fn watch_rule_opts(
             let cm = compile(&rule.matcher).ok();
             let mut pending: Vec<(SystemTime, ListedFile)> = Vec::new();
             if cm.as_ref().is_some_and(|c| c.min_age_ms.is_some()) {
-                let token = CancelToken::new();
+                // The walk stops at the next folder once the watcher stops.
                 let lb = fs_local::LocalBackend::new();
-                if let Ok(list) = list_rule_files(&lb, &rule, SystemTime::now(), &OpCtx::new(&token)) {
+                if let Ok(list) = list_rule_files(&lb, &rule, SystemTime::now(), &OpCtx::new(&stop2)) {
                     let now = SystemTime::now();
                     for f in list {
                         if let Some(at) = cm.as_ref().and_then(|c| ripe_at(c, &facts_of(&f), now)) {
@@ -2657,7 +2658,7 @@ pub fn watch_rule_opts(
                     );
                 }
             };
-            while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+            while !stop2.is_cancelled() {
                 // Idle: sleep until an event (or the stop's wake).  Only a
                 // file that is settling needs the short timed wait; a young
                 // file waits until the earliest one comes of age.

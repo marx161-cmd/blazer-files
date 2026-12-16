@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-16 22:25 by Claude Code (SMB dead-connection fix + round 4 browser/retry installed; sorter part pending). Before: 2026-12-16 20:50 (round 3 installed). Before: 2026-12-16 18:45 (rounds 1 + 2 installed). Before: 2026-12-16 17:45 (MISSING.md). Before: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
+Last updated: 2026-12-16 23:25 by Claude Code (round 4 COMPLETE and installed, incl. sorter + engine pass). Before: 2026-12-16 22:25 (SMB fix + round 4 browser/retry). Before: 2026-12-16 20:50 (round 3 installed). Before: 2026-12-16 18:45 (rounds 1 + 2 installed). Before: 2026-12-16 17:45 (MISSING.md). Before: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -23,6 +23,35 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Round 4 sorter + engine pass (2026-12-16 23:15) — INSTALLED, on `main`, not pushed
+
+- **Installed build:** `ee002f8`, vc 3700, md5 `c5c2934c…`, 23,441,973 B (`/data` update, 23:15).
+  Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-ee002f8-c5c2934c.apk`. Way back: `…-5f5cd92-8facd9ed.apk`
+  (round 4 without sorter changes) or `…-0ca0092-fc839a6b.apk` (round 3 + SMB fix).
+- **Sorter:** journal records what the run did; replaced files are kept aside in `.blazer-trash/<run>` and put
+  back at once when an item fails (`put_back`, `recover_kept`); "left" kept files: History shows them with
+  Restore / Restore as / Delete, 90-day expiry; subfolder watching (`fs-sort/src/treewatch.rs`, 4000 watches
+  per rule, "partial" + catch-up beyond); one run per burst (3 s quiet / 30 s max, size+mtime stable);
+  one active run per rule (core); overlap warning on save (`overlap.rs`); per-run notification (channel
+  `sorter_runs`); main button Preview/Run (Delete rules always preview); schedules (every N h / daily /
+  weekly): inexact alarm → receiver re-arms first → JobScheduler job (`SorterScheduleJob`) hands to the
+  FGS if it runs, else runs the rules itself; store line v4, unknown-version lines kept verbatim, damaged
+  lines listed with Delete; export v2.
+- **Engine (every job, not only the sorter):** `SortConflict::ReplaceKeptAside` publishes WITHOUT replacing
+  (`fs-local/src/local.rs` ~190: renameat2 NOREPLACE → link+unlink → check+rename (not atomic)); cross-volume
+  move re-checks the source (size, mtime, key) before publish and before delete, one re-copy, a stat ERROR is
+  not "changed"; dropping an engine clone no longer cancels all jobs (`JobEngine::shutdown()` explicit);
+  "Remount" only offered for read-only-filesystem errors.
+- **Reviews:** two read-only Opus reviews of the sorter (2 MUST: kept-aside file lost when an item fails —
+  proven; overwrite window = whole copy time) and one of fixes + engine pass (no MUST, 4 SHOULD), all fixed.
+- **Tests:** rust workspace 603 pass; rust-jni 102; gradle 489 run, 0 fail, 1 skipped; lint + release OK.
+- **Phone PASS (hidden display, 23:16):** rule `t4` (jpg, sortsrc → sorted, subfolders, on arrival) made in
+  the editor; 9 files dropped (3 into a NEW subfolder) → ONE History run "9 move", notification
+  "t4: moved 9 files"; Undo "Restored 9", restored files not sorted again; rule deleted, service gone,
+  0 crashes. Saving the on-arrival rule moved an already present june.jpg at once (catch-up at start).
+- **Not run on the phone:** schedules (alarm, job, reboot), kept-file Restore in History, overlap warning,
+  damaged-rule line, Overwrite keep-aside on /sdcard and which no-replace method FUSE uses, cross-volume move.
 
 ## Round 4 (2026-12-16 night) — browser + exact retry INSTALLED, sorter part NOT merged yet; `main` not pushed
 

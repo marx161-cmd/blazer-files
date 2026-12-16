@@ -30,6 +30,9 @@ class TreeAdapter(
         fun onCheck(row: Row)
         fun onLongClick(row: Row, anchor: View): Boolean
         fun isExpanded(path: PathBytes): Boolean
+        /** A root row's own open state (several root rows can share one path). */
+        fun isRootOpen(root: RootItem): Boolean = isExpanded(root.pathBytes)
+
         /** A file row that opens like a folder (an archive). */
         fun isContainer(row: Row): Boolean = false
 
@@ -144,7 +147,8 @@ class TreeAdapter(
         val opens = dir || callbacks.isContainer(row)
         holder.indicator.visibility = if (opens) View.VISIBLE else View.INVISIBLE
         holder.indicator.setImageResource(
-            if (opens && callbacks.isExpanded(row.pathBytes)) R.drawable.ic_chevron_down
+            if (opens && (if (row.isRootRow) callbacks.isRootOpen(row.root!!) else callbacks.isExpanded(row.pathBytes)))
+                R.drawable.ic_chevron_down
             else R.drawable.ic_chevron_right
         )
         if (row.isRootRow) {

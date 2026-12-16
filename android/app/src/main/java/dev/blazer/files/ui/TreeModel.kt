@@ -24,6 +24,14 @@ class RootItem(
         kind == 3 -> "net:$placeId:$path"
         else -> "file:$path"
     }
+
+    /**
+     * This row's own identity for the open/closed bookkeeping: kind, place,
+     * host tree and path together.  "Device root", "Root (uid 0)" and an Immich
+     * place all sit at `/`, so the path alone opened (and closed) them together
+     * (MISSING §4).
+     */
+    val id: String get() = "$kind|${placeId ?: -1}|$hostTree|$path"
 }
 
 /**

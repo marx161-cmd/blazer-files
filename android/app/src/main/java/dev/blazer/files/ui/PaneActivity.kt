@@ -240,7 +240,12 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         NetSession.warmUp()
         // A paste job can finish and be evicted while this screen is stopped;
         // then no replay can match it, so drop a marker whose job is gone.
-        FileClipboard.releaseStalePaste { Transfers.find(it)?.isActive == true }
+        // A finished cut paste clears the cut even when its finish was missed
+        // (Transfers keeps the outcome of the last evicted jobs).
+        FileClipboard.releaseStalePaste(
+            isLive = { Transfers.find(it)?.isActive == true },
+            endedAs = { id -> Transfers.find(id)?.state ?: Transfers.outcome(id)?.state },
+        )
         updatePasteVisibility()
     }
 

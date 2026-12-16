@@ -161,6 +161,14 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private val expanded = LinkedHashSet<PathBytes>()
 
     /**
+     * The root rows that are open, by [RootItem.id].  A root row's path is not
+     * its identity: "Device root", "Root (uid 0)" and an Immich place all sit
+     * at `/`, so keying the open state by `expanded` opened (and closed) them
+     * together, and the first tap on one could only collapse (MISSING §4).
+     */
+    private val openRoots = LinkedHashSet<String>()
+
+    /**
      * Which root row a subtree belongs to: (root path -> kind).  "/" is both
      * "Device root" (local) and "Root (uid 0)", so the path alone cannot say
      * which backend a directory under it uses.
@@ -405,6 +413,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 Core.main {
                     if (!isAdded || destroyed) return@main
                     sources = sources + hostRoots
+                    // A start folder inside a SAF tree opens its row now that it exists.
+                    if (hostTreeOf(currentDir) >= 0) markRootOpenFor(currentDir)
                     rebuildRows()
                 }
             }
@@ -416,6 +426,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             p = p.parent
         }
         expanded.add(currentDir)
+        markRootOpenFor(currentDir)
         // A start/restored folder can be deep: every directory between it and
         // its root row must be listed, or the tree walk stops before it.
         listChainTo(currentDir)
@@ -599,9 +610,39 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * A root row is expanded only when its own kind is the one opened for that
      * path: "Device root" and "Root (uid 0)" share `/` (review: the note).
      */
-    private fun rootOpen(root: RootItem): Boolean =
-        expanded.contains(root.pathBytes) &&
-            (openedRootKind[root.pathBytes] ?: root.kind) == root.kind
+    private fun rootOpen(root: RootItem): Boolean = openRoots.contains(root.id)
+
+    /** The chevron of a root row follows its own open state ([openRoots]). */
+    override fun isRootOpen(root: RootItem): Boolean = rootOpen(root)
+
+    /**
+     * The root row that shows [path] when it is read with [kind] (and, for a
+     * network place, [place]): the SAF host row of its tree, the place's row,
+     * else the longest root row of the same kind containing it.
+     */
+    private fun rootRowFor(kind: Int, place: Place?, path: PathBytes): RootItem? {
+        val tree = hostTreeOf(path)
+        if (tree >= 0) return sources.firstOrNull { it.hostTree == tree }
+        if (kind == Core.KIND_NET) {
+            val id = place?.id ?: return null
+            return sources.firstOrNull { it.kind == Core.KIND_NET && it.placeId == id }
+        }
+        var best: RootItem? = null
+        for (root in sources) {
+            if (root.hostTree >= 0 || root.kind != kind) continue
+            if (!path.startsWith(root.pathBytes)) continue
+            if (best == null || root.pathBytes.bytes.size > best.pathBytes.bytes.size) best = root
+        }
+        return best
+    }
+
+    /** Marks the root row that shows [path] in this pane's current context as open. */
+    private fun markRootOpenFor(path: PathBytes) {
+        val mount = mountOf(path)
+        val kind = if (mount != null) mount.outerKind else kindOf(path)
+        val place = if (kind == Core.KIND_NET) placeFor(mount?.path?.parent ?: path) ?: netPlace else null
+        rootRowFor(kind, place, mount?.path ?: path)?.let { openRoots.add(it.id) }
+    }
 
     /** The root item a path belongs to (longest prefix), for kind bookkeeping. */
     private fun currentRootFor(path: PathBytes): PathBytes {
@@ -691,6 +732,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             }
         }
         expanded.add(key)
+        openRoots.add(root.id)
         currentDir = key
         selection.clear()
         ensureDir(key, force = true)
@@ -711,6 +753,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         dirs.clear()
         expanded.clear()
+        openRoots.clear()
         relistDue.clear()
         selection.clear()
         forgetArchives()
@@ -1022,6 +1065,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // this one (see TreeBuilder.chain); a jump to a deep path used to list
         // only the target and render the root rows empty.
         listChainTo(clean)
+        markRootOpenFor(clean)
         pendingScroll = clean
         ensureDir(clean, force = true)
         renderPath()
@@ -1049,7 +1093,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             val root = row.root!!
             val key = root.pathBytes
             if (rootOpen(root)) {
-                expanded.remove(key)
+                openRoots.remove(root.id)
+                // Another open root row at the same path (Device root and Root
+                // share `/`) keeps its own subtree expanded.
+                if (sources.none { it !== root && it.pathBytes == key && rootOpen(it) }) expanded.remove(key)
                 stopWatch(key)
                 selection.clear()
                 // The current folder leaves the closed tree with it, or the
@@ -1918,6 +1965,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     fun up(): Boolean {
         val atRoot = sources.any { it.pathBytes == currentDir }
         if (atRoot && currentKind() != Core.KIND_NET) {
+            openRootRowAt(currentDir)?.let { openRoots.remove(it.id) }
             expanded.remove(currentDir)
             stopWatch(currentDir)
             selection.clear()
@@ -1946,13 +1994,14 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             searchOpen = isSearching(),
             hasSelection = !selection.isEmpty,
             atRootRow = atRoot,
-            rootExpanded = atRoot && expanded.contains(currentDir),
+            rootExpanded = atRoot && openRootRowAt(currentDir) != null,
             hasParent = currentDir.parent != null,
         )
         when (step) {
             BackRules.Step.CLOSE_SEARCH -> cancelSearch()
             BackRules.Step.CLEAR_SELECTION -> clearSelection()
             BackRules.Step.COLLAPSE_ROOT -> {
+                openRootRowAt(currentDir)?.let { openRoots.remove(it.id) }
                 expanded.removeAll { it.startsWith(currentDir) }
                 stopWatch(currentDir)
                 rebuildRows()
@@ -1964,6 +2013,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         return true
     }
+
+    /** The open root row whose own folder is [path] in this pane's context, or null. */
+    private fun openRootRowAt(path: PathBytes): RootItem? =
+        sources.firstOrNull { it.pathBytes == path && rootOpen(it) }
 
     /** Collapse the current folder (and everything open below it); its parent becomes current. */
     private fun collapseUp() {

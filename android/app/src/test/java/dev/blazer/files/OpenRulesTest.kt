@@ -72,15 +72,50 @@ class OpenRulesTest {
         assertEquals("gz", asked)
     }
 
+    private fun write(
+        kind: Int,
+        primary: Boolean = false,
+        net: Boolean = false,
+        immich: Boolean = false,
+        mime: String = "image/jpeg",
+    ) = OpenRules.grantsWrite(kind, primary, net, immich, mime)
+
     @Test
-    fun writeGrantOnlyWhereTheProviderWrites() {
-        assertTrue(OpenRules.grantsWrite(OpenRules.KIND_LOCAL, netWrites = false, immich = false))
-        assertTrue(OpenRules.grantsWrite(OpenRules.KIND_ROOT, netWrites = false, immich = false))
-        assertTrue(OpenRules.grantsWrite(OpenRules.KIND_NET, netWrites = true, immich = false))
-        assertFalse(OpenRules.grantsWrite(OpenRules.KIND_NET, netWrites = false, immich = false))
-        assertFalse(OpenRules.grantsWrite(OpenRules.KIND_NET, netWrites = true, immich = true))
-        assertFalse(OpenRules.grantsWrite(OpenRules.KIND_HOST, netWrites = true, immich = false))
-        assertFalse(OpenRules.grantsWrite(OpenRules.KIND_ARCHIVE, netWrites = true, immich = false))
+    fun writeGrantOnlyForLocalPrimaryStorage() {
+        assertTrue(write(OpenRules.KIND_LOCAL, primary = true))
+        assertTrue(write(OpenRules.KIND_LOCAL, primary = true, mime = "text/plain"))
+        // A local-kind path outside the primary volume maps to the uid-0 `root:` root.
+        assertFalse(write(OpenRules.KIND_LOCAL, primary = false))
+    }
+
+    @Test
+    fun rootDaemonRowsNeverGrantWrite() {
+        // `root:` (/), `termux:`, `tmp:` and `apps:` are all served by the uid-0 daemon.
+        assertFalse(write(OpenRules.KIND_ROOT))
+        assertFalse(write(OpenRules.KIND_ROOT, primary = true))
+        assertFalse(write(OpenRules.KIND_ROOT, primary = true, net = true))
+    }
+
+    @Test
+    fun networkWriteOnlyThroughTheGate() {
+        assertTrue(write(OpenRules.KIND_NET, net = true))
+        assertFalse(write(OpenRules.KIND_NET, net = false))
+        assertFalse(write(OpenRules.KIND_NET, net = true, immich = true))
+        assertFalse(write(OpenRules.KIND_NET, net = false, immich = true))
+    }
+
+    @Test
+    fun hostTreesAndArchivesNeverGrantWrite() {
+        assertFalse(write(OpenRules.KIND_HOST, primary = true, net = true))
+        assertFalse(write(OpenRules.KIND_ARCHIVE, primary = true, net = true))
+    }
+
+    @Test
+    fun apkNeverGrantsWrite() {
+        val apk = OpenRules.APK_MIME
+        assertFalse(write(OpenRules.KIND_LOCAL, primary = true, mime = apk))
+        assertFalse(write(OpenRules.KIND_LOCAL, primary = true, mime = apk.uppercase()))
+        assertFalse(write(OpenRules.KIND_NET, net = true, mime = apk))
     }
 
     @Test

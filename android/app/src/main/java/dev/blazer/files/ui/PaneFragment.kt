@@ -1158,7 +1158,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 return OpenTarget(
                     uri,
                     mime,
-                    OpenRules.grantsWrite(kind, NetworkGate.allows(place), place.isImmich),
+                    OpenRules.grantsWrite(
+                        kind,
+                        onPrimaryStorage = false,
+                        netWrites = NetworkGate.allows(place),
+                        immich = place.isImmich,
+                        mime = mime,
+                    ),
                 )
             }
             else -> {
@@ -1173,7 +1179,14 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                     return null
                 }
                 val uri = android.provider.DocumentsContract.buildDocumentUri(authority, docId)
-                return OpenTarget(uri, mime, OpenRules.grantsWrite(kind, netWrites = false, immich = false))
+                val write = OpenRules.grantsWrite(
+                    kind,
+                    onPrimaryStorage = DocUri.isPrimary(path.bytes),
+                    netWrites = false,
+                    immich = false,
+                    mime = mime,
+                )
+                return OpenTarget(uri, mime, write)
             }
         }
     }

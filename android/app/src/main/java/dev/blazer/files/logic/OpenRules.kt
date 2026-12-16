@@ -78,17 +78,36 @@ object OpenRules {
         return byExtension(ext) ?: OCTET_STREAM
     }
 
+    /** The installer's type: it only ever reads, so an APK never carries WRITE. */
+    const val APK_MIME = "application/vnd.android.package-archive"
+
     /**
-     * True when the grant may include WRITE: only where our provider's row for
-     * the file advertises `FLAG_SUPPORTS_WRITE` — local storage and the root
-     * daemon always, a network place only once its transport passed the write
-     * round-trip ([netWrites] = `NetworkGate.allows`), an Immich file never.
-     * Another provider's document (a SAF host tree) is never granted WRITE.
+     * True when the grant of a plain Open / Open with may include WRITE.  The
+     * app that receives it is whatever handles the type (a plain tap shows no
+     * chooser), so WRITE goes only where the owner's own storage is the target:
+     *
+     * - [KIND_LOCAL] on the primary shared volume ([onPrimaryStorage] =
+     *   `DocUri.isPrimary`, i.e. our `sd` / `dl` roots);
+     * - a network place whose transport passed the write round-trip
+     *   ([netWrites] = `NetworkGate.allows`), never an Immich place.
+     *
+     * Never for anything served by the uid-0 daemon ([KIND_ROOT], i.e. the
+     * `root:`, `termux:`, `tmp:` and `apps:` roots — `root:` is `/`), never
+     * for a SAF host tree or an archive member, and never for an APK.
      */
-    fun grantsWrite(kind: Int, netWrites: Boolean, immich: Boolean): Boolean = when (kind) {
-        KIND_LOCAL, KIND_ROOT -> true
-        KIND_NET -> netWrites && !immich
-        else -> false
+    fun grantsWrite(
+        kind: Int,
+        onPrimaryStorage: Boolean,
+        netWrites: Boolean,
+        immich: Boolean,
+        mime: String,
+    ): Boolean {
+        if (mime.trim().equals(APK_MIME, ignoreCase = true)) return false
+        return when (kind) {
+            KIND_LOCAL -> onPrimaryStorage
+            KIND_NET -> netWrites && !immich
+            else -> false
+        }
     }
 
     /**

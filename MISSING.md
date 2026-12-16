@@ -217,11 +217,41 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       link, alarms in Doze (inexact: may come late), the rule-list main
       button, the schedule editor. S
 - [ ] Round-4 review fixes, from the code only (no phone): RENAME_NOREPLACE
-      on /sdcard (FUSE) and SD cards (falls back to link + unlink, then check
-      + rename when the fs says EINVAL/ENOSYS/EOPNOTSUPP); the schedule's JobScheduler job
+      on /sdcard (FUSE) and SD cards (renameat2 EINVAL/ENOSYS -> link +
+      unlink; any link failure -> check + rename; renameat2 EOPNOTSUPP is
+      returned as NotSupported, see the errno policy in `fs-local/src/local.rs`);
+      the schedule's JobScheduler job
       (expedited quota for a priv-app, runs while the app is cached); a
       source folder deleted / card unmounted -> 'partial' in the service
       notification, back to normal when it returns. S
+- [x] Review 5 (2026-12-16, branch `round4-sorter`, not phone-tested):
+      S1 a stat error is not "source changed" (transient errors retried 3x
+      before the publish; after the publish "copied, source not deleted:
+      <error>", own item outcome / error detail, never retried or
+      overwritten, bytes counted once) `6198ace`; one no-replace rename (the
+      sorter uses fs-local's; (dev, ino) checked before a rollback unlink)
+      `9e43168`; a crashed Copy that had published counts as "replaced"; a
+      "left" kept file is listed in History (header "N kept files") with
+      Restore (no-replace, offers "Restore as <name> (1)") and Delete,
+      expiring after 90 days `05bb8a9`; schedule job (below) `2f220a0`;
+      watchers stop with their context, nothing runs on a shut-down engine,
+      damaged store lines listed as "Damaged rule" with raw text + Delete
+      (newer-version lines still only kept) `d934669`.
+- [ ] Scheduled runs and the system (review 5 item 3, `2f220a0`): the docs
+      allow neither an FGS start from `onStartJob` nor a user-initiated job
+      scheduled from a background alarm. The job hands the runs to the
+      foreground service when it runs or may start (exempt, e.g. battery
+      optimisation off), else runs them itself; when the system stops it,
+      the runs are cancelled cleanly, the job is rescheduled and the next
+      alarm armed; rule ids wait in a persisted queue. Phone checks: a long
+      scheduled Move (> 10 min) with the app in the background; `adb shell
+      cmd jobscheduler timeout <pkg> 0x50f8` mid-run -> temps gone, journal
+      written, rescheduled run finishes; an alarm while the job runs (no
+      restart). S
+- [ ] Review 5 phone checks: History "kept files" Restore / Restore as /
+      Delete on /sdcard; a damaged rule line (hand-edited prefs) is listed
+      and deletable; leaving the app (context freed) stops the arrival
+      watchers without "Disconnected" runs. S
 - [ ] RegEx switch exactness has two residuals: (1) a name holding a literal
       `*`: `fs_sort::glob_match` lets a pattern `*` facing a name `*` match it
       as a plain character (`*x` does not match `*ax`), the RegEx does not —

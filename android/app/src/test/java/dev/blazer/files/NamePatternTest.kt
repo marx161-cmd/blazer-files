@@ -40,6 +40,28 @@ class NamePatternTest {
     }
 
     @Test
+    fun questionMarkIsOneCodePoint() {
+        // U+1F600 is two UTF-16 units but one character for the user.
+        assertTrue(NamePattern.matches("?.png", "\uD83D\uDE00.png"))
+        assertFalse(NamePattern.matches("??.png", "\uD83D\uDE00.png"))
+        assertTrue(NamePattern.matches("a?b", "a\uD83D\uDE00b"))
+        assertTrue(NamePattern.matches("*\uD83D\uDE00*", "x\uD83D\uDE00y"))
+    }
+
+    @Test
+    fun spacesTypedInThePatternCount() {
+        assertTrue(NamePattern.matches("a b", "xa by"))
+        assertFalse(NamePattern.matches("a b", "ab"))
+        // Leading / trailing spaces are part of the pattern, not trimmed away.
+        assertFalse(NamePattern.matches(" 2", "2026.jpg"))
+        assertTrue(NamePattern.matches(" 2", "IMG 2026.jpg"))
+        assertFalse(NamePattern.matches("*.jpg ", "a.jpg"))
+        assertTrue(NamePattern.matches("*.jpg ", "a.jpg "))
+        // Only a whitespace-only pattern is empty.
+        assertFalse(NamePattern.matches(" \t ", " \t "))
+    }
+
+    @Test
     fun manyStarsStayFast() {
         val name = "a".repeat(5000)
         val pattern = "*a".repeat(40) + "*b"

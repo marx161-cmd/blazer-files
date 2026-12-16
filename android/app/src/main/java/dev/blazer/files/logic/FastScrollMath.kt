@@ -42,4 +42,25 @@ object FastScrollMath {
         val f = (top / travel).coerceIn(0f, 1f)
         return (f * (itemCount - 1)).roundToInt()
     }
+
+    /**
+     * True when a touch at ([x], [y]) starts a drag: only ON the drawn thumb —
+     * the [thumbWidth] px wide strip at the [right] edge, from [thumbTop] for
+     * [thumbHeight] px — with [slop] px of grace to its left only.  Being in
+     * the edge band is not enough: a row's check mark at the right edge keeps
+     * every tap that misses the thumb itself.
+     */
+    fun hitsThumb(
+        x: Float,
+        y: Float,
+        right: Float,
+        thumbWidth: Float,
+        slop: Float,
+        thumbTop: Int,
+        thumbHeight: Int,
+    ): Boolean {
+        if (thumbHeight <= 0) return false
+        if (x > right || x < right - thumbWidth - slop) return false
+        return y >= thumbTop && y <= thumbTop + thumbHeight
+    }
 }

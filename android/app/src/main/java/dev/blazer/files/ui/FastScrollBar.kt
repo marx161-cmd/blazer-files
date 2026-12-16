@@ -20,9 +20,10 @@ import dev.blazer.files.logic.IconTable
  * teal hairline track and a rounded teal thumb at the right edge.
  *
  * It appears while the list scrolls and fades 1.5 s after; while visible, a
- * touch on the thumb (right edge, thumb height plus a little slop) drags the
- * list.  Every other touch falls through to the rows below, so the rows'
- * check boxes at the right edge keep working while the thumb is hidden.
+ * touch that starts ON the drawn thumb ([FastScrollMath.hitsThumb]) drags the
+ * list.  Every other touch — the rest of the edge band included — falls
+ * through to the rows below, so the rows' check marks at the right edge keep
+ * working whether the thumb is shown or not.
  * Numbers in [FastScrollMath].
  */
 class FastScrollBar @JvmOverloads constructor(
@@ -32,8 +33,7 @@ class FastScrollBar @JvmOverloads constructor(
 
     private val density = resources.displayMetrics.density
     private val minThumb = (48 * density).toInt()
-    private val touchWidth = 28 * density
-    private val slop = 12 * density
+    private val slop = 4 * density
     private val thumbWidth = 4 * density
     private val dragWidth = 7 * density
 
@@ -109,8 +109,10 @@ class FastScrollBar @JvmOverloads constructor(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (!visibleNow() || !measureThumb()) return false
-                if (event.x < width - paddingEnd - touchWidth) return false
-                if (event.y < thumbTop - slop || event.y > thumbTop + thumbHeight + slop) return false
+                val right = width - paddingEnd.toFloat()
+                if (!FastScrollMath.hitsThumb(event.x, event.y, right, dragWidth, slop, thumbTop, thumbHeight)) {
+                    return false
+                }
                 dragging = true
                 grabOffset = (event.y - thumbTop).coerceIn(0f, thumbHeight.toFloat())
                 rv.stopScroll()

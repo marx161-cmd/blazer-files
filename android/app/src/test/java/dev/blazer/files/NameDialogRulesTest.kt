@@ -4,8 +4,10 @@ import dev.blazer.files.logic.NameDialogRules
 import dev.blazer.files.logic.NameDialogRules.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /** Round 1: name dialogs stay open on "exists" / "invalid". */
 class NameDialogRulesTest {
@@ -35,11 +37,22 @@ class NameDialogRulesTest {
         assertEquals(After.FAILED, NameDialogRules.afterEvicted(true, true, false, 6))
     }
 
+    /**
+     * The two codes as the core defines them, read from fs-types' own
+     * `FsErrorKind::code` (user.dir is android/app under Gradle).
+     */
     @Test
     fun codesMatchTheCore() {
-        // fs-types FsErrorKind::code: Exists = 2, InvalidName = 9.
-        assertEquals(2, NameDialogRules.ERR_EXISTS)
-        assertEquals(9, NameDialogRules.ERR_INVALID_NAME)
+        val src = File("../../rust/crates/fs-types/src/error.rs")
+        assertTrue("missing ${src.absolutePath}", src.isFile)
+        val text = src.readText()
+        fun code(kind: String): Int {
+            val m = Regex("""FsErrorKind::$kind\s*=>\s*(\d+)\s*,""").find(text)
+            assertNotNull("FsErrorKind::$kind => <code> not found in error.rs", m)
+            return m!!.groupValues[1].toInt()
+        }
+        assertEquals(code("Exists"), NameDialogRules.ERR_EXISTS)
+        assertEquals(code("InvalidName"), NameDialogRules.ERR_INVALID_NAME)
     }
 
     @Test

@@ -1948,6 +1948,30 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     override fun isPaneShown(index: Int): Boolean = !isPicker() && (panes.dual || panes.shownPane == index)
 
+    /**
+     * Duplicate (row menu): a copy of [entry] into its own folder, through the
+     * normal copy job (progress, errors, conflicts) — the engine names a copy
+     * into the same folder `name (1).ext` without asking.  Same gates as Copy
+     * + Paste into that folder: never in a picker, not inside an archive or a
+     * read-only place, a system folder asks first.
+     */
+    override fun onDuplicateRequested(source: PaneFragment, entry: SelectionEntry, folder: PaneLocation) {
+        if (isPicker()) return
+        if (refuseArchiveSources(listOf(entry))) return
+        if (refuseImmichSources(source, listOf(entry))) return
+        if (folder.isReadOnly) {
+            toast(readOnlyText(folder))
+            return
+        }
+        refuseIfHardBlocked(listOf(folder), R.string.action_duplicate) {
+            source.jobSourcesAsync(listOf(entry)) { sources ->
+                if (sources == null || isFinishing) return@jobSourcesAsync
+                val job = Transfers.copy(this, sources, folder.toBridge(), folder.path, false)
+                if (job <= 0) toast(Core.lastError()) else showProgress()
+            }
+        }
+    }
+
     override fun onFavouritesChanged() {
         paneA.reloadFavourites()
         paneB.reloadFavourites()

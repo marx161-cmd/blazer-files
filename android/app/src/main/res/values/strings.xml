@@ -29,6 +29,7 @@
     <string name="action_new">New</string>
     <string name="action_copy">Copy</string>
     <string name="action_move">Move</string>
+    <string name="action_duplicate">Duplicate</string>
     <string name="action_paste">Paste</string>
     <plurals name="clipboard_copied">
         <item quantity="one">%1$d item copied</item>

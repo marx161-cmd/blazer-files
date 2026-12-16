@@ -106,6 +106,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
          * of the single layout).  Only a visible pane records Recent.
          */
         fun isPaneShown(index: Int): Boolean = true
+        /** Copy [entry] into its own folder [folder]: the engine names it `name (1).ext`. */
+        fun onDuplicateRequested(source: PaneFragment, entry: SelectionEntry, folder: PaneLocation) {}
     }
 
     /** Picker face hook: return true from onFile to consume the click. */
@@ -1619,6 +1621,14 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             actions.add(getString(R.string.action_rename) to { selectOnly(row); host.onRenameRequested(this) })
         }
         actions.add(getString(R.string.action_copy) to { selectOnly(row); host.onCopyRequested(this, false) })
+        // Duplicate: a copy next to itself under the engine's keep-both name
+        // (`name (1).ext`).  Not for a search hit (its folder is not a listed
+        // pane folder) and never inside an archive.
+        if (!inArchive && !row.isSearchRow) {
+            actions.add(getString(R.string.action_duplicate) to {
+                host.onDuplicateRequested(this, entryOf(row), locationAt(row.parentPath))
+            })
+        }
         if (!inArchive) {
             actions.add(getString(R.string.action_move) to { selectOnly(row); host.onCopyRequested(this, true) })
             actions.add(getString(R.string.action_delete) to { selectOnly(row); host.onDeleteRequested(this) })

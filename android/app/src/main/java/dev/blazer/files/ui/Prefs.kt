@@ -97,4 +97,22 @@ class Prefs private constructor(context: Context) {
                 instance ?: Prefs(context).also { instance = it }
             }
     }
+
+    // ------------------------------------------------------------------
+    // Round 5, grid view (kept at the end of the class on purpose: the
+    // Settings round adds its own prefs in parallel).
+
+    /** Grid tile size (⋮ -> Display), one global setting: 0 small, 1 medium, 2 large. */
+    var gridTileSize: Int
+        get() = sp.getInt("grid_tile_size", 1).coerceIn(0, 2)
+        set(value) = sp.edit().putInt("grid_tile_size", value.coerceIn(0, 2)).apply()
+
+    /**
+     * One pane's view mode, by [dev.blazer.files.logic.GridRules.modeKey]: a
+     * global switch per pane that stays until the owner presses it again
+     * (never per folder).
+     */
+    fun isGrid(key: String): Boolean = sp.getBoolean(key, false)
+
+    fun setGrid(key: String, on: Boolean) = sp.edit().putBoolean(key, on).apply()
 }

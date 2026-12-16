@@ -72,6 +72,8 @@ SOURCES = {
     "share": "actions/document-share.svg",
     "bookmark": "actions/bookmarks.svg",
     "recent": "actions/document-open-recent.svg",
+    "grid": "actions/view-grid.svg",
+    "list": "actions/view-list-tree.svg",
 }
 
 WHITE = "#FFFFFFFF"

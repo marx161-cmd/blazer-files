@@ -259,6 +259,8 @@ object IconTable {
         "ic_daemon_share" to R.drawable.ic_daemon_share,
         "ic_daemon_bookmark" to R.drawable.ic_daemon_bookmark,
         "ic_daemon_recent" to R.drawable.ic_daemon_recent,
+        "ic_daemon_grid" to R.drawable.ic_daemon_grid,
+        "ic_daemon_list" to R.drawable.ic_daemon_list,
     )
 
     /** Every drawable name this table can produce (used by the completeness test). */

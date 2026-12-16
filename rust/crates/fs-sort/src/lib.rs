@@ -1891,9 +1891,7 @@ fn execute_with(
         // The job's end (done, failed, cancelled — a panic in the engine
         // ends it as failed): every file still kept aside belongs to an
         // item that never completed and goes back to its name.
-        // Never dropped: a dropped `JobEngine` clone shuts the engine down
-        // (TODO(round4-engine)).
-        let eng = std::mem::ManuallyDrop::new(engine.clone());
+        let eng = engine.clone();
         let guard = ActiveKeep(journal.to_path_buf(), run_id);
         let spawned = std::thread::Builder::new().name("blazer-sort-keep".into()).spawn(move || {
             let _guard = guard;
@@ -3605,12 +3603,6 @@ pub fn watch_rule_with(
     trashes: Option<Vec<PathBuf>>,
     opts: WatchOpts,
 ) -> Result<RuleWatcher, FsError> {
-    // A `JobEngine` clone shuts the WHOLE engine down when dropped (its
-    // `Drop` cancels every job and stops the transfer workers), so the
-    // watcher's clone is never dropped.
-    // TODO(round4-engine): drop this once `JobEngine`'s Drop lives on the
-    // shared inner state (fs-jobs).
-    let engine = std::mem::ManuallyDrop::new(engine);
     if let Some(ts) = &trashes {
         if ts.len() != rule.sources.len().max(1) {
             return Err(FsError::invalid_name("one trash folder per source is required"));

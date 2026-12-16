@@ -52,6 +52,15 @@ pub struct Ctx {
     next_listing: AtomicU64,
 }
 
+/// Freeing the context shuts its job engine down even while other holders
+/// (sorter watchers, report threads) still keep engine handles: dropping a
+/// handle alone is inert since round 4 (E1).
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        self.engine.shutdown();
+    }
+}
+
 #[derive(Default)]
 struct ListingCache {
     map: HashMap<u64, Arc<ListingEntryCache>>,

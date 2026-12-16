@@ -239,9 +239,7 @@ pub fn run_reported(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&P
 /// the rule once more and reports it; a second busy answer drops it (the
 /// next catch-up or slot covers it).
 fn requeue_once(ctx: &Ctx, rule: SortRule, journal: PathBuf, trash: Option<PathBuf>, what: &'static str) {
-    // Never dropped: a dropped `JobEngine` clone shuts the engine down
-    // (TODO(round4-engine)).
-    let engine = std::mem::ManuallyDrop::new(ctx.engine.clone());
+    let engine = ctx.engine.clone();
     let registry = std::sync::Arc::clone(&ctx.registry);
     let _ = std::thread::Builder::new().name("blazer-sort-requeue".into()).spawn(move || {
         while fs_sort::active_run(&engine, &journal, rule.id).is_some() {
@@ -249,7 +247,7 @@ fn requeue_once(ctx: &Ctx, rule: SortRule, journal: PathBuf, trash: Option<PathB
         }
         if let Ok((job, run_id)) = run_parts(&registry, &engine, &rule, &journal, trash.as_deref(), true) {
             if job > 0 {
-                report_when_done((*engine).clone(), job, run_id, rule.id, journal.clone(), what);
+                report_when_done(engine.clone(), job, run_id, rule.id, journal.clone(), what);
             }
         }
     });
@@ -291,9 +289,6 @@ fn push_event(v: Value) {
 /// not reported.
 pub fn report_when_done(engine: fs_jobs::JobEngine, job: u64, run_id: u64, rule_id: u64, journal: PathBuf, trigger: &str) {
     let trigger = trigger.to_string();
-    // Never dropped: dropping a `JobEngine` clone cancels every job of the
-    // app and stops its transfer workers (TODO(round4-engine): fs-jobs).
-    let engine = std::mem::ManuallyDrop::new(engine);
     let _ = std::thread::Builder::new().name("blazer-sort-report".into()).spawn(move || {
         use fs_types::wire::{STATE_CANCELLED, STATE_DONE, STATE_FAILED};
         loop {
@@ -561,11 +556,9 @@ pub fn watch_start(ctx: &Ctx, rule: SortRule, journal: &Path, trash: Option<&Pat
     if rule.triggers.on_arrival.is_none() {
         rule.triggers.on_arrival = Some(fs_sort::ArrivalCfg { quiet_ms: 2000, settle_checks: 2 });
     }
-    // Kept in a ManuallyDrop: the hook is dropped with the watcher, and a
-    // dropped `JobEngine` clone would cancel every job of the app.
-    let (engine, rule_id, j) = (std::mem::ManuallyDrop::new(ctx.engine.clone()), rule.id, journal.to_path_buf());
+    let (engine, rule_id, j) = (ctx.engine.clone(), rule.id, journal.to_path_buf());
     let on_run: fs_sort::OnRun = std::sync::Arc::new(move |job, run_id| {
-        report_when_done((*engine).clone(), job, run_id, rule_id, j.clone(), "arrival");
+        report_when_done(engine.clone(), job, run_id, rule_id, j.clone(), "arrival");
     });
     let opts = fs_sort::WatchOpts { on_run: Some(on_run), ..Default::default() };
     let w = fs_sort::watch_rule_with(ctx.engine.clone(), rule, journal.to_path_buf(), trash, opts)?;

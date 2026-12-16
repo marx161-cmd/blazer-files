@@ -41,15 +41,34 @@ const MAX_SCAN_STEPS: usize = 20_000_000;
 // ---------------------------------------------------------------------------
 // Engine
 
+/// A handle on the job engine.  Clones share one engine; dropping a clone is
+/// inert.  The engine shuts down (every job cancelled, the workers stopped)
+/// when the LAST handle goes, or at once on [`JobEngine::shutdown`] (E1:
+/// before, every clone's drop shut the whole engine down).
 pub struct JobEngine {
     inner: Arc<Inner>,
+    /// Counts the handles; the workers and runners hold `inner` only, so
+    /// this drops exactly when the last `JobEngine` goes.
+    _owner: Arc<Owner>,
 }
 
 impl Clone for JobEngine {
     fn clone(&self) -> Self {
         JobEngine {
             inner: Arc::clone(&self.inner),
+            _owner: Arc::clone(&self._owner),
         }
+    }
+}
+
+/// Shuts the engine down when the last [`JobEngine`] handle is dropped.
+struct Owner {
+    inner: Arc<Inner>,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        shutdown_inner(&self.inner);
     }
 }
 
@@ -86,7 +105,20 @@ impl JobEngine {
             handles.push(h);
         }
         inner.workers.lock_ok().extend(handles);
-        JobEngine { inner }
+        let owner = Arc::new(Owner { inner: Arc::clone(&inner) });
+        JobEngine { inner, _owner: owner }
+    }
+
+    /// Shuts the engine down now, whatever other handles exist: every job
+    /// is cancelled, the workers stop, and later submits fail
+    /// (`Disconnected`).  Called by the app when its context is freed.
+    pub fn shutdown(&self) {
+        shutdown_inner(&self.inner);
+    }
+
+    /// True once [`shutdown`](Self::shutdown) ran (or the last handle went).
+    pub fn is_shut_down(&self) -> bool {
+        self.inner.shutdown.load(Ordering::SeqCst)
     }
 
     /// Never blocks the caller.  Above the soft queue cap the job is returned
@@ -106,7 +138,12 @@ impl JobEngine {
             .jobs
             .lock_ok()
             .insert(id, Arc::clone(&handle));
-        if handle.spec.is_immediate() {
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            handle.finish_failed(&FsError::with_message(
+                FsErrorKind::Disconnected,
+                "job engine is shutting down",
+            ));
+        } else if handle.spec.is_immediate() {
             let inner = Arc::clone(&self.inner);
             let h = Arc::clone(&handle);
             thread::Builder::new()
@@ -241,14 +278,17 @@ impl JobEngine {
     }
 }
 
-impl Drop for JobEngine {
-    fn drop(&mut self) {
-        self.inner.shutdown.store(true, Ordering::SeqCst);
-        for h in self.inner.jobs.lock_ok().values() {
-            h.cancel();
-        }
-        let workers: Vec<JoinHandle<()>> = self.inner.workers.lock_ok().drain(..).collect();
-        for w in workers {
+fn shutdown_inner(inner: &Inner) {
+    inner.shutdown.store(true, Ordering::SeqCst);
+    for h in inner.jobs.lock_ok().values() {
+        h.cancel();
+    }
+    let workers: Vec<JoinHandle<()>> = inner.workers.lock_ok().drain(..).collect();
+    let me = thread::current().id();
+    for w in workers {
+        // The last handle may be dropped on a worker itself (a sink that
+        // owned a clone): never join the current thread.
+        if w.thread().id() != me {
             let _ = w.join();
         }
     }

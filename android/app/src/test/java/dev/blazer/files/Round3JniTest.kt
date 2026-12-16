@@ -81,5 +81,7 @@ class Round3JniTest {
         assertTrue(job > 0)
         assertEquals(JobSnapshot.STATE_DONE, HostTestSupport.waitFinished(ctx, job).state)
         assertEquals(0, NativeBridge.nativeJobResultsTruncated(ctx, job))
+        // A job the core does not know cannot tell (-1), never "complete" (0).
+        assertEquals(-1, NativeBridge.nativeJobResultsTruncated(ctx, 987_654))
     }
 }

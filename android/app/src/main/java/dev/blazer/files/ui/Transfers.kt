@@ -50,8 +50,12 @@ object Transfers {
         /** The paths the job changed, collected once when it finished (in order). */
         var changes: List<dev.blazer.files.wire.PathChange> = emptyList()
 
-        /** The core dropped changed paths beyond its cap: [changes] is incomplete. */
-        var changesTruncated: Boolean = false
+        /**
+         * [changes]' status (RetryRules.LIST_*): complete, truncated at the
+         * core's cap, or unknown (the core no longer knows the job).  Starts
+         * unknown: a list that was never collected cannot tell anything.
+         */
+        var changesStatus: Int = dev.blazer.files.logic.RetryRules.LIST_UNKNOWN
 
         /** What a copy/move was submitted with, for "Retry these" ([noteRetry]). */
         var retry: dev.blazer.files.logic.RetryRules.Spec? = null
@@ -383,7 +387,7 @@ object Transfers {
         val snapshots: List<Pair<JobSnapshot, String>>,
         val questions: Map<Long, QuestionRecord>,
         val finals: Map<Long, Pair<String?, Long>>,
-        val changes: Map<Long, Pair<List<dev.blazer.files.wire.PathChange>, Boolean>> = emptyMap(),
+        val changes: Map<Long, Pair<List<dev.blazer.files.wire.PathChange>, Int>> = emptyMap(),
     )
 
     private fun pollBlocking(): PollResult {
@@ -391,7 +395,7 @@ object Transfers {
         val snapshots = JobSnapshot.decodeAllWithNames(bytes)
         val pending = LinkedHashMap<Long, QuestionRecord>()
         val finals = LinkedHashMap<Long, Pair<String?, Long>>()
-        val changeLists = LinkedHashMap<Long, Pair<List<dev.blazer.files.wire.PathChange>, Boolean>>()
+        val changeLists = LinkedHashMap<Long, Pair<List<dev.blazer.files.wire.PathChange>, Int>>()
         for ((snap, _) in snapshots) {
             if (snap.jobId <= 0) continue
             if (snap.hasQuestion && snap.questionId != 0) {
@@ -411,8 +415,9 @@ object Transfers {
                     finals[snap.jobId] = err to list.size.toLong()
                     // Kept for "Retry these" (copy/move only; the list is read once).
                     if (snap.kind == JobSnapshot.JOB_COPY || snap.kind == JobSnapshot.JOB_MOVE) {
-                        val truncated = NativeBridge.nativeJobResultsTruncated(Core.ctx, snap.jobId) != 0
-                        changeLists[snap.jobId] = list to truncated
+                        // 0 complete, 1 truncated, -1 unknown job / closed context.
+                        val status = NativeBridge.nativeJobResultsTruncated(Core.ctx, snap.jobId)
+                        changeLists[snap.jobId] = list to status.coerceIn(-1, 1)
                     }
                 }
             }
@@ -453,9 +458,9 @@ object Transfers {
             result.finals[job.id]?.let { (err, changedCount) ->
                 job.errorText = err
                 job.finalCollected = true
-                result.changes[job.id]?.let { (list, truncated) ->
+                result.changes[job.id]?.let { (list, status) ->
                     job.changes = list
-                    job.changesTruncated = truncated
+                    job.changesStatus = status
                 }
                 if (changedCount > 0) Log.i(TAG, "job ${job.id} changed $changedCount paths")
             }

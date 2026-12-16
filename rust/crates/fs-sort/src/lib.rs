@@ -1904,37 +1904,17 @@ pub const KEPT_NOT_MOVED: &str = "not-moved";
 /// is the replaced one (undo puts it back).
 pub const KEPT_REPLACED: &str = "replaced";
 
-/// Renames `from` to `to` only while `to` is free (RENAME_NOREPLACE; on a
-/// filesystem without it, link + unlink, and without hard links a check
-/// right before a plain rename).
-fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
-    use rustix::io::Errno;
-    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-        Ok(()) => Ok(()),
-        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
-            // FUSE without rename flags: a hard link claims the name
-            // atomically (EEXIST when taken), then the old name goes.
-            if std::fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_file()) {
-                match std::fs::hard_link(from, to) {
-                    Ok(()) => {
-                        return std::fs::remove_file(from).inspect_err(|_| {
-                            let _ = std::fs::remove_file(to);
-                        })
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
-                    Err(_) => {}
-                }
-            }
-            // No hard links either (FAT/exFAT): check, then a plain rename
-            // (not atomic).
-            if std::fs::symlink_metadata(to).is_ok() {
-                return Err(std::io::Error::from_raw_os_error(Errno::EXIST.raw_os_error()));
-            }
-            std::fs::rename(from, to)
-        }
-        Err(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error())),
-    }
+/// Renames `from` to `to` only while `to` is free.  ONE implementation:
+/// fs-local's no-replace rename (renameat2 NOREPLACE -> link + unlink with
+/// a (dev, ino)-checked rollback -> check + rename; see `LocalBackend::rename`
+/// for which errno falls through where).  A taken name is `Exists`.
+fn rename_noreplace(from: &Path, to: &Path) -> Result<(), FsError> {
+    use std::os::unix::ffi::OsStrExt;
+    let f = BPath::parse(from.as_os_str().as_bytes())?;
+    let t = BPath::parse(to.as_os_str().as_bytes())?;
+    let token = CancelToken::new();
+    let cx = OpCtx::new(&token);
+    fs_local::LocalBackend::new().rename(&f, &t, fs_backend::RenameFlags { no_replace: true }, &cx)
 }
 
 /// M1: puts a file kept aside for an item that did not complete back under
@@ -1955,7 +1935,7 @@ fn put_back(writer: &JournalWriter, run_id: u64, src: &str, k: &Kept) -> Result<
         }
         Ok(_) => match rename_noreplace(Path::new(&k.path), Path::new(&k.dst)) {
             Ok(()) => (KEPT_RESTORED, None),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (KEPT_LEFT, Some("name taken".into())),
+            Err(e) if e.is_exists() => (KEPT_LEFT, Some("name taken".into())),
             Err(e) => (KEPT_LEFT, Some(e.to_string())),
         },
     };

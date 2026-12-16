@@ -183,6 +183,16 @@ fn noreplace_fallback_forced() -> u8 {
     NOREPLACE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+type LinkHook = Box<dyn Fn() + Send + Sync>;
+static AFTER_LINK_HOOK: std::sync::Mutex<Option<LinkHook>> = std::sync::Mutex::new(None);
+
+/// Tests only: runs right after the link step of a link + unlink rename
+/// succeeded (to model a race between the two syscalls).  `None` removes it.
+#[doc(hidden)]
+pub fn set_after_link_hook(hook: Option<LinkHook>) {
+    *AFTER_LINK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
 /// Tier 2 of a no-replace rename: `link(from, to)` (fails EEXIST, atomically,
 /// when `to` is taken), then `unlink(from)`.  Regular files only.  `None` when
 /// this filesystem cannot do it (no hard links, or `to` taken: the caller's
@@ -198,6 +208,9 @@ fn link_then_unlink(
     }
     if rfs::linkat(from.0, from.1, to.0, to.1, AtFlags::empty()).is_err() {
         return None;
+    }
+    if let Some(hook) = AFTER_LINK_HOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        hook();
     }
     match rfs::unlinkat(from.0, from.1, AtFlags::empty()) {
         Ok(()) => Some(Ok(())),
@@ -912,6 +925,23 @@ impl Backend for LocalBackend {
         //    EOPNOTSUPP / ENOSYS): a check right before a plain rename.  NOT
         //    atomic: a file created between the check and the rename (a
         //    window of two syscalls) is replaced.
+        //
+        // Which errno falls through where, deliberately (review 5 item 4;
+        // fs-sort's put-back uses this very code, there is ONE copy):
+        // - renameat2: only EINVAL and ENOSYS go to tier 2 — renameat2(2)
+        //   documents EINVAL for "flags not supported by this filesystem",
+        //   ENOSYS is a kernel/seccomp without renameat2.  EOPNOTSUPP is NOT
+        //   a documented renameat2 answer: it is returned as the error it is
+        //   (NotSupported), never papered over by a weaker tier.  EEXIST is
+        //   matched before the fallback arm, so a taken name can never fall
+        //   through (only the same-inode case-only rename proceeds).
+        // - link(2): ANY failure goes to tier 3 (EPERM / EOPNOTSUPP / ENOSYS
+        //   on storage without hard links, EMLINK, ...).  A real EEXIST from
+        //   link is a taken name and tier 3 starts with a no-follow stat of
+        //   it, so it ends as Exists, never as a rename over it.
+        // - unlink(2) after a successful link: the new name is taken away
+        //   again only while it still is OUR file (same dev + inode), and
+        //   the unlink error is returned.
         let forced = noreplace_fallback_forced();
         let first = if forced > 0 {
             Err(Errno::INVAL)

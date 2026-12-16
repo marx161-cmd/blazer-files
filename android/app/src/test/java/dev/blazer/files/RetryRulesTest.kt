@@ -280,6 +280,26 @@ class RetryRulesTest {
         assertFalse(dirPlan(0))
     }
 
+    @Test fun a_retry_passes_the_same_gate_as_a_first_submit() {
+        val root = RetryRules.Spec(
+            true, listOf(PathBytes.rootLocationOf(PathBytes.of("/system/app/x"))), listOf(false),
+            PathBytes.rootLocationOf(PathBytes.of("/system/priv-app")), PathBytes.of("/system/priv-app"),
+        )
+        val r = report(listOf(item(0, "/system/app/x", "/system/priv-app/x", RetryRules.FAILED, srcState = 2, dstState = 1)))
+        val p = plan(root, r)
+        val sources = RetryRules.gateSources(p)
+        assertEquals(1, sources.size)
+        assertEquals("a root source stays root", 2, sources[0].kind)
+        assertEquals("/system/app/x", sources[0].displayPath)
+        // The move's sources get the strong dialogs a first move gets.
+        val steps = dev.blazer.files.logic.DeleteConfirm.plan(1, 2, sources, "/data/data/dev.blazer.files")
+        assertTrue(steps.size >= 2)
+        val dest = RetryRules.gateDestination(root)
+        assertTrue(dest.isRoot)
+        assertEquals("/system/priv-app", dest.path.display)
+        assertTrue(dev.blazer.files.logic.PathDanger.hardBlocked(dest.path.display, "/data/data/dev.blazer.files"))
+    }
+
     @Test fun a_copy_never_prunes() {
         val s = spec(false, "/s/dir" to true)
         val r = report(

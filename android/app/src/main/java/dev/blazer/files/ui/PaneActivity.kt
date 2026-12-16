@@ -895,26 +895,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .setTitle(verb)
             .setMessage(message)
             .setPositiveButton(verb) { _, _ ->
-                val go: () -> Unit = {
-                    if (hardBlocked(dest.path.display)) {
-                        refuseIfHardBlocked(
-                            listOf(dest),
-                            if (move) R.string.action_move else R.string.action_copy,
-                        ) {
-                            startTransfer(source, targets, dest, move)
-                        }
-                    } else {
-                        startTransfer(source, targets, dest, move)
-                    }
-                }
-                if (move) {
-                    // N4: a Move deletes every source, so the sources get the
-                    // same confirmation a Delete gets — taken from the same
-                    // ONE decision (PathDanger.grade), not a second rule here.
-                    confirmDestructive(R.string.action_move, targets, R.string.action_move) { go() }
-                } else {
-                    go()
-                }
+                transferGate(move, targets, dest) { startTransfer(source, targets, dest, move) }
             }
             .setNegativeButton(R.string.action_cancel, null)
             .show()
@@ -983,6 +964,26 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             else -> getString(R.string.planned_more_than, items, Format.size(p.bytes))
         }
         return if (p.unreadable > 0) text + " " + getString(R.string.planned_unreadable, p.unreadable) else text
+    }
+
+    /**
+     * The checks every copy/move passes before it is submitted — a first
+     * submit and a "Retry these" alike: a move's sources get the confirmation
+     * a Delete gets (N4: the same ONE decision, PathDanger.grade, root sources
+     * at least the strong dialog), and a destination on the hard list the
+     * system-path dialog.
+     */
+    private fun transferGate(
+        move: Boolean,
+        sources: List<SelectionEntry>,
+        dest: dev.blazer.files.logic.PaneLocation,
+        then: () -> Unit,
+    ) {
+        val verb = if (move) R.string.action_move else R.string.action_copy
+        val go: () -> Unit = {
+            if (hardBlocked(dest.path.display)) refuseIfHardBlocked(listOf(dest), verb) { then() } else then()
+        }
+        if (move) confirmDestructive(R.string.action_move, sources, R.string.action_move) { go() } else go()
     }
 
     /**
@@ -2592,6 +2593,13 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      * source folders to remove afterwards if empty ([RetryRules.Outcome.Plan.prune]).
      */
     private fun retryUnfinished(spec: RetryRules.Spec, plan: RetryRules.Outcome.Plan) {
+        if (isFinishing) return
+        // The same gate a first submit passes (review 4, nit 5d).
+        transferGate(spec.move, RetryRules.gateSources(plan), RetryRules.gateDestination(spec)) { submitRetry(spec, plan) }
+    }
+
+    private fun submitRetry(spec: RetryRules.Spec, plan: RetryRules.Outcome.Plan) {
+        if (isFinishing) return
         val items = plan.retry
         val sources = items.map { it.source }
         val job = Transfers.copyExact(

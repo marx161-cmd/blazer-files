@@ -331,6 +331,24 @@ object RetryRules {
         return Outcome.Plan(retry, byHand, gone, yourSkips, policy, pruneList, loops)
     }
 
+    /**
+     * A retry's sources as the copy/move gate sees a selection (PaneActivity
+     * `transferGate`, review 4 nit 5d): a root source (tag 2) keeps its root
+     * kind, so a move retry gets the same Delete-grade dialogs as the first
+     * submit.
+     */
+    fun gateSources(plan: Outcome.Plan): List<SelectionEntry> = plan.retry.mapNotNull { item ->
+        val path = pathOf(item.source) ?: return@mapNotNull null
+        val parent = path.parent ?: return@mapNotNull null
+        SelectionEntry(parent, path.nameBytes, item.isDir, kind = if (item.source[0].toInt() == 2) 2 else 0)
+    }
+
+    /** The retry's destination folder for the gate's system-path check. */
+    fun gateDestination(spec: Spec): PaneLocation {
+        val tag = spec.target.firstOrNull()?.toInt() ?: 0
+        return PaneLocation(if (tag == 2 || tag == 3) tag else 0, spec.targetPath)
+    }
+
     private fun isLoop(item: Item): Boolean = item.outcome == FAILED && item.errorCode == ERR_LOOP
 
     /** [from] and its parents up to and including [top], as locations on [location]'s backend. */

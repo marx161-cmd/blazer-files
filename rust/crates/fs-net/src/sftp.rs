@@ -273,6 +273,44 @@ pub struct SftpBackend {
     session: SharedSession,
     host_key: Arc<Mutex<HostKeyState>>,
     last_used: Mutex<Instant>,
+    /// Backups a fallback replace could not clean up (round-3 item 5),
+    /// settled after the next successful call.
+    leftovers: Mutex<Vec<BackupLeftover>>,
+}
+
+/// A `.blazer-bak-*` that a fallback replace left on the server because the
+/// link dropped before its last step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackupLeftover {
+    backup: String,
+    target: String,
+    /// The publish (`from` -> `target`) returned success, so the backup is
+    /// the superseded old version; only then may it be deleted.
+    superseded: bool,
+}
+
+/// What to do with one leftover, from what the server shows now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    /// The backup is gone already: nothing to do.
+    Forget,
+    /// The target is missing: the backup is the only copy, put it back.
+    Restore,
+    /// The publish succeeded and the target is there: the backup is the
+    /// superseded old version the replace was asked to drop.
+    Delete,
+    /// Both exist and it is not proven which is current (the publish's reply
+    /// was lost): keep the file, stop tracking it.
+    Keep,
+}
+
+fn settle_action(backup_exists: bool, target_exists: bool, superseded: bool) -> Settle {
+    match (backup_exists, target_exists) {
+        (false, _) => Settle::Forget,
+        (true, false) => Settle::Restore,
+        (true, true) if superseded => Settle::Delete,
+        (true, true) => Settle::Keep,
+    }
 }
 
 impl SftpBackend {
@@ -305,6 +343,7 @@ impl SftpBackend {
             session: Arc::new(Mutex::new(None)),
             host_key: Arc::new(Mutex::new(HostKeyState::default())),
             last_used: Mutex::new(Instant::now()),
+            leftovers: Mutex::new(Vec::new()),
         })
     }
 
@@ -702,6 +741,7 @@ impl SftpBackend {
             match f(&conn) {
                 Ok(v) => {
                     *self.last_used.lock().unwrap() = Instant::now();
+                    self.settle_leftovers(&conn);
                     return Ok(v);
                 }
                 Err(e) => {
@@ -870,7 +910,64 @@ impl SftpBackend {
             })
             .ok_or_else(FsError::interrupted)
         };
-        fallback_replace(&from, &to, &backup, rename, rename_cleanup, remove_cleanup)
+        let (result, left) = fallback_replace(&from, &to, &backup, rename, rename_cleanup, remove_cleanup);
+        if let Some(superseded) = left {
+            self.leftovers.lock().unwrap().push(BackupLeftover { backup, target: to, superseded });
+        }
+        result
+    }
+
+    /// Round-3 item 5: resolve the backups an interrupted fallback replace
+    /// left behind, on a session that just served a call.  Runs with its own
+    /// cancel token (the user's cancel must not stop a restore).  A record
+    /// whose check or step fails stays for the next call.  Nothing is deleted
+    /// unless this process saw the publish succeed (see [`settle_action`]).
+    fn settle_leftovers(&self, conn: &Conn) {
+        let pending: Vec<BackupLeftover> = std::mem::take(&mut *self.leftovers.lock().unwrap());
+        if pending.is_empty() {
+            return;
+        }
+        let exists = |p: &str| {
+            self.run_cleanup(async { conn.sftp.try_exists(p.to_string()).await.map_err(map_sftp) })
+        };
+        let mut keep = Vec::new();
+        for rec in pending {
+            let (Some(b), Some(t)) = (exists(&rec.backup), exists(&rec.target)) else {
+                keep.push(rec);
+                continue;
+            };
+            let done = match settle_action(b, t, rec.superseded) {
+                Settle::Forget | Settle::Keep => true,
+                Settle::Restore => self
+                    .run_cleanup(async {
+                        conn.sftp.rename(rec.backup.clone(), rec.target.clone()).await.map_err(map_sftp)
+                    })
+                    .is_some(),
+                Settle::Delete => self
+                    .run_cleanup(async { conn.sftp.remove_file(rec.backup.clone()).await.map_err(map_sftp) })
+                    .is_some(),
+            };
+            if !done {
+                keep.push(rec);
+            }
+        }
+        self.leftovers.lock().unwrap().extend(keep);
+    }
+
+    /// Test hook: record a leftover as an interrupted fallback replace would
+    /// (the drop itself cannot be produced on demand against a real server).
+    #[doc(hidden)]
+    pub fn note_backup_leftover_for_test(&self, backup: &str, target: &str, superseded: bool) {
+        self.leftovers.lock().unwrap().push(BackupLeftover {
+            backup: backup.to_string(),
+            target: target.to_string(),
+            superseded,
+        });
+    }
+
+    /// The backups still waiting to be settled (tests, diagnostics).
+    pub fn pending_backups(&self) -> Vec<String> {
+        self.leftovers.lock().unwrap().iter().map(|l| l.backup.clone()).collect()
     }
 
     /// Run cleanup work with a fresh token and deadline.
@@ -971,10 +1068,12 @@ fn backup_name(to: &str) -> Result<String, FsError> {
 /// `backup`, publish, then drop the backup; restore the backup when the
 /// publish fails.
 ///
-/// Known limitation: if the connection dies *between* the two renames, the old
-/// target survives only under the hidden `backup` name.  The restore cannot
-/// run, and this function never deletes a backup whose restore it could not
-/// confirm.
+/// If the connection dies before the last step, the backup stays on the
+/// server; the second value says so: `Some(true)` = the publish succeeded
+/// and only the drop failed (the backup is the superseded old version),
+/// `Some(false)` = the restore failed (the backup may be the only copy).
+/// This function never deletes a backup whose restore it could not confirm;
+/// [`SftpBackend::settle_leftovers`] resolves the leftover later.
 fn fallback_replace<R, C, D>(
     from: &str,
     to: &str,
@@ -982,24 +1081,26 @@ fn fallback_replace<R, C, D>(
     mut rename: R,
     mut rename_cleanup: C,
     mut remove_cleanup: D,
-) -> Result<(), FsError>
+) -> (Result<(), FsError>, Option<bool>)
 where
     R: FnMut(&str, &str) -> Result<(), FsError>,
     C: FnMut(&str, &str) -> Result<(), FsError>,
     D: FnMut(&str) -> Result<(), FsError>,
 {
-    rename(to, backup)?;
+    if let Err(e) = rename(to, backup) {
+        return (Err(e), None);
+    }
     match rename(from, to) {
         Ok(()) => {
             // A leftover backup is not data loss; the rename succeeded.
-            let _ = remove_cleanup(backup);
-            Ok(())
+            let left = remove_cleanup(backup).is_err().then_some(true);
+            (Ok(()), left)
         }
         Err(e) => {
             // Restoring must not be aborted by the cancel that caused the
             // failure, or the old target would be lost.
-            let _ = rename_cleanup(backup, to);
-            Err(e)
+            let left = rename_cleanup(backup, to).is_err().then_some(false);
+            (Err(e), left)
         }
     }
 }
@@ -2028,14 +2129,15 @@ mod tests {
         assert_eq!(&p[10..13], b"/bb");
     }
 
-    /// A record of what the fallback sequence did, for the two tests below.
+    /// A record of what the fallback sequence did, for the tests below.
     #[derive(Default)]
     struct FallbackLog {
         ops: Vec<String>,
         fail_publish: bool,
+        fail_cleanup: bool,
     }
 
-    fn run_fallback(log: &std::cell::RefCell<FallbackLog>) -> Result<(), FsError> {
+    fn run_fallback_full(log: &std::cell::RefCell<FallbackLog>) -> (Result<(), FsError>, Option<bool>) {
         let rename = |a: &str, b: &str| {
             let mut l = log.borrow_mut();
             if a == "/src" && b == "/dst" && l.fail_publish {
@@ -2045,14 +2147,63 @@ mod tests {
             Ok(())
         };
         let cleanup_rename = |a: &str, b: &str| {
-            log.borrow_mut().ops.push(format!("restore {a} {b}"));
+            let mut l = log.borrow_mut();
+            if l.fail_cleanup {
+                return Err(FsError::with_message(FsErrorKind::Disconnected, "link gone"));
+            }
+            l.ops.push(format!("restore {a} {b}"));
             Ok(())
         };
         let cleanup_remove = |p: &str| {
-            log.borrow_mut().ops.push(format!("remove {p}"));
+            let mut l = log.borrow_mut();
+            if l.fail_cleanup {
+                return Err(FsError::with_message(FsErrorKind::Disconnected, "link gone"));
+            }
+            l.ops.push(format!("remove {p}"));
             Ok(())
         };
         fallback_replace("/src", "/dst", "/dst.bak", rename, cleanup_rename, cleanup_remove)
+    }
+
+    fn run_fallback(log: &std::cell::RefCell<FallbackLog>) -> Result<(), FsError> {
+        let (r, left) = run_fallback_full(log);
+        assert_eq!(left, None, "no cleanup failed, so nothing is left over");
+        r
+    }
+
+    #[test]
+    fn a_dropped_cleanup_reports_what_it_left_behind() {
+        // Round-3 item 5: the publish worked and the backup drop failed ->
+        // the backup is the superseded old version.
+        let log = std::cell::RefCell::new(FallbackLog { fail_cleanup: true, ..Default::default() });
+        let (r, left) = run_fallback_full(&log);
+        assert!(r.is_ok());
+        assert_eq!(left, Some(true));
+        // The publish failed and so did the restore -> the backup may be the
+        // only copy of the user's file.
+        let log = std::cell::RefCell::new(FallbackLog {
+            fail_publish: true,
+            fail_cleanup: true,
+            ..Default::default()
+        });
+        let (r, left) = run_fallback_full(&log);
+        assert!(r.is_err());
+        assert_eq!(left, Some(false));
+    }
+
+    #[test]
+    fn a_leftover_is_deleted_only_when_provably_superseded() {
+        // Round-3 item 5, the safety table.  Never delete what may be the
+        // only copy.
+        assert_eq!(settle_action(false, true, true), Settle::Forget);
+        assert_eq!(settle_action(false, false, false), Settle::Forget);
+        // Target missing: the backup is the only copy -> put it back, also
+        // when the publish was seen to succeed (the target vanished since).
+        assert_eq!(settle_action(true, false, false), Settle::Restore);
+        assert_eq!(settle_action(true, false, true), Settle::Restore);
+        assert_eq!(settle_action(true, true, true), Settle::Delete);
+        // Both there and the publish's outcome unknown: keep the file.
+        assert_eq!(settle_action(true, true, false), Settle::Keep);
     }
 
     #[test]
@@ -2067,7 +2218,7 @@ mod tests {
 
     #[test]
     fn fallback_replace_restores_the_backup_when_publish_fails() {
-        let log = std::cell::RefCell::new(FallbackLog { ops: Vec::new(), fail_publish: true });
+        let log = std::cell::RefCell::new(FallbackLog { fail_publish: true, ..Default::default() });
         let err = run_fallback(&log).unwrap_err();
         assert!(matches!(err.kind, FsErrorKind::Disconnected), "{err}");
         // The old target is restored through the *cleanup* rename, and the

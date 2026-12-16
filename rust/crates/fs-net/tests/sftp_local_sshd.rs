@@ -215,3 +215,56 @@ fn a_case_variant_hard_link_is_refused_too() {
     assert_eq!(e.kind, FsErrorKind::Exists, "{e:?}");
     assert_eq!(names(&s.files()), ["X", "x"]);
 }
+
+// ---------------------------------------------------------------------------
+// Round-3 item 5: `.blazer-bak-*` leftovers
+
+#[test]
+fn a_leftover_backup_is_settled_by_the_next_successful_call() {
+    if !enabled("a_leftover_backup_is_settled_by_the_next_successful_call") {
+        return;
+    }
+    let s = Sshd::start();
+    let f = s.files();
+    // (1) The link dropped between "target -> backup" and the publish: the
+    //     target is missing and the backup is the only copy.
+    std::fs::write(f.join(".blazer-bak-1"), b"only copy").unwrap();
+    // (2) The publish succeeded and the drop of the backup did not.
+    std::fs::write(f.join("new.txt"), b"new version").unwrap();
+    std::fs::write(f.join(".blazer-bak-2"), b"old version").unwrap();
+    // (3) Both exist and the publish's reply was lost: not provable.
+    std::fs::write(f.join("unsure.txt"), b"maybe new").unwrap();
+    std::fs::write(f.join(".blazer-bak-3"), b"maybe old").unwrap();
+    let b = s.backend_with(NetConfig { sftp_posix_rename: Some(false), ..NetConfig::default() });
+    let path = |n: &str| f.join(n).to_str().unwrap().to_string();
+    b.note_backup_leftover_for_test(&path(".blazer-bak-1"), &path("restored.txt"), false);
+    b.note_backup_leftover_for_test(&path(".blazer-bak-2"), &path("new.txt"), true);
+    b.note_backup_leftover_for_test(&path(".blazer-bak-3"), &path("unsure.txt"), false);
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    b.stat(&s.remote("new.txt"), true, &cx).unwrap();
+    assert_eq!(std::fs::read(f.join("restored.txt")).unwrap(), b"only copy");
+    assert_eq!(std::fs::read(f.join("new.txt")).unwrap(), b"new version");
+    assert_eq!(std::fs::read(f.join(".blazer-bak-3")).unwrap(), b"maybe old");
+    assert_eq!(std::fs::read(f.join("unsure.txt")).unwrap(), b"maybe new");
+    assert_eq!(names(&f), [".blazer-bak-3", "new.txt", "restored.txt", "unsure.txt"]);
+    assert!(b.pending_backups().is_empty(), "{:?}", b.pending_backups());
+}
+
+#[test]
+fn the_fallback_replace_leaves_nothing_behind_on_a_healthy_link() {
+    if !enabled("the_fallback_replace_leaves_nothing_behind_on_a_healthy_link") {
+        return;
+    }
+    let s = Sshd::start();
+    let f = s.files();
+    std::fs::write(f.join("t.txt"), b"old").unwrap();
+    std::fs::write(f.join("src.txt"), b"new").unwrap();
+    let b = s.backend_with(NetConfig { sftp_posix_rename: Some(false), ..NetConfig::default() });
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    b.rename(&s.remote("src.txt"), &s.remote("t.txt"), RenameFlags { no_replace: false }, &cx).unwrap();
+    assert_eq!(names(&f), ["t.txt"]);
+    assert_eq!(std::fs::read(f.join("t.txt")).unwrap(), b"new");
+    assert!(b.pending_backups().is_empty());
+}

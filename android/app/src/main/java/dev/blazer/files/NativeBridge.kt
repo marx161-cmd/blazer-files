@@ -195,6 +195,16 @@ object NativeBridge {
 
     /** Cancels and forgets the session. */
     external fun nativeChecksumFree(id: Long)
+
+    // -- batch rename RegEx (rust-jni batch_rename.rs, round 4 fix) ----------
+
+    /**
+     * Every match of [pattern] in each of the [count] NUL-joined [names]
+     * replaced by [replacement], in the linear-time `regex` crate (never
+     * hangs); answer decoded by [dev.blazer.files.logic.RegexRename.decode].
+     * Pure CPU, no context.
+     */
+    external fun nativeRegexRename(names: ByteArray, count: Int, pattern: ByteArray, replacement: ByteArray): ByteArray?
     external fun nativeJobForget(ctx: Long, job: Long): Int
 
     // archives as folders (location tag 4)

@@ -37,7 +37,8 @@
     <string name="batch_rename_pad">Digits (0 = no padding)</string>
     <string name="batch_rename_find">Find (optional)</string>
     <string name="batch_rename_replace">Replace with</string>
-    <string name="batch_rename_regex">RegEx (java.util.regex, $1 for groups)</string>
+    <string name="batch_rename_regex">RegEx (Rust regex syntax; no backreferences or look-around)</string>
+    <string name="batch_rename_replace_help">With RegEx, Replace with: $1 or ${1} a group, ${name} a named group (?P&lt;name&gt;…), $0 the whole match, $$ a literal $</string>
     <string name="batch_rename_unchanged">(unchanged)</string>
     <string name="batch_rename_twice">twice in this batch</string>
     <string name="batch_rename_blocked">%1$d name(s) in red: change the pattern</string>

@@ -1,8 +1,6 @@
 package dev.blazer.files.logic
 
 import java.util.Locale
-import java.util.regex.Pattern
-import java.util.regex.PatternSyntaxException
 
 /**
  * Batch rename (MISSING §1 "batch / regex rename"): one pattern applied to
@@ -12,8 +10,10 @@ import java.util.regex.PatternSyntaxException
  *
  * The rule, in order, for each item:
  * 1. find -> replace on the item's whole current name (plain text, every
- *    occurrence, case-sensitive; or a java.util.regex pattern with `$1`
- *    groups when [Spec.regex] is on);
+ *    occurrence, case-sensitive; or, when [Spec.regex] is on, a RegEx run
+ *    by [RegexRename.Engine] — in the app the linear-time Rust `regex` crate,
+ *    so no pattern can hang the preview — with `$1` / `${name}` groups and
+ *    `$$` for a literal `$`);
  * 2. that result is split into `{name}` and `{ext}` — `{ext}` is the last
  *    dot and what follows (".jpg"), empty for a folder, a name without a dot
  *    or a dot file (".bashrc");
@@ -28,9 +28,6 @@ import java.util.regex.PatternSyntaxException
  * (`/sdcard`, case-insensitive FUSE) names are compared ignoring case.
  */
 object BatchRename {
-
-    /** How long one preview may spend inside the regex engine, in total. */
-    const val REGEX_BUDGET_MS = 1000L
 
     const val MAX_PAD = 9
 
@@ -99,47 +96,32 @@ object BatchRename {
 
     /**
      * The preview for [items] (in folder order) of a folder whose entries are
-     * [existing]; [now] is the clock the regex budget is measured with.
+     * [existing]; a RegEx find goes through [regex] (one call for all items).
      */
     fun preview(
         spec: Spec,
         items: List<Item>,
         existing: Collection<String>,
         caseInsensitive: Boolean,
-        now: () -> Long = System::currentTimeMillis,
+        regex: RegexRename.Engine,
     ): Result {
         if (spec.pattern.isEmpty()) return Result.BadInput("The pattern is empty")
         unknownToken(spec.pattern)?.let { return Result.BadInput("Unknown placeholder $it") }
-        val compiled: Pattern? = if (spec.regex && spec.find.isNotEmpty()) {
-            try {
-                Pattern.compile(spec.find)
-            } catch (e: PatternSyntaxException) {
-                return Result.BadInput("RegEx: ${e.description}")
-            }
-        } else null
-        val deadline = now() + REGEX_BUDGET_MS
         val fold: (String) -> String = if (caseInsensitive) { s -> s.lowercase(Locale.ROOT) } else { s -> s }
+        val replaced: List<String> = when {
+            spec.find.isEmpty() -> items.map { it.name }
+            spec.regex -> when (val r = regex.replaceAll(items.map { it.name }, spec.find, spec.replace)) {
+                is RegexRename.Outcome.Failed -> return Result.BadInput(r.message)
+                is RegexRename.Outcome.Names -> {
+                    if (r.names.size != items.size) return Result.BadInput("RegEx failed")
+                    r.names
+                }
+            }
+            else -> items.map { it.name.replace(spec.find, spec.replace) }
+        }
         val news = ArrayList<String>(items.size)
         for ((i, item) in items.withIndex()) {
-            val replaced = when {
-                spec.find.isEmpty() -> item.name
-                compiled != null -> try {
-                    compiled.matcher(Watchdog(item.name, deadline, now)).replaceAll(spec.replace)
-                } catch (e: Watchdog.Expired) {
-                    return Result.BadInput("RegEx took longer than 1 s — simplify the pattern")
-                } catch (e: StackOverflowError) {
-                    // java.util.regex recurses per repetition: a long name
-                    // and a nested group can exhaust the thread's stack.
-                    return Result.BadInput("RegEx too complex for “${item.name}” — simplify the pattern")
-                } catch (e: IndexOutOfBoundsException) {
-                    // `$3` with fewer groups, a trailing `\` or `$`.
-                    return Result.BadInput("Replace: ${e.message ?: "invalid"}")
-                } catch (e: IllegalArgumentException) {
-                    return Result.BadInput("Replace: ${e.message ?: "invalid"}")
-                }
-                else -> item.name.replace(spec.find, spec.replace)
-            }
-            val (base, ext) = splitExt(replaced, item.isDir)
+            val (base, ext) = splitExt(replaced[i], item.isDir)
             news.add(fill(spec.pattern, base, ext, counter(spec, i)))
         }
         val own = items.map { fold(it.name) }.toHashSet()
@@ -186,33 +168,5 @@ object BatchRename {
             }
         }
         return out.toString()
-    }
-
-    /**
-     * A name the regex engine reads through: past the deadline every read
-     * throws, which ends a catastrophic backtrack (java.util.regex cannot be
-     * interrupted otherwise).
-     */
-    private class Watchdog(
-        private val text: CharSequence,
-        private val deadline: Long,
-        private val now: () -> Long,
-    ) : CharSequence {
-        class Expired : RuntimeException()
-
-        private var reads = 0
-
-        override val length: Int get() = text.length
-
-        override fun get(index: Int): Char {
-            // The clock is read every 256 characters: cheap, and still fine-grained.
-            if (++reads and 255 == 0 && now() > deadline) throw Expired()
-            return text[index]
-        }
-
-        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
-            Watchdog(text.subSequence(startIndex, endIndex), deadline, now)
-
-        override fun toString(): String = text.toString()
     }
 }

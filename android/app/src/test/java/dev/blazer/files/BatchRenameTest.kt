@@ -5,6 +5,7 @@ import dev.blazer.files.logic.BatchRename.Item
 import dev.blazer.files.logic.BatchRename.Problem
 import dev.blazer.files.logic.BatchRename.Spec
 import dev.blazer.files.logic.PaneLocation
+import dev.blazer.files.logic.RegexRename
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -16,13 +17,26 @@ class BatchRenameTest {
 
     private fun files(vararg n: String) = n.map { Item(it, false) }
 
+    /**
+     * Stand-in for the Rust engine (rust-jni batch_rename.rs, tested there):
+     * the JVM's regex, enough to check how the preview uses the answer.
+     */
+    private val jvm = RegexRename.Engine { names, p, r ->
+        try {
+            val re = Regex(p)
+            RegexRename.Outcome.Names(names.map { re.replace(it, r) })
+        } catch (e: Exception) {
+            RegexRename.Outcome.Failed(RegexRename.ERR_PATTERN, "RegEx: ${e.message}")
+        }
+    }
+
     private fun preview(
         spec: Spec,
         items: List<Item>,
         existing: Collection<String> = items.map { it.name },
         ci: Boolean = false,
     ): BatchRename.Result.Preview {
-        val r = BatchRename.preview(spec, items, existing, ci)
+        val r = BatchRename.preview(spec, items, existing, ci, jvm)
         assertTrue("expected a preview, got $r", r is BatchRename.Result.Preview)
         return r as BatchRename.Result.Preview
     }
@@ -60,34 +74,45 @@ class BatchRenameTest {
     @Test fun regex_with_groups_and_bad_input_messages() {
         val p = preview(Spec(find = "^(\\d{4})-(\\d\\d)", replace = "$2.$1", regex = true), files("2024-05 beach.jpg"))
         assertEquals("05.2024 beach.jpg", p.lines[0].new)
-        assertTrue(BatchRename.preview(Spec(find = "(", regex = true), files("a"), listOf("a"), false) is BatchRename.Result.BadInput)
-        assertTrue(BatchRename.preview(Spec(find = "a", replace = "$3", regex = true), files("a"), listOf("a"), false) is BatchRename.Result.BadInput)
-        assertTrue(BatchRename.preview(Spec("{nam}{ext}"), files("a"), listOf("a"), false) is BatchRename.Result.BadInput)
-        assertTrue(BatchRename.preview(Spec(""), files("a"), listOf("a"), false) is BatchRename.Result.BadInput)
+        assertTrue(BatchRename.preview(Spec(find = "(", regex = true), files("a"), listOf("a"), false, jvm) is BatchRename.Result.BadInput)
+        assertTrue(BatchRename.preview(Spec(find = "a", replace = "$3", regex = true), files("a"), listOf("a"), false, jvm) is BatchRename.Result.BadInput)
+        assertTrue(BatchRename.preview(Spec("{nam}{ext}"), files("a"), listOf("a"), false, jvm) is BatchRename.Result.BadInput)
+        assertTrue(BatchRename.preview(Spec(""), files("a"), listOf("a"), false, jvm) is BatchRename.Result.BadInput)
     }
 
-    @Test fun a_regex_past_its_budget_is_stopped_by_the_watchdog() {
-        // A long name, so the match reads past the watchdog's check interval.
-        val evil = "a".repeat(3000) + "!"
-        // A fake clock that is past the 1 s budget from the second reading
-        // on: the watchdog must end the match (deterministic, no real hang).
-        var calls = 0
-        val clock = { if (calls++ == 0) 0L else 10_000L }
-        val r = BatchRename.preview(Spec(find = "a", replace = "x", regex = true), files(evil), listOf(evil), false, clock)
-        assertTrue(r is BatchRename.Result.BadInput)
-        // A recursion-heavy pattern on a long name ends as a message, never a crash.
-        calls = 0
-        val deep = BatchRename.preview(Spec(find = "(a|aa)+$", replace = "x", regex = true), files(evil), listOf(evil), false, clock)
-        assertTrue(deep is BatchRename.Result.BadInput)
-        // A real catastrophic pattern with the real clock ends within the budget.
-        val t0 = System.currentTimeMillis()
-        val shortEvil = "a".repeat(30) + "!"
-        val real = BatchRename.preview(Spec(find = "(a|aa)+$", replace = "x", regex = true), files(shortEvil), listOf(shortEvil), false)
-        assertTrue(System.currentTimeMillis() - t0 < 5_000)
-        assertTrue(real is BatchRename.Result.BadInput || real is BatchRename.Result.Preview)
-        // An ordinary pattern under the same fake clock is not stopped (short reads).
-        calls = 0
-        assertTrue(BatchRename.preview(Spec(find = "a", replace = "b", regex = true), files("a.txt"), listOf("a.txt"), false, clock) is BatchRename.Result.Preview)
+    @Test fun regex_goes_to_the_engine_once_for_all_names_and_its_error_is_shown() {
+        val calls = ArrayList<List<String>>()
+        val engine = RegexRename.Engine { names, _, _ ->
+            calls.add(names)
+            RegexRename.Outcome.Names(names.map { it.uppercase() })
+        }
+        val r = BatchRename.preview(Spec(find = "x", regex = true), files("a.jpg", "b.jpg"), listOf("a.jpg", "b.jpg"), false, engine)
+        assertEquals(listOf(listOf("a.jpg", "b.jpg")), calls)
+        assertEquals(listOf("A.JPG", "B.JPG"), (r as BatchRename.Result.Preview).lines.map { it.new })
+        // Plain find and an empty find never reach the engine.
+        BatchRename.preview(Spec(find = "a"), files("a.jpg"), listOf("a.jpg"), false, engine)
+        BatchRename.preview(Spec(regex = true), files("a.jpg"), listOf("a.jpg"), false, engine)
+        assertEquals(1, calls.size)
+        // The engine's typed error is the dialog's message.
+        val failing = RegexRename.Engine { _, _, _ -> RegexRename.Outcome.Failed(RegexRename.ERR_TOO_BIG, "RegEx too large") }
+        val bad = BatchRename.preview(Spec(find = "x", regex = true), files("a"), listOf("a"), false, failing)
+        assertEquals("RegEx too large", (bad as BatchRename.Result.BadInput).message)
+        // A short answer is refused, never indexed past its end.
+        val short = RegexRename.Engine { _, _, _ -> RegexRename.Outcome.Names(listOf("x")) }
+        assertTrue(BatchRename.preview(Spec(find = "x", regex = true), files("a", "b"), listOf("a", "b"), false, short) is BatchRename.Result.BadInput)
+    }
+
+    @Test fun regex_wire_encode_and_decode() {
+        assertEquals("a\u0000b", String(RegexRename.encodeNames(listOf("a", "b")), Charsets.UTF_8))
+        val ok = byteArrayOf(0) + "x\u0000ü".toByteArray(Charsets.UTF_8)
+        assertEquals(listOf("x", "ü"), (RegexRename.decode(ok, 2) as RegexRename.Outcome.Names).names)
+        assertEquals(emptyList<String>(), (RegexRename.decode(byteArrayOf(0), 0) as RegexRename.Outcome.Names).names)
+        val err = byteArrayOf(RegexRename.ERR_REPLACEMENT.toByte()) + "Replace: no group \$3".toByteArray(Charsets.UTF_8)
+        val f = RegexRename.decode(err, 1) as RegexRename.Outcome.Failed
+        assertEquals(RegexRename.ERR_REPLACEMENT, f.status)
+        assertEquals("Replace: no group \$3", f.message)
+        assertTrue(RegexRename.decode(null, 1) is RegexRename.Outcome.Failed)
+        assertTrue(RegexRename.decode(ok, 3) is RegexRename.Outcome.Failed)
     }
 
     @Test fun collisions_in_the_batch_and_with_the_folder_block_ok() {

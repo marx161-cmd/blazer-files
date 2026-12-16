@@ -39,6 +39,7 @@ import dev.blazer.files.R
 import dev.blazer.files.logic.Answers
 import dev.blazer.files.logic.ArchiveFormats
 import dev.blazer.files.logic.BatchRename
+import dev.blazer.files.logic.RegexRename
 import dev.blazer.files.logic.EntryNames
 import dev.blazer.files.logic.FileClipboard
 import dev.blazer.files.logic.FolderSorts
@@ -823,6 +824,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             addView(find)
             addView(replace)
             addView(regex)
+            addView(TextView(this@PaneActivity).apply {
+                text = getString(R.string.batch_rename_replace_help)
+                textSize = 11f
+                setTextColor(themeColor(R.attr.blazerTextSecondary))
+            })
             addView(status)
             addView(preview, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)))
         }
@@ -833,8 +839,24 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .setNegativeButton(R.string.action_cancel, null)
             .create()
 
-        // The preview runs off the main thread (a RegEx may take its whole
-        // second); only the newest request is applied.
+        // The preview runs on the dialog's own thread, never on Core.io (whose
+        // two threads serve every listing).  The RegEx runs in Rust's
+        // linear-time engine (logic/RegexRename.kt), so a preview always ends;
+        // only the newest request is applied.
+        val previewThread = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "blazer-rename-preview").apply { isDaemon = true }
+        }
+        val engine = RegexRename.Engine { names, find, rep ->
+            RegexRename.decode(
+                NativeBridge.nativeRegexRename(
+                    RegexRename.encodeNames(names),
+                    names.size,
+                    find.toByteArray(Charsets.UTF_8),
+                    rep.toByteArray(Charsets.UTF_8),
+                ),
+                names.size,
+            )
+        }
         var generation = 0
         var current: BatchRename.Result.Preview? = null
         // Every name of the folder (hidden ones too), decoded once, on the
@@ -854,8 +876,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             val gen = ++generation
             val s = spec()
             dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
-            Core.io {
-                val result = runCatching { BatchRename.preview(s, items, existing, ci) }
+            if (previewThread.isShutdown) return@Runnable
+            previewThread.execute {
+                val result = runCatching { BatchRename.preview(s, items, existing, ci, engine) }
                     .getOrElse { BatchRename.Result.BadInput(it.message ?: "error") }
                 Core.main {
                     if (gen != generation || !dialog.isShowing) return@main
@@ -920,7 +943,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 }
             }
         }
-        dialog.setOnDismissListener { main.removeCallbacks(recompute); generation++ }
+        dialog.setOnDismissListener {
+            main.removeCallbacks(recompute)
+            generation++
+            previewThread.shutdown()
+        }
         dialog.show()
     }
 

@@ -265,7 +265,23 @@ pub fn spec_with_targets(
             ))
         }
     };
-    Ok((spec, JobOptions { policy: policy_bits, targets: overrides }))
+    Ok((spec, JobOptions { policy: policy_bits, targets: overrides, prune: Vec::new() }))
+}
+
+/// Adds [`JobOptions::prune`] (bridge locations of source folders to rmdir
+/// when they are empty after a move retry) to a spec built by
+/// [`spec_with_targets`].  Only a move takes them.
+pub fn with_prune(spec: &JobSpec, mut options: JobOptions, prune: &[Vec<u8>]) -> Result<JobOptions, FsError> {
+    if prune.is_empty() {
+        return Ok(options);
+    }
+    if !matches!(spec, JobSpec::Move { .. }) {
+        return Err(FsError::with_message(FsErrorKind::NotSupported, "only a move prunes source folders"));
+    }
+    for p in prune {
+        options.prune.push(decode_location(p)?);
+    }
+    Ok(options)
 }
 
 /// A copy/move like `blazer_job_submit`, plus: `policy` ([`fs_jobs::policy`]
@@ -493,6 +509,7 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeJobSubmitEx(
     targets: jobjectArray,
     replace: jbooleanArray,
     policy_bits: jint,
+    prune: jobjectArray,
     extra: jbyteArray,
 ) -> jlong {
     catch_unwind(AssertUnwindSafe(|| {
@@ -514,11 +531,17 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeJobSubmitEx(
             set_glue_error(22, "could not read the replace flags");
             return -22;
         };
+        let Some(prune) = read_bytes_array(&mut env, prune) else {
+            set_glue_error(22, "could not read the prune array");
+            return -22;
+        };
         let Some(c) = context_of(ctx as *mut Ctx) else {
             set_glue_error(FsErrorKind::NotFound.code(), "context is closed");
             return -(FsErrorKind::NotFound.code() as jlong);
         };
-        match spec_with_targets(kind, &target, &sources, &targets, &flags, policy_bits as u32, &extra) {
+        let built = spec_with_targets(kind, &target, &sources, &targets, &flags, policy_bits as u32, &extra)
+            .and_then(|(spec, options)| with_prune(&spec, options, &prune).map(|o| (spec, o)));
+        match built {
             Ok((spec, options)) => c.engine.submit_with(spec, options) as jlong,
             Err(e) => {
                 set_glue_error(e.kind.code(), e.to_string());

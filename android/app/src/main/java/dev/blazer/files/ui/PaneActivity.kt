@@ -2559,6 +2559,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 bullets(plan.gone) { getString(R.string.retry_gone, it) }
                 append('\n')
             }
+            if (plan.loops.isNotEmpty()) {
+                bullets(plan.loops) { getString(R.string.retry_loop, it) }
+                append('\n')
+            }
             if (plan.yourSkips > 0) {
                 append(resources.getQuantityString(R.plurals.retry_your_skips, plan.yourSkips, plan.yourSkips))
             }
@@ -2578,14 +2582,16 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     /**
      * Submits [plan]'s items as one copy/move into [spec]'s destination: each
-     * item to its recorded destination, started with the first run's policy.
+     * item to its recorded destination, started with the first run's policy
+     * (minus what may never answer inside a folder), and for a move the
+     * source folders to remove afterwards if empty ([RetryRules.Outcome.Plan.prune]).
      */
     private fun retryUnfinished(spec: RetryRules.Spec, plan: RetryRules.Outcome.Plan) {
         val items = plan.retry
         val sources = items.map { it.source }
         val job = Transfers.copyExact(
             this, sources, items.map { it.target }, items.map { it.replace }, plan.policy,
-            spec.target, spec.targetPath, spec.move,
+            spec.target, spec.targetPath, spec.move, plan.prune,
         )
         if (job <= 0) {
             toast(Core.lastError())

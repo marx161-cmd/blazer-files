@@ -346,6 +346,7 @@
     <string name="retry_unknown_job">The core no longer knows this job, so it cannot tell which items are missing. Copy them again by hand.</string>
     <!-- Round 4: exact retry, planned size -->
     <string name="retry_gone">no longer in the source: %1$s</string>
+    <string name="retry_loop">not retried: %1$s (a folder loop)</string>
     <plurals name="retry_your_skips">
         <item quantity="one">%1$d item you skipped is not retried.</item>
         <item quantity="other">%1$d items you skipped are not retried.</item>

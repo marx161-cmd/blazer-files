@@ -176,7 +176,8 @@ object Transfers {
     /**
      * A retry of a copy/move: [targets] one exact destination path per source
      * (empty = folder + name) with its [replace] flag, started with [policy]
-     * ([dev.blazer.files.logic.RetryRules]).
+     * ([dev.blazer.files.logic.RetryRules]); [prune]: a move retry's source
+     * folders to rmdir if empty afterwards.
      */
     fun copyExact(
         context: Context,
@@ -187,6 +188,7 @@ object Transfers {
         target: ByteArray,
         targetPath: PathBytes,
         move: Boolean,
+        prune: List<ByteArray> = emptyList(),
     ): Long {
         val kind = if (move) JobSnapshot.JOB_MOVE else JobSnapshot.JOB_COPY
         val id = NativeBridge.nativeJobSubmitEx(
@@ -197,6 +199,7 @@ object Transfers {
             targets.toTypedArray(),
             replace.toBooleanArray(),
             policy,
+            if (prune.isEmpty()) null else prune.toTypedArray(),
             null,
         )
         if (id <= 0) {

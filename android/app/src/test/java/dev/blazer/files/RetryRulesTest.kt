@@ -137,17 +137,95 @@ class RetryRulesTest {
         assertFalse(p.retry.any { it.replace })
     }
 
-    @Test fun a_move_of_an_incomplete_folder_moves_the_rest_into_its_recorded_destination() {
+    @Test fun a_move_of_an_incomplete_folder_retries_only_its_unfinished_children_and_prunes() {
         val s = spec(true, "/s/dir" to true)
         val r = report(
             listOf(item(0, "/s/dir", "/dst/dir (1)", RetryRules.DONE, dir = true, res = RetryRules.RES_RENAMED, complete = false, walked = true, unfinished = 1)),
             listOf(item(0, "/s/dir/stuck", "/dst/dir (1)/stuck", RetryRules.FAILED, topLevel = false, srcState = 2, dstState = 1)),
+            policy = 16,
         )
         val p = plan(s, r)
         assertEquals(1, p.retry.size)
-        assertArrayEquals(loc("/s/dir"), p.retry[0].source)
-        assertArrayEquals(b("/dst/dir (1)"), p.retry[0].target)
-        assertTrue("merge into the folder the first run made", p.retry[0].replace)
+        assertArrayEquals(loc("/s/dir/stuck"), p.retry[0].source)
+        assertArrayEquals(b("/dst/dir (1)/stuck"), p.retry[0].target)
+        assertFalse(p.retry[0].replace)
+        assertEquals(16, p.policy)
+        assertEquals(listOf("/s/dir"), p.prune.map { String(RetryRules.pathOf(it)!!.bytes) })
+    }
+
+    /** The reviewer's data-loss case: Merge, Skip on a.txt, Replace all on b.txt, one child folder failed. */
+    @Test fun a_move_retry_never_resends_the_folder_nor_what_the_user_skipped() {
+        val s = spec(true, "/s/dir" to true)
+        val r = report(
+            listOf(item(0, "/s/dir", "/dst/dir", RetryRules.DONE, dir = true, res = RetryRules.RES_EXISTING, complete = false, walked = true, unfinished = 2)),
+            listOf(
+                item(0, "/s/dir/a.txt", "/dst/dir/a.txt", RetryRules.SKIPPED, topLevel = false, why = RetryRules.WHY_CONFLICT, res = RetryRules.RES_PLANNED),
+                item(0, "/s/dir/locked", "/dst/dir/locked", RetryRules.FAILED, dir = true, topLevel = false, srcState = 2, dstState = 1),
+            ),
+            policy = RetryRules.POLICY_REPLACE_ALL,
+        )
+        val p = plan(s, r)
+        assertEquals(listOf("dir/locked/"), p.retry.map { it.label })
+        assertArrayEquals(loc("/s/dir/locked"), p.retry[0].source)
+        assertArrayEquals(b("/dst/dir/locked"), p.retry[0].target)
+        assertFalse(p.retry.any { RetryRules.pathOf(it.source)!!.display == "/s/dir" })
+        assertEquals("a whole folder never carries Replace all", 0, p.policy and RetryRules.POLICY_REPLACE_ALL)
+        assertEquals(1, p.yourSkips)
+        assertEquals(listOf("/s/dir"), p.prune.map { RetryRules.pathOf(it)!!.display })
+    }
+
+    @Test fun a_move_whose_only_unfinished_items_are_skips_is_not_offered() {
+        val s = spec(true, "/s/dir" to true)
+        val r = report(
+            listOf(item(0, "/s/dir", "/dst/dir", RetryRules.DONE, dir = true, res = RetryRules.RES_EXISTING, complete = false, walked = true, unfinished = 1)),
+            listOf(item(0, "/s/dir/a.txt", "/dst/dir/a.txt", RetryRules.SKIPPED, topLevel = false, why = RetryRules.WHY_CONFLICT, res = RetryRules.RES_PLANNED)),
+            policy = RetryRules.POLICY_REPLACE_ALL,
+        )
+        val p = plan(s, r)
+        assertTrue(p.isEmpty)
+        assertTrue(p.prune.isEmpty())
+        assertEquals(1, p.yourSkips)
+    }
+
+    @Test fun a_move_with_a_cut_child_list_is_never_retried() {
+        val s = spec(true, "/s/big" to true)
+        val r = report(
+            listOf(item(0, "/s/big", "/dst/big", RetryRules.DONE, dir = true, complete = false, walked = true, unfinished = 2)),
+            listOf(
+                item(0, "/s/big/a", "/dst/big/a", RetryRules.FAILED, topLevel = false, srcState = 2),
+                item(0, "/s/big/b", "/dst/big/b", RetryRules.FAILED, topLevel = false, srcState = 2),
+            ),
+            truncated = true,
+        )
+        val p = plan(s, r)
+        assertTrue(p.retry.isEmpty())
+        assertTrue(p.prune.isEmpty())
+        assertEquals(listOf("big/"), p.byHand)
+    }
+
+    @Test fun nested_children_prune_their_source_folders_deepest_first() {
+        val s = spec(true, "/s/dir" to true)
+        val r = report(
+            listOf(item(0, "/s/dir", "/dst/dir", RetryRules.DONE, dir = true, complete = false, walked = true, unfinished = 2)),
+            listOf(
+                item(0, "/s/dir/x/y/f", "/dst/dir/x/y/f", RetryRules.FAILED, topLevel = false, srcState = 2),
+                item(0, "/s/dir/z", "/dst/dir/z", RetryRules.NOT_STARTED, dir = null, topLevel = false, res = RetryRules.RES_PLANNED),
+            ),
+            policy = RetryRules.POLICY_REPLACE_ALL or 2,
+        )
+        val p = plan(s, r)
+        assertEquals(2, p.retry.size)
+        assertEquals(listOf("/s/dir/x/y", "/s/dir/x", "/s/dir"), p.prune.map { RetryRules.pathOf(it)!!.display })
+        assertEquals("z may be a folder: Replace all dropped, Skip all kept", 2, p.policy)
+    }
+
+    @Test fun a_copy_never_prunes() {
+        val s = spec(false, "/s/dir" to true)
+        val r = report(
+            listOf(item(0, "/s/dir", "/dst/dir", RetryRules.DONE, dir = true, complete = false, walked = true, unfinished = 1)),
+            listOf(item(0, "/s/dir/x/f", "/dst/dir/x/f", RetryRules.FAILED, topLevel = false, srcState = 2)),
+        )
+        assertTrue(plan(s, r).prune.isEmpty())
     }
 
     @Test fun a_move_that_failed_between_copy_and_delete_replaces_its_own_copy() {

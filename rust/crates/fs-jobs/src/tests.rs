@@ -208,7 +208,20 @@ impl Backend for TestBackend {
         cx: &OpCtx<'_>,
         sink: &mut dyn FnMut(DirEntry) -> ControlFlow<()>,
     ) -> Result<(), FsError> {
-        self.inner.list(dir, cx, sink)
+        // Sorted by name: tests that answer questions in order need a fixed
+        // child order (the local backend gives readdir order).
+        let mut all = Vec::new();
+        self.inner.list(dir, cx, &mut |e| {
+            all.push(e);
+            ControlFlow::Continue(())
+        })?;
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        for e in all {
+            if sink(e).is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
     fn read_link(&self, p: &BPath, cx: &OpCtx<'_>) -> Result<Vec<u8>, FsError> {
         self.inner.read_link(p, cx)
@@ -1507,6 +1520,7 @@ mod outcomes {
             JobOptions {
                 policy: r.policy,
                 targets: vec![Some(TargetOverride { path: d.dst.clone().unwrap(), replace: false })],
+                ..Default::default()
             },
         );
         assert_eq!(wait_finished(&engine2, id2), STATE_DONE, "{:?}", engine2.job_error(id2));
@@ -1549,6 +1563,7 @@ mod outcomes {
             JobOptions {
                 policy: 0,
                 targets: vec![Some(TargetOverride { path: bp(&dst.join("dir")), replace: true })],
+                ..Default::default()
             },
         );
         // The child "ok" now conflicts (FileOntoFile) and is asked: only the
@@ -1590,7 +1605,7 @@ mod outcomes {
         // A job submitted with that policy replaces without asking.
         let id2 = engine.submit_with(
             copy(vec![loc(&src.join("y"))], &dst),
-            JobOptions { policy: r.policy, targets: Vec::new() },
+            JobOptions { policy: r.policy, ..Default::default() },
         );
         assert_eq!(wait_finished(&engine, id2), STATE_DONE);
         assert_eq!(std::fs::read(dst.join("y")).unwrap(), b"NEW");
@@ -1599,7 +1614,7 @@ mod outcomes {
         std::fs::write(dst.join("y"), b"OLD").unwrap();
         let id3 = engine.submit_with(
             copy(vec![loc(&src.join("y"))], &dst),
-            JobOptions { policy: policy::SKIP_REPLACE_ALL, targets: Vec::new() },
+            JobOptions { policy: policy::SKIP_REPLACE_ALL, ..Default::default() },
         );
         assert_eq!(wait_finished(&engine, id3), STATE_DONE);
         assert_eq!(std::fs::read(dst.join("y")).unwrap(), b"OLD");
@@ -1616,7 +1631,7 @@ mod outcomes {
         std::fs::create_dir(&dst).unwrap();
         let id = engine.submit_with(
             copy(vec![loc(&t.path().join("a"))], &dst),
-            JobOptions { policy: 0, targets: vec![None, None] },
+            JobOptions { policy: 0, targets: vec![None, None], ..Default::default() },
         );
         assert_eq!(wait_finished(&engine, id), STATE_FAILED);
         assert!(names(&dst).is_empty());
@@ -1794,6 +1809,7 @@ mod outcomes {
             JobOptions {
                 policy: r.policy,
                 targets: vec![Some(TargetOverride { path: top.dst.clone().unwrap(), replace: true })],
+                ..Default::default()
             },
         );
         assert_eq!(wait_finished(&engine, id2), STATE_DONE, "{:?}", engine.job_error(id2));
@@ -2029,5 +2045,222 @@ mod listing_retry {
         let rep = engine.item_report(id).unwrap();
         assert_eq!(rep.items[0].outcome, crate::outcome::ItemOutcome::Done);
         assert!(rep.items[0].complete);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Round 4 review fixes: retries never overwrite what the user kept
+
+mod retry_review {
+    use super::*;
+    use crate::outcome::{ItemOutcome, SkipWhy};
+    use crate::spec::{policy, JobOptions, TargetOverride};
+
+    fn host_env() -> (tempfile::TempDir, Arc<TestBackend>, JobEngine) {
+        let dir = tmp();
+        let backend = Arc::new(TestBackend::new(None, None));
+        let registry = Arc::new(Registry::new());
+        registry.register(RootSpec::Local, Arc::new(LocalBackend::new()));
+        registry.register(RootSpec::Host { tree: 1 }, Arc::clone(&backend) as Arc<dyn Backend>);
+        (dir, backend, JobEngine::new(registry, 1))
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn read(p: std::path::PathBuf) -> String {
+        String::from_utf8(std::fs::read(p).unwrap()).unwrap()
+    }
+
+    /// The reviewer's case: a move merged into a folder holding the user's
+    /// a.txt (answered Skip) and b.txt (answered Replace all), one child
+    /// failed.  The retry the app now builds: only the failed child, to its
+    /// recorded destination, plus the source folders to rmdir if empty.
+    #[test]
+    fn move_retry_with_deliberate_skips_keeps_the_users_file_and_its_source() {
+        let (t, b, engine) = host_env();
+        let src = t.path().join("src/dir");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), b"SRC-A").unwrap();
+        std::fs::write(src.join("b.txt"), b"SRC-B").unwrap();
+        std::fs::write(src.join("sub/c.txt"), b"SRC-C").unwrap();
+        let dst = t.path().join("dst");
+        std::fs::create_dir_all(dst.join("dir")).unwrap();
+        std::fs::write(dst.join("dir/a.txt"), b"USER-A").unwrap();
+        std::fs::write(dst.join("dir/b.txt"), b"USER-B").unwrap();
+        *b.fail_remove.lock().unwrap() = Some(bp(&src.join("sub/c.txt")));
+
+        let id = engine.submit(JobSpec::Move { sources: vec![faulty_source(&src)], target_dir: loc(&dst) });
+        let (q1, r1) = wait_parked(&engine, id);
+        assert_eq!((r1.kind, r1.src_name.as_slice()), (Q_CONFLICT, &b"dir"[..]));
+        answer_job(&engine, id, q1, Answer::Merge { all: false });
+        let (q2, r2) = wait_next_question(&engine, id, Some(q1));
+        assert_eq!((r2.kind, r2.src_name.as_slice()), (Q_CONFLICT, &b"a.txt"[..]));
+        answer_job(&engine, id, q2, Answer::Skip { all: false });
+        let (q3, r3) = wait_next_question(&engine, id, Some(q2));
+        assert_eq!((r3.kind, r3.src_name.as_slice()), (Q_CONFLICT, &b"b.txt"[..]));
+        answer_job(&engine, id, q3, Answer::Replace { all: true });
+        let (q4, r4) = wait_next_question(&engine, id, Some(q3));
+        assert_eq!(r4.kind, Q_ERROR);
+        answer_job(&engine, id, q4, Answer::Skip { all: false });
+        assert_eq!(wait_finished(&engine, id), STATE_DONE);
+
+        let r = engine.item_report(id).unwrap();
+        assert_eq!(r.policy, policy::REPLACE_ALL);
+        assert_eq!(r.descendants.len(), 2);
+        let a = r.descendants.iter().find(|d| d.src == bp(&src.join("a.txt"))).unwrap();
+        assert_eq!(a.outcome, ItemOutcome::Skipped(SkipWhy::Conflict));
+        let c = r.descendants.iter().find(|d| d.src == bp(&src.join("sub/c.txt"))).unwrap();
+        assert!(matches!(c.outcome, ItemOutcome::Failed { .. }));
+
+        // The retry: c.txt alone, sticky Replace all kept (no folder in it).
+        *b.fail_remove.lock().unwrap() = None;
+        let id2 = engine.submit_with(
+            JobSpec::Move { sources: vec![faulty_source(&src.join("sub/c.txt"))], target_dir: loc(&dst) },
+            JobOptions {
+                policy: r.policy,
+                targets: vec![Some(TargetOverride { path: c.dst.clone().unwrap(), replace: false })],
+                prune: vec![faulty_source(&src.join("sub")), faulty_source(&src)],
+            },
+        );
+        assert_eq!(wait_finished(&engine, id2), STATE_DONE, "{:?}", engine.job_error(id2));
+        // On disk: the user's a.txt untouched, its source kept, the rest moved.
+        assert_eq!(read(dst.join("dir/a.txt")), "USER-A");
+        assert_eq!(read(dst.join("dir/b.txt")), "SRC-B");
+        assert_eq!(read(dst.join("dir/sub/c.txt")), "SRC-C");
+        assert_eq!(names(&src), vec!["a.txt"], "the emptied sub/ is removed, a.txt stays");
+        assert_eq!(read(src.join("a.txt")), "SRC-A");
+    }
+
+    #[test]
+    fn prune_never_removes_a_folder_that_is_not_empty_nor_one_outside_the_sources() {
+        let (t, engine) = local_env();
+        let src = t.path().join("s");
+        std::fs::create_dir_all(src.join("full")).unwrap();
+        std::fs::create_dir_all(t.path().join("unrelated")).unwrap();
+        std::fs::write(src.join("full/keep"), b"k").unwrap();
+        std::fs::write(src.join("m"), b"m").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        let id = engine.submit_with(
+            JobSpec::Move { sources: vec![loc(&src.join("m"))], target_dir: loc(&dst) },
+            JobOptions {
+                prune: vec![loc(&src.join("full")), loc(&t.path().join("unrelated")), loc(&src)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(wait_finished(&engine, id), STATE_DONE);
+        assert_eq!(read(dst.join("m")), "m");
+        assert_eq!(read(src.join("full/keep")), "k");
+        assert!(t.path().join("unrelated").is_dir(), "not an ancestor of a source: ignored");
+        assert!(src.is_dir(), "still holds full/");
+    }
+
+    /// Inherited sticky answers never touch an item with a recorded target:
+    /// no `dir (1)` split, no silent Skip.  They answer only their own kind.
+    #[test]
+    fn inherited_policy_never_answers_an_exact_target_and_keep_both_only_for_files() {
+        let (t, engine) = local_env();
+        let src = t.path().join("s/dir");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("x"), b"NEW").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir_all(dst.join("dir")).unwrap();
+        std::fs::write(dst.join("dir/x"), b"OLD").unwrap();
+
+        for bits in [policy::KEEP_BOTH_ALL, policy::SKIP_MERGE_ALL] {
+            let id = engine.submit_with(
+                JobSpec::Copy { sources: vec![loc(&src)], target_dir: loc(&dst), preserve: Preserve::Basic },
+                JobOptions {
+                    policy: bits,
+                    targets: vec![Some(TargetOverride { path: bp(&dst.join("dir")), replace: false })],
+                    ..Default::default()
+                },
+            );
+            let (q, rec) = wait_parked(&engine, id);
+            assert_eq!((rec.kind, rec.src_name.as_slice()), (Q_CONFLICT, &b"dir"[..]), "policy {bits} must ask");
+            answer_job(&engine, id, q, Answer::Cancel);
+            assert_eq!(wait_finished(&engine, id), STATE_CANCELLED);
+            assert_eq!(names(&dst), vec!["dir"], "policy {bits}: no split folder");
+        }
+
+        // Without an exact target, inherited Keep both all: a folder conflict
+        // is asked (never split), the file inside is kept both.
+        let id = engine.submit_with(
+            JobSpec::Copy { sources: vec![loc(&src)], target_dir: loc(&dst), preserve: Preserve::Basic },
+            JobOptions { policy: policy::KEEP_BOTH_ALL, ..Default::default() },
+        );
+        let (q, rec) = wait_parked(&engine, id);
+        assert_eq!((rec.kind, rec.src_name.as_slice()), (Q_CONFLICT, &b"dir"[..]));
+        answer_job(&engine, id, q, Answer::Merge { all: false });
+        assert_eq!(wait_finished(&engine, id), STATE_DONE);
+        assert_eq!(names(&dst), vec!["dir"]);
+        assert_eq!(names(&dst.join("dir")), vec!["x", "x (1)"]);
+        assert_eq!(read(dst.join("dir/x")), "OLD");
+        assert_eq!(read(dst.join("dir/x (1)")), "NEW");
+    }
+
+    /// Review item 7: the failed-child move with a STICKY first answer, retried
+    /// the way the app now does it.
+    #[test]
+    fn move_folder_with_a_failed_child_and_a_sticky_keep_both() {
+        let (t, b, engine) = host_env();
+        let src = t.path().join("dir");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("ok"), b"o").unwrap();
+        std::fs::write(src.join("stuck"), b"s").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir_all(dst.join("dir")).unwrap();
+        std::fs::write(dst.join("dir/own"), b"user").unwrap();
+        *b.fail_remove.lock().unwrap() = Some(bp(&src.join("stuck")));
+        let id = engine.submit(JobSpec::Move { sources: vec![faulty_source(&src)], target_dir: loc(&dst) });
+        let (q1, _) = wait_parked(&engine, id);
+        answer_job(&engine, id, q1, Answer::KeepBoth { all: true });
+        answer_errors_until_done(&engine, id, Some(q1));
+        let r = engine.item_report(id).unwrap();
+        assert_eq!(r.policy & policy::KEEP_BOTH_ALL, policy::KEEP_BOTH_ALL);
+        let stuck = &r.descendants[0];
+        assert_eq!(stuck.dst, Some(bp(&dst.join("dir (1)/stuck"))));
+
+        *b.fail_remove.lock().unwrap() = None;
+        let id2 = engine.submit_with(
+            JobSpec::Move { sources: vec![faulty_source(&src.join("stuck"))], target_dir: loc(&dst) },
+            JobOptions {
+                policy: r.policy,
+                targets: vec![Some(TargetOverride { path: stuck.dst.clone().unwrap(), replace: false })],
+                prune: vec![faulty_source(&src)],
+            },
+        );
+        assert_eq!(wait_finished(&engine, id2), STATE_DONE, "{:?}", engine.job_error(id2));
+        assert!(!src.exists(), "emptied and pruned");
+        assert_eq!(names(&dst), vec!["dir", "dir (1)"], "no dir (2)");
+        assert_eq!(names(&dst.join("dir (1)")), vec!["ok", "stuck"]);
+        assert_eq!(names(&dst.join("dir")), vec!["own"]);
+
+        // The same retry as a whole folder (what the app no longer sends)
+        // with the inherited Keep both all must not split it either: asked.
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("late"), b"l").unwrap();
+        let id3 = engine.submit_with(
+            JobSpec::Move { sources: vec![faulty_source(&src)], target_dir: loc(&dst) },
+            JobOptions {
+                policy: r.policy,
+                targets: vec![Some(TargetOverride { path: bp(&dst.join("dir (1)")), replace: false })],
+                ..Default::default()
+            },
+        );
+        let (q, rec) = wait_parked(&engine, id3);
+        assert_eq!(rec.kind, Q_CONFLICT);
+        answer_job(&engine, id3, q, Answer::Cancel);
+        assert_eq!(wait_finished(&engine, id3), STATE_CANCELLED);
+        assert_eq!(names(&dst), vec!["dir", "dir (1)"]);
+        assert_eq!(read(src.join("late")), "l");
     }
 }

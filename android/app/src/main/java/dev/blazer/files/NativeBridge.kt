@@ -197,8 +197,10 @@ object NativeBridge {
      * "apply to all" bits of `fs_jobs::policy`) and, when [targets] is not
      * null, one exact destination path per source on the target folder's
      * backend (an empty entry = folder + name) with one [replace] flag each
-     * (the user already answered Replace / Merge for it).  Job id or a
-     * negative error code.
+     * (the user already answered Replace / Merge for it).  [prune] (a move
+     * retry only, null = none): bridge locations of source folders the core
+     * removes afterwards IF they are then empty, deepest first; a plain
+     * rmdir each, never recursive.  Job id or a negative error code.
      */
     external fun nativeJobSubmitEx(
         ctx: Long,
@@ -208,6 +210,7 @@ object NativeBridge {
         targets: Array<ByteArray>?,
         replace: BooleanArray?,
         policy: Int,
+        prune: Array<ByteArray>?,
         extra: ByteArray?,
     ): Long
 

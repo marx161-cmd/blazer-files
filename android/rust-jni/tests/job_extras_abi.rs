@@ -361,6 +361,13 @@ mod round4 {
         let (_, opts) = spec_with_targets(JOB_MOVE as i32, &loc(&root), &[a], &[b"/d/a".to_vec()], &[true], 3, &[]).unwrap();
         assert_eq!(opts.policy, 3);
         assert!(opts.targets[0].as_ref().unwrap().replace);
+        // Prune folders: a move only, decoded as locations.
+        let (spec, opts) = spec_with_targets(JOB_MOVE as i32, &loc(&root), &[loc(&root.join("a"))], &[], &[], 0, &[]).unwrap();
+        let opts = with_prune(&spec, opts, &[loc(&root)]).unwrap();
+        assert_eq!(opts.prune.len(), 1);
+        let (spec, opts) = spec_with_targets(JOB_COPY as i32, &loc(&root), &[loc(&root.join("a"))], &[], &[], 0, &[]).unwrap();
+        assert!(with_prune(&spec, opts.clone(), &[loc(&root)]).is_err(), "a copy never removes source folders");
+        assert!(with_prune(&spec, opts, &[]).is_ok());
     }
 
     #[test]

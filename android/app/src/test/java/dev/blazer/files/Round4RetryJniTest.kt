@@ -48,7 +48,7 @@ class Round4RetryJniTest {
         // Keep both, apply to all, given at submit: no conflict question.
         val job = NativeBridge.nativeJobSubmitEx(
             ctx, JobSnapshot.JOB_COPY, HostTestSupport.loc(dst.path), arrayOf(HostTestSupport.loc(src.path)),
-            null, null, 16, null,
+            null, null, 16, null, null,
         )
         assertTrue("submit: ${NativeBridge.nativeLastError()}", job > 0)
         val q = HostTestSupport.waitQuestion(ctx, job)
@@ -69,7 +69,7 @@ class Round4RetryJniTest {
         val retry = NativeBridge.nativeJobSubmitEx(
             ctx, JobSnapshot.JOB_COPY, HostTestSupport.loc(dst.path),
             plan.retry.map { it.source }.toTypedArray(), plan.retry.map { it.target }.toTypedArray(),
-            plan.retry.map { it.replace }.toBooleanArray(), plan.policy, null,
+            plan.retry.map { it.replace }.toBooleanArray(), plan.policy, null, null,
         )
         assertTrue(retry > 0)
         assertEquals(JobSnapshot.STATE_DONE, HostTestSupport.waitFinished(ctx, retry).state)
@@ -84,6 +84,77 @@ class Round4RetryJniTest {
         assertTrue(again.isEmpty)
     }
 
+    /**
+     * Review round 4, item 1 (data loss): a move merged into a folder that
+     * holds the user's a.txt (answered Skip) and, as a second source, b.txt
+     * answered Replace ALL; one child folder fails.  The retry must not
+     * re-move the whole folder with the sticky Replace all: the user's a.txt
+     * stays, and so does its source.
+     */
+    @Test fun move_retry_keeps_the_file_the_user_chose_to_keep() {
+        val root = HostTestSupport.workDir("round4-move-skip").absoluteFile
+        val src = File(root, "src/dir").apply { mkdirs() }
+        File(src, "a.txt").writeText("SRC-A")
+        val locked = File(src, "locked").apply { mkdirs() }
+        File(locked, "x").writeText("X")
+        val bSrc = File(root, "src/b.txt").apply { writeText("SRC-B") }
+        val dst = File(root, "dst").apply { mkdirs() }
+        File(dst, "dir").mkdirs()
+        File(dst, "dir/a.txt").writeText("USER-A")
+        File(dst, "b.txt").writeText("USER-B")
+        // No permission on locked/: its move (a rename that updates `..`) fails.
+        assumeTrue("needs a non-root user", locked.setWritable(false, false) && locked.setReadable(false, false) &&
+            locked.setExecutable(false, false) && !locked.canRead())
+        try {
+            val sources = arrayOf(HostTestSupport.loc(src.path), HostTestSupport.loc(bSrc.path))
+            val job = NativeBridge.nativeJobSubmitEx(
+                ctx, JobSnapshot.JOB_MOVE, HostTestSupport.loc(dst.path), sources, null, null, 0, null, null,
+            )
+            assertTrue("submit: ${NativeBridge.nativeLastError()}", job > 0)
+            var lastQ = -1
+            while (true) {
+                val snap = JobSnapshot.decode(NativeBridge.nativeJobSnapshot(ctx, job)!!)!!
+                if (snap.isFinished) break
+                val bytes = NativeBridge.nativeJobQuestion(ctx, job)
+                val q = bytes?.takeIf { it.isNotEmpty() }?.let { QuestionRecord.decode(it) }
+                if (q == null || q.questionId == lastQ) { Thread.sleep(5); continue }
+                lastQ = q.questionId
+                val (bit, all) = when {
+                    q.kind == QuestionRecord.Q_ERROR -> QuestionRecord.A_SKIP to false
+                    q.srcName == "dir" -> QuestionRecord.A_MERGE to false
+                    q.srcName == "a.txt" -> QuestionRecord.A_SKIP to false
+                    q.srcName == "b.txt" -> QuestionRecord.A_REPLACE to true
+                    else -> error("unexpected question ${q.kind} ${q.srcName}")
+                }
+                assertEquals(0, NativeBridge.nativeJobAnswer(ctx, job, q.questionId, bit, all, null))
+            }
+            assertEquals("USER-A", File(dst, "dir/a.txt").readText())
+            assertEquals("SRC-B", File(dst, "b.txt").readText())
+
+            val spec = RetryRules.Spec(true, sources.toList(), listOf(true, false), HostTestSupport.loc(dst.path), PathBytes.of(dst.path))
+            val plan = RetryRules.plan(spec, RetryRules.decode(NativeBridge.nativeJobOutcomes(ctx, job))) as RetryRules.Outcome.Plan
+            assertEquals(listOf("dir/locked/"), plan.retry.map { it.label })
+            assertEquals(1, plan.yourSkips)
+
+            locked.setReadable(true, false); locked.setWritable(true, false); locked.setExecutable(true, false)
+            val retry = NativeBridge.nativeJobSubmitEx(
+                ctx, JobSnapshot.JOB_MOVE, HostTestSupport.loc(dst.path),
+                plan.retry.map { it.source }.toTypedArray(), plan.retry.map { it.target }.toTypedArray(),
+                plan.retry.map { it.replace }.toBooleanArray(), plan.policy, plan.prune.toTypedArray(), null,
+            )
+            assertTrue("retry: ${NativeBridge.nativeLastError()}", retry > 0)
+            assertEquals(JobSnapshot.STATE_DONE, HostTestSupport.waitFinished(ctx, retry).state)
+            // On disk: the user's own file and the skipped source both survive.
+            assertEquals("USER-A", File(dst, "dir/a.txt").readText())
+            assertEquals("SRC-A", File(src, "a.txt").readText())
+            assertEquals("X", File(dst, "dir/locked/x").readText())
+            assertEquals(listOf("a.txt"), names(src))
+            assertEquals(listOf("a.txt", "locked"), names(File(dst, "dir")))
+        } finally {
+            locked.setReadable(true, false); locked.setWritable(true, false); locked.setExecutable(true, false)
+        }
+    }
+
     @Test fun unknown_jobs_and_bad_submits() {
         assertNull(NativeBridge.nativeJobOutcomes(ctx, 987_654))
         val root = HostTestSupport.workDir("round4-bad").absoluteFile
@@ -92,12 +163,12 @@ class Round4RetryJniTest {
         assertTrue(
             NativeBridge.nativeJobSubmitEx(
                 ctx, JobSnapshot.JOB_COPY, HostTestSupport.loc(root.path),
-                arrayOf(HostTestSupport.loc(a.path), HostTestSupport.loc(a.path)), arrayOf("/x".toByteArray()), null, 0, null,
+                arrayOf(HostTestSupport.loc(a.path), HostTestSupport.loc(a.path)), arrayOf("/x".toByteArray()), null, 0, null, null,
             ) < 0,
         )
         assertTrue(
             NativeBridge.nativeJobSubmitEx(
-                ctx, JobSnapshot.JOB_DELETE, HostTestSupport.loc(root.path), arrayOf(HostTestSupport.loc(a.path)), null, null, 0, null,
+                ctx, JobSnapshot.JOB_DELETE, HostTestSupport.loc(root.path), arrayOf(HostTestSupport.loc(a.path)), null, null, 0, null, null,
             ) < 0,
         )
     }

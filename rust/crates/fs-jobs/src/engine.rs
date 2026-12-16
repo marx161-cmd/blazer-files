@@ -361,6 +361,10 @@ impl JobFlags {
         b
     }
 
+    fn union(&self, other: &JobFlags) -> u32 {
+        self.policy_bits() | other.policy_bits()
+    }
+
     fn from_policy(bits: u32) -> Self {
         JobFlags {
             replace_all: bits & policy::REPLACE_ALL != 0,
@@ -380,7 +384,16 @@ impl JobFlags {
 struct Runner {
     inner: Arc<Inner>,
     handle: Arc<JobHandle>,
+    /// The sticky answers the user gave in THIS run.
     flags: JobFlags,
+    /// The sticky answers the job was submitted with ([`JobOptions::policy`],
+    /// a retry): they answer only conflicts of their own kind, never the
+    /// conflict of an item with an exact target, and Keep both only for
+    /// files ([`Runner::ask_conflict`]).
+    inherited: JobFlags,
+    /// The current top-level item has an exact target and its own conflict
+    /// is not resolved yet: the inherited answers stay out of it.
+    exact_top: bool,
     /// Copy/move: per-item outcomes are recorded ([`ItemReport`]).
     recording: bool,
     /// The top-level source being transferred.
@@ -398,11 +411,13 @@ struct Runner {
 
 impl Runner {
     fn new(inner: Arc<Inner>, handle: Arc<JobHandle>) -> Self {
-        let flags = JobFlags::from_policy(handle.options.policy);
+        let inherited = JobFlags::from_policy(handle.options.policy);
         Runner {
             inner,
             handle,
-            flags,
+            flags: JobFlags::default(),
+            inherited,
+            exact_top: false,
             recording: false,
             cur_top: 0,
             pre_answer: false,
@@ -425,7 +440,7 @@ impl Runner {
     fn run_copy_move(&mut self, is_move: bool) -> Result<(), FsError> {
         let r = self.run_copy_move_inner(is_move);
         // The sticky answers the job ended with: a retry starts with them.
-        self.handle.set_policy(self.flags.policy_bits());
+        self.handle.set_policy(self.flags.union(&self.inherited));
         r
     }
 
@@ -517,7 +532,7 @@ impl Runner {
                     continue;
                 }
                 Some(SelfTarget::IntoItself) => {
-                    if self.flags.skip_into_itself {
+                    if self.flags.skip_into_itself || self.inherited.skip_into_itself {
                         self.skip_source(src.as_ref(), &sp, &st, &cx);
                         let rec = self.item(&sp, Some(&probe_dst), Some(st.kind.is_dir()), ItemOutcome::Skipped(SkipWhy::User), Resolution::Planned);
                         self.note(0, rec);
@@ -569,16 +584,47 @@ impl Runner {
         for (i, src, sp, dp) in scanned {
             self.handle.check_control()?;
             self.cur_top = i;
-            self.pre_answer = targets
-                .get(i)
-                .and_then(|t| t.as_ref())
-                .map(|t| t.replace)
-                .unwrap_or(false);
+            let exact = targets.get(i).and_then(|t| t.as_ref());
+            self.pre_answer = exact.map(|t| t.replace).unwrap_or(false);
+            self.exact_top = exact.is_some();
             let token = self.token();
             let cx = OpCtx::new(&token);
             self.transfer_tree(src.as_ref(), &sp, dst.as_ref(), &dp, is_move, preserve, &cx)?;
         }
+
+        // 3. A move retry: the source folders that are empty now.
+        if is_move {
+            self.prune_empty_dirs(&sources);
+        }
         Ok(())
+    }
+
+    /// [`JobOptions::prune`]: a plain rmdir of each listed folder that is a
+    /// proper ancestor of one of `sources`; whatever fails (not empty, gone,
+    /// no permission) is left as it is.  Never recursive.
+    fn prune_empty_dirs(&mut self, sources: &[Location]) {
+        let prune = self.handle.options.prune.clone();
+        for p in prune {
+            if self.handle.check_control().is_err() {
+                return;
+            }
+            let ancestor = sources
+                .iter()
+                .any(|s| s.root == p.root && s.path != p.path && s.path.starts_with(&p.path));
+            if !ancestor || p.path.is_root() {
+                continue;
+            }
+            let Ok(b) = self.backend(&p) else { continue };
+            let token = self.token();
+            let cx = OpCtx::new(&token);
+            match b.stat(&p.path, false, &cx) {
+                Ok(st) if st.kind == FileKind::Dir => {}
+                _ => continue,
+            }
+            if b.remove(&p.path, true, &cx).is_ok() {
+                self.handle.record_change(ChangeKind::Removed, p.path.clone(), None);
+            }
+        }
     }
 
     // -- per-item outcomes ---------------------------------------------
@@ -876,17 +922,20 @@ impl Runner {
             Ok(Some(st)) => st,
             Ok(None) => {
                 self.pre_answer = false;
+                self.exact_top = false;
                 self.note_miss(src, dst, 0, sp0, dp0);
                 return Ok(());
             }
             Err(e) => {
                 self.pre_answer = false;
+                self.exact_top = false;
                 return Err(e);
             }
         };
         let mut stack: Vec<XFrame> = vec![XFrame::new(sp0.clone(), dp0.clone(), 0, st)];
         let r = self.transfer_walk(&mut stack, src, dst, is_move, preserve, cx);
         self.pre_answer = false;
+        self.exact_top = false;
         if let Err(e) = &r {
             self.note_abort(&stack, e, src, dst);
         }
@@ -942,6 +991,7 @@ impl Runner {
                         let end = self.transfer_leaf(src, &sp, dst, &mut target, &st, is_move, preserve)?;
                         if depth == 0 {
                             self.pre_answer = false;
+                            self.exact_top = false;
                         }
                         let (dp, res) = self
                             .leaf_target
@@ -990,6 +1040,7 @@ impl Runner {
                         let resolved = self.resolve_dir_target(src, &sp, dst, &dp, &st, is_move)?;
                         if depth == 0 {
                             self.pre_answer = false;
+                            self.exact_top = false;
                         }
                         match resolved {
                             DirTarget::Skip(outcome) => {
@@ -2428,6 +2479,32 @@ impl Runner {
         }
         if self.flags.keep_both_all {
             return Ok(Answer::KeepBoth { all: false });
+        }
+        // Inherited answers (a retry): only for a conflict the first run
+        // never met, of the kind the user answered; Keep both for files only.
+        if !self.exact_top {
+            let inh = &self.inherited;
+            match kind {
+                ConflictKind::FileOntoFile => {
+                    if inh.replace_all {
+                        return Ok(Answer::Replace { all: false });
+                    }
+                    if inh.skip_replace_all {
+                        return Ok(Answer::Skip { all: false });
+                    }
+                    if inh.keep_both_all {
+                        return Ok(Answer::KeepBoth { all: false });
+                    }
+                }
+                ConflictKind::DirOntoDir => {
+                    if inh.merge_all {
+                        return Ok(Answer::Merge { all: false });
+                    }
+                    if inh.skip_merge_all {
+                        return Ok(Answer::Skip { all: false });
+                    }
+                }
+            }
         }
         let allowed = match kind {
             ConflictKind::FileOntoFile => {

@@ -59,6 +59,9 @@ regex = "1"
 [patch.crates-io]
 # Vendored to set TCP_NODELAY (see vendor/smb-transport/PATCH.md).
 smb-transport = { path = "vendor/smb-transport" }
+# Vendored so a connection the server closed fails at once instead of every
+# later request waiting the receive timeout (see vendor/smb/PATCH.md).
+smb = { path = "vendor/smb" }
 
 [profile.release]
 debug = 1

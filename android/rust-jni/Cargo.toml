@@ -36,6 +36,13 @@ libc = "0.2"
 name = "blazer-rootd"
 path = "src/bin/blazer_rootd.rs"
 
+# The vendored crates must be patched here too: a `[patch]` only applies from
+# the workspace being built, and this is the APK's own workspace (the one in
+# rust/Cargo.toml never reached the APK before 2026-12-16).
+[patch.crates-io]
+smb = { path = "../../rust/vendor/smb" }
+smb-transport = { path = "../../rust/vendor/smb-transport" }
+
 [profile.release]
 debug = 1
 lto = false

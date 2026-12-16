@@ -45,6 +45,10 @@ object OpenRules {
      * - a tap elsewhere on a file opens it while nothing is ticked, and ticks
      *   it while a selection is active (twig's "tap rows to select");
      * - a file that cannot be opened (inside an archive) is ticked instead.
+     *
+     * [tapTicks] (Settings, round 5: "A tap on a file … ticks it") swaps the
+     * row and the icon: the row ticks, the icon opens (and still ticks while
+     * a selection is active).
      */
     fun tap(
         isDir: Boolean,
@@ -52,10 +56,11 @@ object OpenRules {
         onIcon: Boolean,
         selectionActive: Boolean,
         canOpen: Boolean,
+        tapTicks: Boolean = false,
     ): Tap = when {
         isDir -> Tap.FOLDER
         isContainer -> Tap.ARCHIVE
-        onIcon -> Tap.TOGGLE
+        onIcon != tapTicks -> Tap.TOGGLE
         selectionActive -> Tap.TOGGLE
         !canOpen -> Tap.TOGGLE
         else -> Tap.OPEN

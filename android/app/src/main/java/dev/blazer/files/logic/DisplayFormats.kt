@@ -1,0 +1,109 @@
+package dev.blazer.files.logic
+
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+/**
+ * Date and size formatting options of the Settings page (round 5).  Android
+ * free so the host tests pin every rule; `Format` applies the chosen ones.
+ */
+object DisplayFormats {
+
+    /** Stored as the ordinal (prefs `date_style`). */
+    enum class DateStyle {
+        /** The phone's own short date + time (what rows showed before round 5). */
+        SYSTEM,
+
+        /** `dd/MM/yyyy HH:mm` */
+        DMY,
+
+        /** `yyyy-MM-dd HH:mm` */
+        ISO,
+
+        /** "3 h ago" for the last 7 days, then the phone's own date. */
+        RELATIVE;
+
+        companion object {
+            fun of(value: Int): DateStyle = entries.getOrElse(value) { SYSTEM }
+        }
+    }
+
+    const val PATTERN_DMY = "dd/MM/yyyy HH:mm"
+    const val PATTERN_ISO = "yyyy-MM-dd HH:mm"
+
+    const val MINUTE_MS = 60_000L
+    const val HOUR_MS = 60 * MINUTE_MS
+    const val DAY_MS = 24 * HOUR_MS
+    const val RELATIVE_DAYS = 7
+
+    private val dmy = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue() = SimpleDateFormat(PATTERN_DMY, Locale.US)
+    }
+    private val iso = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue() = SimpleDateFormat(PATTERN_ISO, Locale.US)
+    }
+
+    /**
+     * [ms] (epoch millis) in [style].  [system] is the phone's own format (the
+     * caller's DateFormat); [nowMs] and [zone] are parameters for the tests.
+     */
+    fun date(
+        ms: Long,
+        style: DateStyle,
+        nowMs: Long,
+        system: (Long) -> String,
+        zone: TimeZone = TimeZone.getDefault(),
+    ): String = when (style) {
+        DateStyle.SYSTEM -> system(ms)
+        DateStyle.DMY -> pattern(dmy.get()!!, ms, zone)
+        DateStyle.ISO -> pattern(iso.get()!!, ms, zone)
+        DateStyle.RELATIVE -> relative(ms, nowMs) ?: system(ms)
+    }
+
+    private fun pattern(f: SimpleDateFormat, ms: Long, zone: TimeZone): String {
+        f.timeZone = zone
+        return f.format(Date(ms))
+    }
+
+    /**
+     * "just now", "12 min ago", "3 h ago", "2 d ago" for a time at most
+     * [RELATIVE_DAYS] days back; null for older or future times (a clock
+     * skew of up to a minute still counts as "just now").
+     */
+    fun relative(ms: Long, nowMs: Long): String? {
+        val age = nowMs - ms
+        if (age < -MINUTE_MS) return null
+        return when {
+            age < MINUTE_MS -> "just now"
+            age < HOUR_MS -> "${age / MINUTE_MS} min ago"
+            age < DAY_MS -> "${age / HOUR_MS} h ago"
+            age < RELATIVE_DAYS * DAY_MS -> "${age / DAY_MS} d ago"
+            else -> null
+        }
+    }
+
+    /**
+     * A byte count.  Binary (the default, as before round 5): steps of 1024,
+     * labelled KB / MB / GB / TB as the rows always were; decimal: steps of
+     * 1000, kB / MB / GB / TB.
+     */
+    fun size(bytes: Long, decimal: Boolean): String {
+        if (bytes < 0) return "?"
+        val step = if (decimal) 1000.0 else 1024.0
+        if (bytes < step) return "$bytes B"
+        val units = if (decimal) arrayOf("kB", "MB", "GB", "TB") else arrayOf("KB", "MB", "GB", "TB")
+        var value = bytes.toDouble() / step
+        var unit = 0
+        while (value >= step && unit < units.lastIndex) {
+            value /= step
+            unit++
+        }
+        return if (value >= 100) {
+            String.format(Locale.US, "%.0f %s", value, units[unit])
+        } else {
+            String.format(Locale.US, "%.1f %s", value, units[unit])
+        }
+    }
+}

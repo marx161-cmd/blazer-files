@@ -1,5 +1,6 @@
 package dev.blazer.files
 
+import dev.blazer.files.logic.DisplayFormats
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -8,22 +9,15 @@ import java.util.concurrent.TimeUnit
 /** Small formatters shared by rows, dialogs and notifications. */
 object Format {
 
-    fun size(bytes: Long): String {
-        if (bytes < 0) return "?"
-        if (bytes < 1024) return "$bytes B"
-        val units = arrayOf("KB", "MB", "GB", "TB")
-        var value = bytes.toDouble() / 1024.0
-        var unit = 0
-        while (value >= 1024.0 && unit < units.lastIndex) {
-            value /= 1024.0
-            unit++
-        }
-        return if (value >= 100) {
-            String.format(Locale.US, "%.0f %s", value, units[unit])
-        } else {
-            String.format(Locale.US, "%.1f %s", value, units[unit])
-        }
-    }
+    /** Settings page (round 5): decimal kB/MB instead of binary 1024 steps. */
+    @Volatile
+    var decimalSizes: Boolean = false
+
+    /** Settings page (round 5): [DisplayFormats.DateStyle] for every date shown. */
+    @Volatile
+    var dateStyle: DisplayFormats.DateStyle = DisplayFormats.DateStyle.SYSTEM
+
+    fun size(bytes: Long): String = DisplayFormats.size(bytes, decimalSizes)
 
     // One formatter per thread: constructing a DateFormat per row bind was
     // measurable in a long list (review P4).
@@ -34,7 +28,9 @@ object Format {
 
     fun date(ns: Long?): String {
         if (ns == null) return ""
-        return formatter.get()!!.format(Date(ns / 1_000_000))
+        return DisplayFormats.date(ns / 1_000_000, dateStyle, System.currentTimeMillis(), { ms ->
+            formatter.get()!!.format(Date(ms))
+        })
     }
 
     /** rwxr-xr-x from mode bits including the file type. */

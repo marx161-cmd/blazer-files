@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-16 20:50 by Claude Code (round 3 installed). Before: 2026-12-16 18:45 (rounds 1 + 2 installed). Before: 2026-12-16 17:45 (MISSING.md). Before: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
+Last updated: 2026-12-16 22:25 by Claude Code (SMB dead-connection fix + round 4 browser/retry installed; sorter part pending). Before: 2026-12-16 20:50 (round 3 installed). Before: 2026-12-16 18:45 (rounds 1 + 2 installed). Before: 2026-12-16 17:45 (MISSING.md). Before: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -23,6 +23,43 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Round 4 (2026-12-16 night) — browser + exact retry INSTALLED, sorter part NOT merged yet; `main` not pushed
+
+- **Installed build:** `5f5cd92`, vc 3700, md5 `8facd9ed…`, 23,058,897 B, as `/data` update (~22:16).
+  Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-5f5cd92-8facd9ed.apk`. Way back: round-3 + SMB fix
+  `blazer-0.2-system-0ca0092-fc839a6b.apk`, or round 2 `…-0238c01-5769e687.apk`.
+- **SMB dead-connection fix (`a938bcd`..`0ca0092`, phone-proven 21:53):** found on the phone: after the SMB
+  connection was closed from outside, every request waited 30 s ("Operation timed out: ReceiveNextMessage")
+  and never reconnected. Cause: smb crate 0.12.1 never marks a peer-closed connection dead + our code filed
+  the timeout as "protocol". Fix: patched crate in `rust/vendor/smb` (`PATCH.md`), timeout = connection
+  failure, dead session replaced before anything is sent. **`android/rust-jni` is its own Cargo workspace:
+  its `Cargo.toml` now has the `[patch]` section too — before, NO vendored patch (incl. TCP_NODELAY) reached
+  the APK.** Local test Samba: `BLAZER_LOCAL_SMBD=1 cargo test -p fs-net --test smb_local_smbd`.
+- **Browser (round4-browser, merged):** Recent fixes (Device root `/` jump — `PathBytes.startsWith("/","/")`;
+  root-row labels; only user navigation in a visible pane records), Duplicate (hidden on network places),
+  sort remembered per folder (`logic/FolderSorts.kt`), folder item counts (`rust-jni/src/counts.rs`, cap
+  10,000, 4 s limit, never wakes the root daemon), batch rename (`logic/BatchRename.kt`, RegEx in Rust
+  `rust-jni/src/batch_rename.rs`).
+- **Exact retry (round4-jobs, merged):** per-item outcomes in fs-jobs (`outcome.rs`), `JobEngine::submit_with`,
+  retry resends only unfinished items to their recorded destination; a move retry never re-moves a folder
+  whole, never touches skipped items, removes emptied source folders only when empty; planned size in the
+  copy/move confirm (`prescan.rs`); keep-both for a copy into its own folder also on keyless (SFTP) stats.
+- **Reviews:** 3 read-only Opus reviews; MUSTs fixed before merge: RegEx watchdog useless on Android (pinned
+  Core.io), move retry overwrote a file the user had skipped (proven by test). Found by ME on the phone:
+  batch rename crashed on open (`Regex("\\{[^{}]*}")` — Android ICU needs every brace escaped; JVM tests
+  pass it) → `5f5cd92`. LESSON: regex literals with braces must be escaped for Android.
+- **Tests:** gradle 473 run, 0 fail, 1 skipped (the 4 archive tests pass again with >40 GB free: they DO fail
+  only on a nearly full disk); rust workspace 524 pass on the jobs branch.
+- **Phone PASS (hidden display):** SMB relist within 5 s after the server killed the connection; Recent labels
+  + jump to Device root; folder counts; batch rename 5 files with RegEx `i.g_` → `pic-`; Duplicate →
+  `pic-5 (1).txt`; planned size "3 files in 1 folder, 4 B"; exact retry: copy of `dir` with Keep both, FIFO
+  child failed, retry put it into `dir (1)`, user's `dir/own.txt` untouched, no question. 0 crashes after the fix.
+- **Sorter (branch `round4-sorter`, worktree `../blazer-wt-r4c`, NOT merged):** journal records what the run
+  did, subfolder watching, one run per burst, overlap warning, notification, main button, schedules. Review
+  found 2 MUST (kept-aside file not restored when an item fails → expiry deletes the only copy; overwrite
+  window = whole copy time) — fix agent running; M2 + S1 need an engine pass in fs-jobs after that.
+- **Seen, not fixed:** the per-item error dialog offers REMOUNT for a "special files are not copied" error.
 
 ## Owner decisions for round 5 (2026-12-16 21:30) — NOT started; starts after round 4 is installed
 

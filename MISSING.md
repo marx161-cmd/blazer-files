@@ -162,6 +162,21 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       has no direct test; the idle-close test only covers the reconnect in `ensure`. S
 - [ ] Found in round 3: `fs-net/tests/sftp_local_sshd.rs` (throwaway user sshd on 127.0.0.1, opt-in
       `BLAZER_LOCAL_SSHD=1`) is the offline SFTP proof harness now; worth adding to the routine test run. S
+      (2026-12-16 review fix `78f64e7`: sshd dies with the test via PDEATHSIG, stale dirs removed, port retried.)
+- [x] 2026-12-16 (round-3 review fixes): idle close never blocks the caller (`try_lock` + drop on a
+      detached thread; smb 0.12's drop sends blocking TREE DISCONNECT/LOGOFF) `e263103`; a superseded
+      backup whose target is missing is KEPT, never restored, and a target with a replace in flight is
+      not settled `458cd7b`; case-rename temp is `.blazer-case-<pid>-<seq>-<original>` and is restored
+      (local: next listing/case rename in the folder; SFTP: leftover settle) `84d764a`; full case folding
+      `2cefb9d`; incomplete SMB share list is an error `f14ccbe`.
+- [ ] Left open from the review fixes: (a) leftovers the SFTP settle KEEPS (`.blazer-bak-*` /
+      `.blazer-case-*`) are only listed in memory (`SftpBackend::kept_leftovers`), not shown in the UI;
+      (b) an SFTP case rename interrupted by a crash of the app itself leaves `.blazer-case-*` on the
+      server with no record (name is readable; no SFTP listing restores it); (c) a shortened temp
+      (original > ~225 bytes) is never restored automatically; (d) on Android another app's process is
+      invisible in `/proc`, so a local recovery may treat its in-flight temp as stale (microsecond
+      window; the file then sits under its original name and that rename reports an error); (e) after
+      an SMB transport failure a call still holding the old client drops its clone on its own thread. S
 - Accepted risks (no plan): lost truncate reply (R1), narrow local rename
   replace window.
 

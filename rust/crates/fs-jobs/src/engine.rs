@@ -1403,16 +1403,21 @@ impl Runner {
                     }
                 }
                 Ok(t) => {
-                    if same_backend(src, dst) && st.key.is_some() && st.key == t.key {
-                        let same_folder = same_dir(
-                            src,
-                            sp.parent().as_ref().unwrap_or(&BPath::root()),
-                            dst,
-                            target.parent().as_ref().unwrap_or(&BPath::root()),
-                            &cx,
-                        );
+                    if is_same_item(src, sp, st, dst, &target, &t) {
+                        let same_folder = if *sp == target {
+                            Some(true)
+                        } else {
+                            same_dir(
+                                src,
+                                sp.parent().as_ref().unwrap_or(&BPath::root()),
+                                dst,
+                                target.parent().as_ref().unwrap_or(&BPath::root()),
+                                &cx,
+                            )
+                        };
                         if !is_move && same_folder == Some(true) {
-                            // Paste into the same folder through an alias (W6).
+                            // Paste into the same folder (Duplicate), also
+                            // through an alias (W6).
                             target = keep_both(dst, &target)?;
                             continue;
                         }
@@ -1512,14 +1517,18 @@ impl Runner {
                     }
                 }
                 Ok(t) => {
-                    if same_backend(src, dst) && st.key.is_some() && st.key == t.key {
-                        let same_folder = same_dir(
-                            src,
-                            sp.parent().as_ref().unwrap_or(&BPath::root()),
-                            dst,
-                            target.parent().as_ref().unwrap_or(&BPath::root()),
-                            &cx,
-                        );
+                    if is_same_item(src, sp, st, dst, &target, &t) {
+                        let same_folder = if *sp == target {
+                            Some(true)
+                        } else {
+                            same_dir(
+                                src,
+                                sp.parent().as_ref().unwrap_or(&BPath::root()),
+                                dst,
+                                target.parent().as_ref().unwrap_or(&BPath::root()),
+                                &cx,
+                            )
+                        };
                         if !is_move && same_folder == Some(true) {
                             target = keep_both(dst, &target)?;
                             renamed = true;
@@ -1590,6 +1599,11 @@ impl Runner {
                     }
                 }
             }
+        }
+        if replace && same_backend(src, dst) && *sp == target {
+            // Never: a Replace of the source by itself truncates it.
+            return Err(FsError::at(FsErrorKind::Internal, Some(target))
+                .message("refusing to replace a file by itself"));
         }
         *dp = target.clone();
         let resolution = if replace {
@@ -2913,6 +2927,16 @@ fn ask_archive_conflict(
         Answer::Cancel => Ok(fs_archive::ExtractConflict::Cancel),
         _ => Err(answer_protocol_error()),
     }
+}
+
+/// The destination `tp` (stat `t`) is the source `sp` (stat `st`) itself: the
+/// same backend and either the same file key or — for a backend whose stats
+/// carry no key (SFTP, some SMB) — the very same path.
+fn is_same_item(src: &dyn Backend, sp: &BPath, st: &Stat, dst: &dyn Backend, tp: &BPath, t: &Stat) -> bool {
+    if !same_backend(src, dst) {
+        return false;
+    }
+    (st.key.is_some() && st.key == t.key) || sp == tp
 }
 
 /// What a fresh, no-follow stat finds at `p`.

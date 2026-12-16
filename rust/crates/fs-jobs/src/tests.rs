@@ -171,6 +171,8 @@ struct TestBackend {
     panic_on: std::sync::Mutex<Option<BPath>>,
     /// `remove` of exactly this path fails with AccessDenied.
     fail_remove: std::sync::Mutex<Option<BPath>>,
+    /// Stats carry no file key (like SFTP).
+    no_keys: std::sync::atomic::AtomicBool,
     log: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -182,6 +184,7 @@ impl TestBackend {
             fail_after,
             panic_on: std::sync::Mutex::new(None),
             fail_remove: std::sync::Mutex::new(None),
+            no_keys: std::sync::atomic::AtomicBool::new(false),
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -200,7 +203,11 @@ impl Backend for TestBackend {
         if self.panic_on.lock().unwrap().as_ref() == Some(p) {
             panic!("injected panic in backend stat");
         }
-        self.inner.stat(p, follow, cx)
+        let mut st = self.inner.stat(p, follow, cx)?;
+        if self.no_keys.load(std::sync::atomic::Ordering::SeqCst) {
+            st.key = None;
+        }
+        Ok(st)
     }
     fn list(
         &self,
@@ -2262,5 +2269,56 @@ mod retry_review {
         assert_eq!(wait_finished(&engine, id3), STATE_CANCELLED);
         assert_eq!(names(&dst), vec!["dir", "dir (1)"]);
         assert_eq!(read(src.join("late")), "l");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review item 6: a copy into its own folder on a backend without file keys
+
+mod keyless_duplicate {
+    use super::*;
+
+    #[test]
+    fn duplicate_into_its_own_folder_without_keys_is_named_and_never_replaces_the_source() {
+        let dir = tmp();
+        let backend = Arc::new(TestBackend::new(None, None));
+        backend.no_keys.store(true, std::sync::atomic::Ordering::SeqCst);
+        let registry = Arc::new(Registry::new());
+        registry.register(RootSpec::Host { tree: 1 }, Arc::clone(&backend) as Arc<dyn Backend>);
+        let engine = JobEngine::new(registry, 1);
+        let d = dir.path().join("d");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("x.txt"), b"ORIGINAL").unwrap();
+        std::fs::write(d.join("sub/y"), b"Y").unwrap();
+
+        let id = engine.submit(JobSpec::Copy {
+            sources: vec![faulty_source(&d.join("x.txt")), faulty_source(&d.join("sub"))],
+            target_dir: faulty_source(&d),
+            preserve: fs_backend::Preserve::Basic,
+        });
+        // No question at all: a key-less stat of the same path is the same item.
+        assert!(wait_until(
+            || engine.question(id).is_some() || matches!(engine.state(id), Some(STATE_DONE | STATE_FAILED | STATE_CANCELLED)),
+            Duration::from_secs(20)
+        ));
+        assert!(engine.question(id).is_none(), "asked a conflict for a copy onto itself");
+        assert_eq!(wait_finished(&engine, id), STATE_DONE, "{:?}", engine.job_error(id));
+        assert_eq!(std::fs::read(d.join("x.txt")).unwrap(), b"ORIGINAL");
+        assert_eq!(std::fs::read(d.join("x (1).txt")).unwrap(), b"ORIGINAL");
+        assert_eq!(std::fs::read(d.join("sub/y")).unwrap(), b"Y");
+        assert_eq!(std::fs::read(d.join("sub (1)/y")).unwrap(), b"Y");
+
+        // A Replace-all policy can never turn it into a replace of itself.
+        let id2 = engine.submit_with(
+            JobSpec::Copy {
+                sources: vec![faulty_source(&d.join("x.txt"))],
+                target_dir: faulty_source(&d),
+                preserve: fs_backend::Preserve::Basic,
+            },
+            crate::spec::JobOptions { policy: crate::spec::policy::REPLACE_ALL, ..Default::default() },
+        );
+        assert_eq!(wait_finished(&engine, id2), STATE_DONE, "{:?}", engine.job_error(id2));
+        assert_eq!(std::fs::read(d.join("x.txt")).unwrap(), b"ORIGINAL");
+        assert_eq!(std::fs::read(d.join("x (2).txt")).unwrap(), b"ORIGINAL");
     }
 }

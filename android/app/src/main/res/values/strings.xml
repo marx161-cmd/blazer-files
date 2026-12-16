@@ -272,7 +272,7 @@
     <string name="sorter_name_patterns">Name patterns, one per line (empty = any name). Wildcards: * any text, ? one character</string>
     <string name="sorter_exclude_patterns">Leave out, one per line. A line ending in / is a folder: cache/ at any depth, /cache/ only directly in the source</string>
     <string name="sorter_regex">RegEx</string>
-    <string name="sorter_regex_kept">Lines %1$s are real RegEx and stay as typed: as wildcards they would only match that exact text.</string>
+    <string name="sorter_regex_kept">RegEx switch not changed: line %1$s cannot be rewritten to match exactly the same names. Change or remove it first.</string>
     <string name="sorter_min_size">Minimum size in MB (optional)</string>
     <string name="sorter_max_size">Maximum size in MB (optional)</string>
     <string name="sorter_max_age">Only files at most … days old (optional)</string>

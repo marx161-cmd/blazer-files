@@ -352,12 +352,18 @@ object RetryRules {
 
     /**
      * True when a conflict at the recorded destination is already answered:
-     * the user said Replace / Merge for this item, or what is there is the
-     * first run's own (a folder it made, a copy it published).
+     * the user said Replace / Merge for this very item, or it is a folder the
+     * first run created itself and saw there (merging into it adds only).
+     * Never because "a file is there": the core publishes every file under a
+     * temporary name and renames it into place, so the first run never
+     * leaves a partial file at the recorded name — whatever is there now is
+     * the user's or a finished copy, and either is asked about again.  An
+     * unknown presence answers nothing.
      */
     fun replaceFor(item: Item): Boolean {
         if (item.resolution == RES_PLANNED || item.dst == null) return false
-        return item.resolution == RES_EXISTING || item.outcome == DONE || item.dstState == PRESENT
+        if (item.resolution == RES_EXISTING) return true
+        return item.isDir == true && item.dstState == PRESENT
     }
 
     /** `dir/sub/b.txt` for a child (relative to its top source's folder), the name for a top item. */

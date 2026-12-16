@@ -253,6 +253,33 @@ class RetryRulesTest {
         }
     }
 
+    @Test fun a_file_at_the_destination_is_never_replaced_silently_just_because_it_is_there() {
+        // The move copied, then could not delete the source: a NEW copy sits at
+        // the destination.  The retry asks about it (no pre-answered Replace).
+        val s = spec(true, "/s/m.txt" to false)
+        val there = plan(s, report(listOf(item(0, "/s/m.txt", "/dst/m.txt", RetryRules.FAILED, res = RetryRules.RES_NEW, srcState = 2, dstState = 2))))
+        assertFalse(there.retry.single().replace)
+        // A renamed one (`m (1).txt`) likewise.
+        val renamed = plan(s, report(listOf(item(0, "/s/m.txt", "/dst/m (1).txt", RetryRules.FAILED, res = RetryRules.RES_RENAMED, srcState = 2, dstState = 2))))
+        assertFalse(renamed.retry.single().replace)
+        // Unknown presence (after a cancel): retried, never "gone", nothing pre-answered.
+        val unknown = plan(s, report(listOf(item(0, "/s/m.txt", "/dst/m.txt", RetryRules.CANCELLED, res = RetryRules.RES_NEW))))
+        assertEquals(listOf("m.txt"), unknown.retry.map { it.label })
+        assertFalse(unknown.retry.single().replace)
+        assertTrue(unknown.gone.isEmpty())
+        // A folder the first run created and saw: merged into; unseen: asked.
+        val d = spec(false, "/s/top" to true)
+        fun dirPlan(dstState: Int) = plan(
+            d,
+            report(
+                listOf(item(0, "/s/top", "/dst/top", RetryRules.DONE, dir = true, complete = false, walked = true, unfinished = 1)),
+                listOf(item(0, "/s/top/shut", "/dst/top/shut", RetryRules.FAILED, dir = true, topLevel = false, srcState = 2, dstState = dstState)),
+            ),
+        ).retry.single().replace
+        assertTrue(dirPlan(2))
+        assertFalse(dirPlan(0))
+    }
+
     @Test fun a_copy_never_prunes() {
         val s = spec(false, "/s/dir" to true)
         val r = report(

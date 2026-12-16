@@ -55,6 +55,14 @@
     <string name="action_open_with">Open with…</string>
     <string name="action_share">Share</string>
     <string name="archive_open_as">Open as archive</string>
+    <string name="select_by_pattern">Select by pattern…</string>
+    <string name="select_invert">Invert selection</string>
+    <string name="select_pattern_hint">*.jpg, IMG_202?_*, or part of a name</string>
+    <string name="select_pattern_none">Nothing here matches</string>
+    <plurals name="select_pattern_count">
+        <item quantity="one">%d item selected</item>
+        <item quantity="other">%d items selected</item>
+    </plurals>
     <string name="name_exists">This name already exists here</string>
     <string name="name_invalid">Not a valid name</string>
     <string name="open_no_app">No app can open this file</string>

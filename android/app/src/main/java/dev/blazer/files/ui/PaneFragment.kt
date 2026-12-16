@@ -31,6 +31,7 @@ import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.JobSources
 import dev.blazer.files.logic.NetPlaces
+import dev.blazer.files.logic.NamePattern
 import dev.blazer.files.logic.NetStates
 import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.OpenRules
@@ -1824,6 +1825,37 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             return
         }
         selection.selectAllIn(currentDir, rows, dirs[currentDir]?.visible, currentKind())
+        renderSelectionCount()
+        adapter.setChecked(selection)
+        pickHandler?.onSelectionChanged()
+    }
+
+    /**
+     * Tick the rows of the current folder whose names match [pattern]
+     * ([NamePattern]); returns the count, or -1 when the folder is only partly
+     * listed (refused like Select all).
+     */
+    fun selectByPattern(pattern: String): Int {
+        if (partialListing) {
+            toast("No: only part of this folder is listed")
+            return -1
+        }
+        val n = selection.selectMatchingIn(
+            currentDir, rows, dirs[currentDir]?.visible, currentKind(), NamePattern.matcher(pattern),
+        )
+        renderSelectionCount()
+        adapter.setChecked(selection)
+        pickHandler?.onSelectionChanged()
+        return n
+    }
+
+    /** Invert the ticks among the current folder's rows. */
+    fun invertSelection() {
+        if (partialListing) {
+            toast("No: only part of this folder is listed")
+            return
+        }
+        selection.invertIn(currentDir, rows, dirs[currentDir]?.visible, currentKind())
         renderSelectionCount()
         adapter.setChecked(selection)
         pickHandler?.onSelectionChanged()

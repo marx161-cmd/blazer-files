@@ -122,6 +122,41 @@ class Selection {
         }
     }
 
+    /**
+     * Tick every visible direct child of [dir] whose name [matches] (select by
+     * pattern, [NamePattern]); existing ticks stay.  Returns how many rows
+     * matched.
+     */
+    fun selectMatchingIn(
+        dir: PathBytes,
+        rows: List<RowSelection>,
+        visible: Set<BytesKey>?,
+        kind: Int,
+        matches: (String) -> Boolean,
+    ): Int {
+        var n = 0
+        for (row in rows) {
+            if (row.parentPath != dir) continue
+            if (visible != null && !visible.contains(BytesKey(row.rawName))) continue
+            if (!matches(String(row.rawName, Charsets.UTF_8))) continue
+            add(SelectionEntry(row.parentPath, row.rawName, row.isDir(), row.listingModel, row.entryIndex, kind))
+            n++
+        }
+        return n
+    }
+
+    /**
+     * Invert the ticks among the visible direct children of [dir]; ticks in
+     * other folders are left alone.
+     */
+    fun invertIn(dir: PathBytes, rows: List<RowSelection>, visible: Set<BytesKey>?, kind: Int) {
+        for (row in rows) {
+            if (row.parentPath != dir) continue
+            if (visible != null && !visible.contains(BytesKey(row.rawName))) continue
+            toggle(SelectionEntry(row.parentPath, row.rawName, row.isDir(), row.listingModel, row.entryIndex, kind))
+        }
+    }
+
     fun snapshot(): Set<PathBytes> = entries.values.map { it.pathBytes }.toSet()
 
     fun keys(): Set<PathKey> = entries.keys.toSet()

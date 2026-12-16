@@ -219,6 +219,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         R.id.menu_panes -> { togglePaneLayout(); true }
         R.id.menu_holo -> { showHoloDialog(); true }
         R.id.menu_add_place -> { showPlaceDialog(); true }
+        R.id.menu_select_pattern -> { showPatternDialog(); true }
+        R.id.menu_select_invert -> { activeFragment().invertSelection(); true }
         R.id.menu_sorter -> { sorter().showRules(); true }
         else -> super.onOptionsItemSelected(item)
     }
@@ -376,6 +378,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             val pane = actingFragment()
             if (pane.selectedItems().isEmpty()) pane.selectAllVisible() else pane.clearSelection()
         }
+        // Long press: the other selection actions (select by pattern, invert).
+        findViewById<View>(R.id.strip_select_all).setOnLongClickListener { showSelectionActions(); true }
         findViewById<View>(R.id.strip_switch).setOnClickListener { onPaneSwiped() }
         updatePasteVisibility()
     }
@@ -1317,6 +1321,57 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     // ------------------------------------------------------------------
     // dialogs
+
+    /** Select by pattern / invert selection (long press on "All"). */
+    private fun showSelectionActions() {
+        val items = arrayOf(getString(R.string.select_by_pattern), getString(R.string.select_invert))
+        AlertDialog.Builder(this)
+            .setItems(items) { _, which ->
+                if (which == 0) showPatternDialog() else activeFragment().invertSelection()
+            }
+            .show()
+    }
+
+    /**
+     * One text field: `*` / `?` wildcards (whole name, any case), else a
+     * substring.  Ticks the matching rows of the active pane's current folder;
+     * the dialog stays open when nothing matched.
+     */
+    private fun showPatternDialog() {
+        val pane = activeFragment()
+        val input = EditText(this)
+        input.setSingleLine(true)
+        input.hint = getString(R.string.select_pattern_hint)
+        input.setText(lastPattern)
+        input.setSelection(input.text.length)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.select_by_pattern)
+            .setView(input)
+            .setPositiveButton(R.string.action_select, null)
+            .setNegativeButton(R.string.action_cancel, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val pattern = input.text.toString()
+                if (pattern.isBlank()) {
+                    input.error = getString(R.string.select_pattern_hint)
+                    return@setOnClickListener
+                }
+                lastPattern = pattern
+                when (val n = pane.selectByPattern(pattern)) {
+                    -1 -> dialog.dismiss()
+                    0 -> input.error = getString(R.string.select_pattern_none)
+                    else -> {
+                        toast(resources.getQuantityString(R.plurals.select_pattern_count, n, n))
+                        dialog.dismiss()
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private var lastPattern = ""
 
     private fun showSortDialog() {
         val keys = arrayOf(

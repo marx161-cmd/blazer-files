@@ -671,6 +671,11 @@ pub struct MoveStats {
 /// in place (the old target cannot be restored, and deleting the new copy would
 /// destroy the only remaining copy); without a replace the copied target is
 /// removed again.
+///
+/// S1: a file's copy is published only if the source still has the size,
+/// mtime and key it had when the move began, and the source is checked once
+/// more before it is deleted; see [`is_source_changed`] for the error when
+/// it changed (the source is always kept).
 pub fn move_node(
     src: &dyn Backend,
     sp: &BPath,

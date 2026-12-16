@@ -2141,6 +2141,9 @@ impl Runner {
                         continue;
                     }
                     SortConflict::Overwrite => replace = true,
+                    // M2: the sink moves the old file aside at Intent; the
+                    // new file is published no-replace (replace stays false).
+                    SortConflict::ReplaceKeptAside => {}
                     SortConflict::RenameSuffix => target = rename_suffix(&target)?,
                     // D1/W11: skip a true duplicate, otherwise pick a free
                     // name; a collision must never become an overwrite.
@@ -2317,13 +2320,18 @@ impl Runner {
                 }
                 Err(e) => {
                     self.handle.error();
+                    let error = if item.conflict == SortConflict::ReplaceKeptAside && e.is_exists() {
+                        format!("{}: {}", target.display_lossy(), crate::spec::NAME_TAKEN_AGAIN)
+                    } else {
+                        e.to_string()
+                    };
                     emit(
                         &sink,
                         RunEvent::Done(RunItemResult {
                             src: item.src.clone(),
                             dst: Some(item.dst.with_path(target)),
                             outcome: RunOutcome::Failed,
-                            error: Some(e.to_string()),
+                            error: Some(error),
                         }),
                     )?;
                 }

@@ -21,6 +21,7 @@ pub use prescan::{prescan, PrescanLimits, PrescanResult};
 pub use spec::{
     policy, Answer, ConflictKind, ExpectedFile, JobId, JobOptions, JobSpec, QuestionId, RunEvent,
     RunItem, RunItemResult, RunOp, RunOutcome, RunSink, SortConflict, TargetOverride,
+    NAME_TAKEN_AGAIN,
 };
 
 #[cfg(test)]

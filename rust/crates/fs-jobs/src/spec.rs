@@ -34,12 +34,26 @@ pub enum RunOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortConflict {
     Skip,
+    /// Replace what stands at the destination (published with a plain
+    /// rename over it).
     Overwrite,
+    /// M2: replace, for a caller whose sink moves the old destination file
+    /// away at [`RunEvent::Intent`] (the sorter's keep-aside).  The new file
+    /// is then published with a NO-REPLACE primitive: a file that newly
+    /// arrived at that name in the meantime (another rule, the camera, a
+    /// download) is never replaced: the item fails with
+    /// [`NAME_TAKEN_AGAIN`] and both files stay as they are.
+    ReplaceKeptAside,
     RenameSuffix,
     /// Skip only a destination that is byte-for-byte the same file; any other
     /// collision falls back to a free suffix (never overwrite).
     SkipIfIdentical,
 }
+
+/// The error of a [`SortConflict::ReplaceKeptAside`] item whose destination
+/// name was taken again after the old file was moved aside.
+pub const NAME_TAKEN_AGAIN: &str =
+    "the destination name was taken again while the item ran (a new file arrived there); nothing was replaced";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunOutcome {

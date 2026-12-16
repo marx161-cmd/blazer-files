@@ -167,6 +167,53 @@ impl LocalBackend {
     }
 }
 
+/// Test switch for the no-replace rename tiers (see `rename`): 0 = normal,
+/// 1 = behave as if renameat2 flags were unsupported (link + unlink next),
+/// 2 = as if hard links were unsupported too (check + rename).
+static NOREPLACE_FALLBACK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests only: force a no-replace fallback tier for every rename of this
+/// process (0 restores the normal behaviour).
+#[doc(hidden)]
+pub fn force_noreplace_fallback(tier: u8) {
+    NOREPLACE_FALLBACK.store(tier, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn noreplace_fallback_forced() -> u8 {
+    NOREPLACE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tier 2 of a no-replace rename: `link(from, to)` (fails EEXIST, atomically,
+/// when `to` is taken), then `unlink(from)`.  Regular files only.  `None` when
+/// this filesystem cannot do it (no hard links, or `to` taken: the caller's
+/// next tier decides, which also knows the case-only and same-file cases).
+fn link_then_unlink(
+    from: (&OwnedFd, &[u8]),
+    to: (&OwnedFd, &[u8]),
+    from_path: &BPath,
+) -> Option<Result<(), FsError>> {
+    let st = rfs::statat(from.0, from.1, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    if kind_from_mode(st.st_mode) != FileKind::File {
+        return None;
+    }
+    if rfs::linkat(from.0, from.1, to.0, to.1, AtFlags::empty()).is_err() {
+        return None;
+    }
+    match rfs::unlinkat(from.0, from.1, AtFlags::empty()) {
+        Ok(()) => Some(Ok(())),
+        Err(e) => {
+            // Never leave the file under two names: take our new link away
+            // again (only if it is still our file).
+            if let Ok(t) = rfs::statat(to.0, to.1, AtFlags::SYMLINK_NOFOLLOW) {
+                if t.st_dev == st.st_dev && t.st_ino == st.st_ino {
+                    let _ = rfs::unlinkat(to.0, to.1, AtFlags::empty());
+                }
+            }
+            Some(Err(errno_err(e, from_path)))
+        }
+    }
+}
+
 /// `caseren`'s operations inside one directory fd.
 struct DirOps<'a> {
     dir: &'a OwnedFd,
@@ -852,13 +899,25 @@ impl Backend for LocalBackend {
             return rfs::renameat(&ffd, fname.as_slice(), &tfd, tname.as_slice())
                 .map_err(|e| errno_err(e, to));
         }
-        match rfs::renameat_with(
-            &ffd,
-            fname.as_slice(),
-            &tfd,
-            tname.as_slice(),
-            RRenameFlags::NOREPLACE,
-        ) {
+        // Publishing without replacing, by the strongest primitive the
+        // filesystem has (M2):
+        // 1. renameat2(RENAME_NOREPLACE): atomic (ext4, f2fs, btrfs, tmpfs,
+        //    exFAT and vfat in the kernel driver).
+        // 2. EINVAL/ENOSYS (FUSE daemons without rename flags — Android's
+        //    MediaProvider FUSE over /sdcard and over SD cards answers EINVAL
+        //    for any flag): for a regular file, link(2) the new name (atomic:
+        //    EEXIST when taken), then unlink the old name.
+        // 3. no hard links either (FAT/exFAT, most FUSE daemons: EPERM /
+        //    EOPNOTSUPP / ENOSYS): a check right before a plain rename.  NOT
+        //    atomic: a file created between the check and the rename (a
+        //    window of two syscalls) is replaced.
+        let forced = noreplace_fallback_forced();
+        let first = if forced > 0 {
+            Err(Errno::INVAL)
+        } else {
+            rfs::renameat_with(&ffd, fname.as_slice(), &tfd, tname.as_slice(), RRenameFlags::NOREPLACE)
+        };
+        match first {
             Ok(()) => Ok(()),
             Err(Errno::EXIST) => {
                 // Case-only rename on casefold storage: the lookup of `A`
@@ -873,6 +932,11 @@ impl Backend for LocalBackend {
                 }
             }
             Err(Errno::INVAL) | Err(Errno::NOSYS) => {
+                if forced < 2 {
+                    if let Some(r) = link_then_unlink((&ffd, fname.as_slice()), (&tfd, tname.as_slice()), from) {
+                        return r;
+                    }
+                }
                 // FUSE / old filesystems: pre-check, then plain rename.
                 match rfs::statat(&tfd, tname.as_slice(), AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(_) => {

@@ -1708,15 +1708,12 @@ fn execute_with(
             conflict: match conflict {
                 // Replace only what the plan showed as a replace, and only
                 // with somewhere to keep the old file; any other taken name
-                // is left alone (the item is skipped).
-                // TODO(round4-engine) M2: after the keep-aside the engine
-                // still writes with replace=true, so a file that arrives at
-                // this name during a Copy / cross-volume Move is overwritten;
-                // needs a no-replace conflict mode in fs-jobs.  Until then
-                // unattended runs hold such items (held_for_engine_fix).
-                // TODO(round4-engine) S1: a cross-volume move_node deletes
-                // the source without re-checking size/mtime after the copy.
-                ConflictPolicy::Overwrite if planned_replace && keep_run.is_some() => SortConflict::Overwrite,
+                // is left alone (the item is skipped).  M2: the old file is
+                // kept aside at Intent (below) and the engine publishes the
+                // new one NO-REPLACE: a file that arrives at the name in
+                // between is never replaced (the item fails, the kept file
+                // stays in the trash, journalled).
+                ConflictPolicy::Overwrite if planned_replace && keep_run.is_some() => SortConflict::ReplaceKeptAside,
                 ConflictPolicy::Overwrite => SortConflict::Skip,
                 ConflictPolicy::RenameSuffix => SortConflict::RenameSuffix,
                 ConflictPolicy::SkipIfIdentical => SortConflict::SkipIfIdentical,
@@ -1749,7 +1746,7 @@ fn execute_with(
                 // replaces only under Overwrite, and only then is anything
                 // moved aside (journalled first, then renamed).
                 let standing = match (&dst, item.conflict) {
-                    (Some(d), SortConflict::Overwrite) => std::fs::symlink_metadata(d).ok().map(|m| (d.clone(), m)),
+                    (Some(d), SortConflict::ReplaceKeptAside) => std::fs::symlink_metadata(d).ok().map(|m| (d.clone(), m)),
                     _ => None,
                 };
                 let kept = match (standing, &keep_run, &keep_root_dir) {

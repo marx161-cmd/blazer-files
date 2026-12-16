@@ -269,3 +269,91 @@ fn s1_run_plan_item_fails_and_keeps_the_source() {
     assert!(!out.join("cam.jpg").exists());
     assert!(temps_in(&out).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// M2: after a keep-aside the new file is published no-replace
+
+/// A sink like the sorter's: at Intent the old destination file is renamed
+/// to `aside`; then, when `arrive` is set, a NEW file lands at the
+/// destination name (another rule, the camera, a download).
+fn keep_aside_sink(
+    aside: std::path::PathBuf,
+    arrive: Option<&'static [u8]>,
+    done: Arc<std::sync::Mutex<Vec<(crate::RunOutcome, Option<String>)>>>,
+) -> crate::RunSink {
+    crate::RunSink(Arc::new(move |ev| {
+        match ev {
+            crate::RunEvent::Intent(item) => {
+                let d = std::path::PathBuf::from(item.dst.path.display_lossy());
+                if d.exists() {
+                    std::fs::rename(&d, &aside).unwrap();
+                }
+                if let Some(bytes) = arrive {
+                    std::fs::write(&d, bytes).unwrap();
+                }
+            }
+            crate::RunEvent::Done(r) => done.lock().unwrap().push((r.outcome, r.error)),
+            _ => {}
+        }
+        Ok(())
+    }))
+}
+
+fn m2_case(op: crate::RunOp, cross: bool, arrive: bool, conflict: crate::SortConflict) -> (String, Vec<(crate::RunOutcome, Option<String>)>) {
+    let (t, _a, _b, engine) = two_env();
+    let src = t.path().join("new.jpg");
+    std::fs::write(&src, b"SOURCE").unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let dst = out.join("photo.jpg");
+    std::fs::write(&dst, b"OLD").unwrap();
+    let aside = t.path().join("aside.jpg");
+    let done: Arc<std::sync::Mutex<Vec<_>>> = Arc::default();
+    let sink = keep_aside_sink(aside.clone(), if arrive { Some(b"ARRIVED") } else { None }, Arc::clone(&done));
+    let (sl, dl) = if cross { (on(1, &src), on(2, &dst)) } else { (loc(&src), loc(&dst)) };
+    let id = engine.submit(JobSpec::RunPlan {
+        items: vec![crate::RunItem { src: sl, dst: dl, op, expected: None, conflict }],
+        sink: Some(sink),
+    });
+    wait_finished(&engine, id);
+    assert_eq!(std::fs::read(&aside).unwrap(), b"OLD", "the old file is kept aside");
+    assert!(temps_in(&out).is_empty(), "{:?}", temps_in(&out));
+    let now = String::from_utf8(std::fs::read(&dst).unwrap()).unwrap();
+    if arrive && conflict == crate::SortConflict::ReplaceKeptAside {
+        assert_eq!(std::fs::read(&src).unwrap(), b"SOURCE", "a failed item keeps its source");
+    }
+    let d = done.lock().unwrap().clone();
+    (now, d)
+}
+
+#[test]
+fn m2_a_file_arriving_after_the_keep_aside_is_never_replaced() {
+    use crate::{RunOp, RunOutcome, SortConflict};
+    for (op, cross) in [(RunOp::Move, false), (RunOp::Copy, false), (RunOp::Move, true), (RunOp::Copy, true)] {
+        let (now, done) = m2_case(op, cross, true, SortConflict::ReplaceKeptAside);
+        assert_eq!(now, "ARRIVED", "{op:?} cross={cross}: the arrival must stay");
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, RunOutcome::Failed, "{op:?} cross={cross}");
+        assert!(done[0].1.as_deref().unwrap().contains(crate::NAME_TAKEN_AGAIN), "{done:?}");
+    }
+}
+
+#[test]
+fn m2_without_an_arrival_the_replace_completes() {
+    use crate::{RunOp, RunOutcome, SortConflict};
+    for (op, cross) in [(RunOp::Move, false), (RunOp::Copy, false), (RunOp::Move, true), (RunOp::Copy, true)] {
+        let (now, done) = m2_case(op, cross, false, SortConflict::ReplaceKeptAside);
+        assert_eq!(now, "SOURCE", "{op:?} cross={cross}");
+        assert_eq!(done[0].0, RunOutcome::Done);
+    }
+}
+
+/// The file manager's own Overwrite is unchanged: it replaces whatever
+/// stands at the name when it publishes.
+#[test]
+fn m2_plain_overwrite_is_unchanged() {
+    use crate::{RunOp, RunOutcome, SortConflict};
+    let (now, done) = m2_case(RunOp::Copy, false, true, SortConflict::Overwrite);
+    assert_eq!(now, "SOURCE");
+    assert_eq!(done[0].0, RunOutcome::Done);
+}

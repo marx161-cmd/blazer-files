@@ -24,6 +24,17 @@ that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
 
+## Owner decisions for round 5 (2026-12-16 21:30) — NOT started; starts after round 4 is installed
+
+- **Grid view: build the proper one or none.** Proper = the pane shows one folder as tiles (folders too; tap a
+  folder tile to enter, Back / path bar go up), thumbnails for photos + videos, icons for the rest, same tap /
+  long-press / tick / range tick / copy-move-paste / sort as the list, three tile sizes.
+- **NOT remembered per folder** (owner: a view that changes while he clicks through the tree fast is annoying).
+  One global switch: a **Grid/List toggle button in the right-hand toolbar**; the mode stays until he presses it again.
+- Settings page goes into the same round (collects Display / Theme / Sort / Pane + date format, hidden default,
+  bar position, root-row visibility and order).
+- Work in steps: one round finished (build, review, phone test) before the next starts.
+
 ## Round 3 (2026-12-16 late evening, Claude Code + Opus agents) — INSTALLED, on `main`, pushed (f83afcd)
 
 Owner go 2026-12-16 ("go ahead"): phone checks, small defects batch, small browser additions.

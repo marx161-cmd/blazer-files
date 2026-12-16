@@ -211,6 +211,51 @@ impl fs_backend::caseren::CaseRenameOps for DirOps<'_> {
     }
 }
 
+/// Round-3 item 2, review fix: put a case-rename temporary that a crash left
+/// between the two steps (`.blazer-case-<pid>-<seq>-<original>`, see
+/// `fs_backend::caseren`) back under its original name, when that name is
+/// free and no case rename still uses it.  Only names of exactly our format
+/// with the whole original name in them are touched.  Returns the original
+/// name when the file was put back.  Best effort: any failure leaves the file
+/// where it is.
+fn recover_case_temp(dir: &OwnedFd, name: &[u8]) -> Option<Vec<u8>> {
+    use fs_backend::caseren::{may_recover, parse_case_temp, CaseRenameOps};
+    if !name.starts_with(fs_backend::caseren::CASE_TEMP_PREFIX) {
+        return None;
+    }
+    let t = parse_case_temp(name)?;
+    let original = t.original.clone()?;
+    if !may_recover(name, &t) {
+        return None;
+    }
+    match rfs::statat(dir, original.as_slice(), AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => {}
+        _ => return None,
+    }
+    DirOps { dir }.rename_noreplace(name, &original).ok()?;
+    Some(original)
+}
+
+/// [`recover_case_temp`] for every entry of one folder (a case rename runs
+/// it on its folder first).
+fn recover_case_temps_in(dir: &OwnedFd) {
+    let Ok(readable) = rfs::openat(dir, c".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+    else {
+        return;
+    };
+    let Ok(entries) = Dir::read_from(&readable) else {
+        return;
+    };
+    let stranded: Vec<Vec<u8>> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_bytes().to_vec())
+        .filter(|n| n.starts_with(fs_backend::caseren::CASE_TEMP_PREFIX))
+        .collect();
+    for n in stranded {
+        recover_case_temp(dir, &n);
+    }
+}
+
 impl Backend for LocalBackend {
     fn caps(&self, at: &BPath) -> Caps {
         let mut c = Caps::SYMLINKS
@@ -250,15 +295,25 @@ impl Backend for LocalBackend {
         let dirfd = open_dir_read(dir)?;
         let d = Dir::read_from(&dirfd).map_err(|e| errno_err(e, dir))?;
         let mut seen = 0usize;
+        // Names a recovered case-rename temporary was put back under: the
+        // rest of this readdir may show the new name again.
+        let mut recovered: Vec<Vec<u8>> = Vec::new();
         for item in d {
             seen += 1;
             if seen % 256 == 0 {
                 cx.check()?;
             }
             let ent = item.map_err(|e| errno_err(e, dir))?;
-            let name = ent.file_name().to_bytes().to_vec();
+            let mut name = ent.file_name().to_bytes().to_vec();
             if name == b"." || name == b".." {
                 continue;
+            }
+            if recovered.contains(&name) {
+                continue;
+            }
+            if let Some(original) = recover_case_temp(&dirfd, &name) {
+                recovered.push(original.clone());
+                name = original;
             }
             let entry_path = dir.join(&name).unwrap_or_else(|_| dir.clone());
 
@@ -772,7 +827,10 @@ impl Backend for LocalBackend {
             && key_of_fd(&ffd).ok().is_some_and(|k| key_of_fd(&tfd).ok() == Some(k))
             && self.same_key_at((&ffd, fname.as_slice()), (&tfd, tname.as_slice()))
         {
-            let tmp = fs_backend::transfer::temp_name();
+            // A temp an earlier crash left here goes back first; the new
+            // temp carries the original name (see `caseren`).
+            recover_case_temps_in(&ffd);
+            let tmp = fs_backend::caseren::case_temp_name(&fname);
             let mut ops = DirOps { dir: &ffd };
             return fs_backend::caseren::case_only_rename(&mut ops, &fname, &tname, &tmp).map_err(|e| {
                 use fs_backend::caseren::CaseRenameError as E;

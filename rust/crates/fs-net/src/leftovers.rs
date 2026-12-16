@@ -30,7 +30,6 @@ pub(crate) enum LeftoverKind {
     Backup { superseded: bool },
     /// A two-step case rename's temporary name (`old` -> tmp -> `target`)
     /// that neither the second step nor the way back reached.
-    #[allow(dead_code)] // recorded by the SFTP case rename (next commit)
     CaseTemp { old: String },
 }
 
@@ -385,6 +384,43 @@ mod tests {
             replace.join().unwrap();
         });
         assert_eq!(*order.lock().unwrap(), ["settled", "replace started"]);
+    }
+
+    fn case_temp(tmp: &str, old: &str, new: &str) -> Leftover {
+        Leftover { file: tmp.into(), target: new.into(), kind: LeftoverKind::CaseTemp { old: old.into() } }
+    }
+
+    #[test]
+    fn a_stranded_case_rename_goes_back_under_its_original_name() {
+        // Review fix (round-3 item 1): `a` -> temp worked, then the link
+        // dropped before `temp -> A` and the way back.  Step one only:
+        let book = LeftoverBook::default();
+        book.note(case_temp("/d/.blazer-case-1-0-a", "/d/a", "/d/A"));
+        let mut s = server(&[("/d/.blazer-case-1-0-a", "data")]);
+        book.settle(&mut s);
+        assert_eq!(s.ops, ["rename /d/.blazer-case-1-0-a /d/a"]);
+        assert_eq!(s.files.get("/d/a").map(String::as_str), Some("data"));
+        assert!(book.is_empty());
+    }
+
+    #[test]
+    fn a_case_temp_is_kept_when_either_spelling_is_taken_and_forgotten_when_gone() {
+        for taken in ["/d/a", "/d/A"] {
+            let book = LeftoverBook::default();
+            book.note(case_temp("/d/.t", "/d/a", "/d/A"));
+            let mut s = server(&[("/d/.t", "data"), (taken, "someone else")]);
+            book.settle(&mut s);
+            assert!(s.ops.is_empty(), "{:?}", s.ops);
+            assert_eq!(s.files.get(taken).map(String::as_str), Some("someone else"));
+            assert_eq!(book.kept(), ["/d/.t"]);
+        }
+        // The rename failed cleanly (the temp was never made): nothing to do.
+        let book = LeftoverBook::default();
+        book.note(case_temp("/d/.t", "/d/a", "/d/A"));
+        let mut s = server(&[("/d/a", "data")]);
+        book.settle(&mut s);
+        assert!(s.ops.is_empty());
+        assert!(book.is_empty() && book.kept().is_empty());
     }
 
     #[test]

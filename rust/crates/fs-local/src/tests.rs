@@ -632,6 +632,80 @@ fn case_variant_hardlinks_keep_posix_rename_semantics() {
     assert_eq!(std::fs::read(t.path().join("A")).unwrap(), b"x");
 }
 
+fn names_in(p: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(p)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_crash_between_the_case_rename_steps_is_recovered_by_the_next_listing() {
+    // Review fix (round-3 item 2): a crash after step one (`a` -> temp) left
+    // `.blazer-tmp-*`, hidden and nameless.  Simulate step one only: the
+    // temp now carries the original name, and the next listing of the folder
+    // puts the file back under it.
+    let t = tmp();
+    let c = Ctx::new();
+    let tmp_name = fs_backend::caseren::case_temp_name(b"Report.pdf");
+    let tmp_str = String::from_utf8(tmp_name.clone()).unwrap();
+    assert!(tmp_str.ends_with("-Report.pdf"), "{tmp_str}");
+    std::fs::write(t.path().join(&tmp_str), b"the data").unwrap();
+    // Not ours / not restorable: never touched.
+    std::fs::write(t.path().join(".blazer-case-notours"), b"1").unwrap();
+    std::fs::write(t.path().join("taken.txt"), b"current").unwrap();
+    let taken_tmp = String::from_utf8(fs_backend::caseren::case_temp_name(b"taken.txt")).unwrap();
+    std::fs::write(t.path().join(&taken_tmp), b"older").unwrap();
+    // Another live process's temp (pid 1 always exists) may be in flight.
+    std::fs::write(t.path().join(".blazer-case-1-0-busy.txt"), b"2").unwrap();
+
+    let listed: Vec<String> = c
+        .backend
+        .list_entries(&bp(t.path()), &c.cx())
+        .unwrap()
+        .into_iter()
+        .map(|e| String::from_utf8(e.name).unwrap())
+        .collect();
+    let mut sorted = listed.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), listed.len(), "an entry was listed twice: {listed:?}");
+    assert!(listed.contains(&"Report.pdf".to_string()), "{listed:?}");
+    assert!(!listed.contains(&tmp_str), "{listed:?}");
+    assert_eq!(std::fs::read(t.path().join("Report.pdf")).unwrap(), b"the data");
+    let mut expect = vec![
+        ".blazer-case-1-0-busy.txt".to_string(),
+        ".blazer-case-notours".to_string(),
+        "Report.pdf".to_string(),
+        taken_tmp.clone(),
+        "taken.txt".to_string(),
+    ];
+    expect.sort();
+    assert_eq!(names_in(t.path()), expect);
+    assert_eq!(std::fs::read(t.path().join("taken.txt")).unwrap(), b"current");
+}
+
+#[test]
+fn a_case_rename_first_recovers_a_stranded_temp_in_its_folder() {
+    // Same defect, the rename path: a case rename in the folder (hard links
+    // `a`/`A` make it take the case path on case-sensitive storage too)
+    // restores the earlier crash's temp before it starts.
+    let t = tmp();
+    let c = Ctx::new();
+    std::fs::write(t.path().join("a"), b"x").unwrap();
+    std::fs::hard_link(t.path().join("a"), t.path().join("A")).unwrap();
+    let stranded = String::from_utf8(fs_backend::caseren::case_temp_name(b"notes.txt")).unwrap();
+    std::fs::write(t.path().join(&stranded), b"notes").unwrap();
+    let d = bp(t.path());
+    c.backend
+        .rename(&d.join(b"a").unwrap(), &d.join(b"A").unwrap(), RenameFlags { no_replace: true }, &c.cx())
+        .unwrap();
+    assert_eq!(names_in(t.path()), ["A", "a", "notes.txt"]);
+    assert_eq!(std::fs::read(t.path().join("notes.txt")).unwrap(), b"notes");
+}
+
 #[test]
 fn hardlink_rename_with_no_replace_is_a_noop_success() {
     // Same (dev, ino) on both names: POSIX rename is a no-op success even with

@@ -1474,8 +1474,24 @@ impl Backend for SftpBackend {
                     conn,
                     dir: if dir.is_empty() { "/".to_string() } else { dir.to_string() },
                 };
-                let tmp = fs_backend::transfer::temp_name();
-                return fs_backend::caseren::case_only_rename(&mut ops, na.as_bytes(), nb.as_bytes(), &tmp)
+                // The temp carries the original name (see `caseren`).  While
+                // the rename runs no settle may act on these names; if it
+                // fails in any way the temp is recorded, so a temp a dropped
+                // link stranded (or whose step reply was lost) goes back
+                // under the ORIGINAL name once neither spelling exists.
+                let tmp = fs_backend::caseren::case_temp_name(na.as_bytes());
+                let tmp_full = ops.full(&tmp)?;
+                let busy = self.leftovers.busy(&[&a, &b, &tmp_full]);
+                let r = fs_backend::caseren::case_only_rename(&mut ops, na.as_bytes(), nb.as_bytes(), &tmp);
+                drop(busy);
+                if r.is_err() {
+                    self.leftovers.note(Leftover {
+                        file: tmp_full,
+                        target: b.clone(),
+                        kind: LeftoverKind::CaseTemp { old: a.clone() },
+                    });
+                }
+                return r
                     .map_err(|e| {
                         use fs_backend::caseren::CaseRenameError as E;
                         match e {

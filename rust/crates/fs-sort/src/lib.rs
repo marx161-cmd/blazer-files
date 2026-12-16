@@ -1124,6 +1124,37 @@ fn normalize_rule_path(p: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// A folder for comparing sources: its canonical path (symlinks resolved, or
+/// the normalised spelling when it cannot be resolved, e.g. not there yet) and
+/// its (device, inode) when it exists.
+struct CanonFolder {
+    path: String,
+    id: Option<(u64, u64)>,
+}
+
+fn canon_folder(p: &str) -> CanonFolder {
+    use std::os::unix::fs::MetadataExt;
+    let norm = normalize_rule_path(p);
+    if has_dotdot(&norm) {
+        return CanonFolder { path: norm, id: None };
+    }
+    let path = std::fs::canonicalize(p.trim())
+        .ok()
+        .and_then(|c| c.to_str().map(normalize_rule_path))
+        .unwrap_or_else(|| norm.clone());
+    let id = std::fs::metadata(p.trim()).ok().map(|m| (m.dev(), m.ino()));
+    CanonFolder { path, id }
+}
+
+/// Same folder: same (device, inode) when both exist, else the same
+/// canonical / normalised path.
+fn same_folder(a: &CanonFolder, b: &CanonFolder) -> bool {
+    match (a.id, b.id) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.path == b.path,
+    }
+}
+
 fn is_under(child: &str, parent: &str) -> bool {
     child == parent || child.starts_with(&format!("{}/", parent.trim_end_matches('/')))
 }
@@ -1152,6 +1183,7 @@ pub fn validate(rule: &SortRule) -> Vec<RuleError> {
         .iter()
         .map(|s| normalize_rule_path(&s.path))
         .collect();
+    let canon_sources: Vec<CanonFolder> = rule.sources.iter().map(|s| canon_folder(&s.path)).collect();
     for (i, s) in rule.sources.iter().enumerate() {
         if has_dotdot(&s.path) {
             errors.push(RuleError(format!("source contains ..: {}", s.path)));
@@ -1166,11 +1198,18 @@ pub fn validate(rule: &SortRule) -> Vec<RuleError> {
                 s.path
             )));
         }
+        // The same folder twice (any spelling: `/sdcard` alias, symlink,
+        // trailing slash) lists every file twice.  Reported once, on the
+        // later one.
+        if (0..i).any(|j| same_folder(&canon_sources[j], &canon_sources[i])) {
+            errors.push(RuleError(format!("source is listed twice: {}", s.path)));
+        }
         if rule.sources.iter().enumerate().any(|(j, o)| {
             j != i
                 && o.recursive
-                && norm_sources[j] != *sroot
-                && is_under(sroot, &norm_sources[j])
+                && !same_folder(&canon_sources[j], &canon_sources[i])
+                && (is_under(sroot, &norm_sources[j])
+                    || is_under(&canon_sources[i].path, &canon_sources[j].path))
         }) {
             errors.push(RuleError(format!(
                 "source is redundant under a recursive source: {}",

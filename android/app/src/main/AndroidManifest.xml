@@ -50,6 +50,13 @@
                 android:value="Watches folders the user chose and sorts files that arrive there by the user's own rules." />
         </service>
 
+        <!-- The sorter's History, opened from a run's notification (ui/SorterService). -->
+        <activity
+            android:name=".ui.SorterHistoryActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="dev.blazer.files.sorterhistory" />
+
         <receiver
             android:name=".ui.SorterBootReceiver"
             android:exported="true">

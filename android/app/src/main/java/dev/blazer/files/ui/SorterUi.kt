@@ -1,6 +1,7 @@
 package dev.blazer.files.ui
 
 import android.content.Context
+import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -18,6 +19,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
 import dev.blazer.files.Core
 import dev.blazer.files.Format
 import dev.blazer.files.NativeBridge
@@ -131,12 +133,15 @@ object SorterStore {
  * hand or on arrival (`SorterService`); new Delete rules start off.
  */
 class SorterUi(
-    private val activity: PaneActivity,
+    /** The browser ([PaneActivity]) or the History opened from a run's notification. */
+    private val activity: AppCompatActivity,
     /** The local folder the active pane shows, or null (a place, an archive). */
     private val activeFolder: () -> String?,
     /** The local folder the other pane shows, or null. */
     private val otherFolder: () -> String?,
     private val showProgress: () -> Unit,
+    /** Set: closing the History closes this screen ([SorterHistoryActivity]) instead of showing the rules. */
+    private val onClose: (() -> Unit)? = null,
 ) {
     private val ctx: Context get() = activity
 
@@ -846,7 +851,9 @@ class SorterUi(
     // ------------------------------------------------------------------
     // history / undo
 
-    fun showHistory() {
+    /** The run list; [focusRun] (from a run's notification) is marked and scrolled to. */
+    fun showHistory(focusRun: Long = 0L) {
+        if (focusRun != 0L) focus = focusRun
         val journal = SorterStore.journal(ctx).absolutePath.toByteArray(Charsets.UTF_8)
         Core.background {
             SorterStore.prune(ctx)
@@ -865,6 +872,7 @@ class SorterUi(
                         val undone = MiniJson.long(r["undone"])
                         val failed = MiniJson.long(r["failed"])
                         buildString {
+                            if (id == focus) append("▶ ")
                             append(MiniJson.str(r["rule_name"]).ifEmpty { "run" })
                             append(" · ").append(Format.date(id * 1_000_000L))
                             val op = MiniJson.str(r["op"]).let { if (it == "trash") "to trash" else it.ifEmpty { "done" } }
@@ -878,7 +886,11 @@ class SorterUi(
                     builder.setItems(labels) { _, which -> confirmUndo(runs[which]) }
                 }
                 builder.setNeutralButton(R.string.sorter_trash) { _, _ -> showTrash() }
-                builder.setNegativeButton(R.string.action_cancel) { _, _ -> showRules() }.show()
+                builder.setNegativeButton(R.string.action_cancel) { _, _ -> onClose?.invoke() ?: showRules() }
+                builder.setOnCancelListener { onClose?.invoke() }
+                val dialog = builder.show()
+                val at = runs.indexOfFirst { MiniJson.long(it["run_id"]) == focus }
+                if (at >= 0) dialog.listView?.setSelection(at)
             }
         }
     }
@@ -926,13 +938,15 @@ class SorterUi(
         val undone = MiniJson.long(run["undone"])
         if (done == 0L || undone >= done) {
             toast(ctx.getString(R.string.sorter_nothing_to_undo))
+            showHistory()
             return
         }
         val dialog = AlertDialog.Builder(activity)
             .setTitle(R.string.sorter_undo)
             .setMessage(ctx.getString(R.string.sorter_undo_message, done - undone, MiniJson.str(run["rule_name"])))
             .setPositiveButton(R.string.sorter_undo) { _, _ -> undo(id) }
-            .setNegativeButton(R.string.action_cancel, null)
+            .setNegativeButton(R.string.action_cancel) { _, _ -> showHistory() }
+            .setOnCancelListener { showHistory() }
             .create()
         dialog.show()
     }
@@ -968,10 +982,13 @@ class SorterUi(
                     .setMessage(text)
                     .setPositiveButton(R.string.action_ok) { _, _ -> showHistory() }
                     .show()
-                activity.refreshPanes()
+                (activity as? PaneActivity)?.refreshPanes()
             }
         }
     }
+
+    /** The run the History marks (from a notification), kept while this screen lives. */
+    private var focus = 0L
 
     companion object {
         /** The rule deleted last in this process (session), for "Undo delete". */
@@ -998,5 +1015,23 @@ class SorterUi(
         }
 
         private const val MB = 1_048_576L
+    }
+}
+
+/**
+ * The sorter's History on its own, opened from a run's notification
+ * ([SorterService]) at that run ([EXTRA_RUN] is marked and scrolled to); Undo
+ * works as in the browser.  Closing the History closes this screen.
+ */
+class SorterHistoryActivity : BlazerActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val run = intent.getLongExtra(EXTRA_RUN, 0L)
+        SorterUi(this, activeFolder = { null }, otherFolder = { null }, showProgress = {}, onClose = { finish() })
+            .showHistory(focusRun = run)
+    }
+
+    companion object {
+        const val EXTRA_RUN = "dev.blazer.files.sorter.RUN"
     }
 }

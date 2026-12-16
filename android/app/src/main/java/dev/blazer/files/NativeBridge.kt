@@ -265,4 +265,21 @@ object NativeBridge {
      * `feeds` or `fed_by`.  No listing.
      */
     external fun nativeSortOverlaps(rule: ByteArray, others: ByteArray): ByteArray?
+
+    /**
+     * A run started in the background ([trigger] 1 catch-up, 2 schedule):
+     * like [nativeSortRun]; its result comes through [nativeSortEventsWait].
+     */
+    external fun nativeSortRunBackground(ctx: Long, rule: ByteArray, journal: ByteArray, trash: ByteArray?, trigger: Int): Long
+
+    /**
+     * Background runs (on arrival, catch-up, schedule) finished since the last
+     * call: JSON `[{rule_id, rule_name, run_id, op, done, failed, skipped,
+     * replaced, trigger}]`.  BLOCKS until one finishes, [timeoutMs] passes
+     * (0 = no limit) or [nativeSortEventsInterrupt]; then `[]`.
+     */
+    external fun nativeSortEventsWait(timeoutMs: Long): ByteArray?
+
+    /** Wakes every waiting [nativeSortEventsWait]. */
+    external fun nativeSortEventsInterrupt(): Int
 }

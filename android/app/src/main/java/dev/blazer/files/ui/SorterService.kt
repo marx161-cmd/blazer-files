@@ -42,6 +42,12 @@ import dev.blazer.files.logic.SortRuleSpec
  *
  * The journal is pruned (runs older than 90 days) when the service starts.
  *
+ * Per-run notification: every background run (on arrival, catch-up) that did
+ * something posts "<rule>: moved 12 files" on its own low-importance channel,
+ * ONE notification per rule (the next run replaces it), opening the History at
+ * that run ([SorterHistoryActivity]).  A thread waits in Rust for finished runs
+ * (`nativeSortEventsWait`, no wake-ups while none finishes).
+ *
  * All watcher bookkeeping happens on `Core.background` (one thread).
  */
 class SorterService : Service() {
@@ -55,6 +61,10 @@ class SorterService : Service() {
 
     /** Rules whose watcher hit the folder limit (background thread only). */
     private var partial = 0
+
+    /** The thread that posts the per-run notifications; stops with the service. */
+    @Volatile
+    private var alive = true
 
     /** Re-reads the watchers' status once their start-up walks are done. */
     private val statusCheck = Runnable { Core.background { refreshStatus() } }
@@ -75,6 +85,67 @@ class SorterService : Service() {
         // Before anything can stop the service (a foreground-start rule).
         startForeground(NOTIFICATION_ID, notification(0, 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         handler.postDelayed(periodic, CATCH_UP_MS)
+        Thread({ runEvents() }, "blazer-sort-events").apply { isDaemon = true }.start()
+    }
+
+    /** Own thread: one notification per finished background run that did something. */
+    private fun runEvents() {
+        while (alive) {
+            val bytes = runCatching { NativeBridge.nativeSortEventsWait(0) }.getOrNull()
+            if (!alive) break
+            val events = bytes?.let { runCatching { MiniJson.arr(MiniJson.parse(String(it, Charsets.UTF_8))) }.getOrNull() }
+            if (events == null) {
+                Thread.sleep(1000) // an error: do not spin
+                continue
+            }
+            for (e in events) runCatching { postRun(MiniJson.obj(e)) }
+                .onFailure { Log.w(TAG, "run notification: $it") }
+        }
+    }
+
+    /** "<rule>: moved 12 files", replacing the rule's previous one; opens the History at the run. */
+    private fun postRun(e: Map<String, Any?>) {
+        val done = MiniJson.long(e["done"]).toInt()
+        val failed = MiniJson.long(e["failed"]).toInt()
+        if (done == 0 && failed == 0) return
+        val ruleId = MiniJson.long(e["rule_id"])
+        val runId = MiniJson.long(e["run_id"])
+        val name = MiniJson.str(e["rule_name"])
+        val files = resources.getQuantityString(R.plurals.sorter_run_files, done, done)
+        val text = buildString {
+            append(
+                getString(
+                    when (MiniJson.str(e["op"])) {
+                        "copy" -> R.string.sorter_run_copied
+                        "trash" -> R.string.sorter_run_trashed
+                        "delete" -> R.string.sorter_run_deleted
+                        else -> R.string.sorter_run_moved
+                    },
+                    name, files,
+                )
+            )
+            if (failed > 0) append(" · ").append(getString(R.string.sorter_run_failed, failed))
+        }
+        val id = runNoteId(ruleId)
+        val open = PendingIntent.getActivity(
+            this,
+            id,
+            Intent(this, SorterHistoryActivity::class.java)
+                .putExtra(SorterHistoryActivity.EXTRA_RUN, runId)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val n = Notification.Builder(this, RUN_CHANNEL)
+            .setSmallIcon(R.drawable.ic_copy)
+            .setContentTitle(text)
+            .setContentText(getString(R.string.sorter_run_open_history))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(id, n)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -91,6 +162,8 @@ class SorterService : Service() {
     }
 
     override fun onDestroy() {
+        alive = false
+        runCatching { NativeBridge.nativeSortEventsInterrupt() }
         handler.removeCallbacks(periodic)
         handler.removeCallbacks(statusCheck)
         Core.background { stopAll() }
@@ -163,8 +236,8 @@ class SorterService : Service() {
     private fun catchUp(rules: List<SortRuleSpec>) {
         for (rule in rules) {
             if (!rule.watched) continue
-            val job = NativeBridge.nativeSortRun(
-                Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), journal(), trash(),
+            val job = NativeBridge.nativeSortRunBackground(
+                Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), journal(), trash(), TRIGGER_CATCH_UP,
             )
             when {
                 job > 0 -> Log.i(TAG, "catch-up of rule ${rule.id}: job $job")
@@ -197,6 +270,11 @@ class SorterService : Service() {
                 NotificationChannel(CHANNEL, getString(R.string.sorter_service_channel), NotificationManager.IMPORTANCE_MIN)
             )
         }
+        if (manager.getNotificationChannel(RUN_CHANNEL) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(RUN_CHANNEL, getString(R.string.sorter_run_channel), NotificationManager.IMPORTANCE_LOW)
+            )
+        }
     }
 
     private fun notification(running: Int, failed: Int): Notification {
@@ -225,6 +303,14 @@ class SorterService : Service() {
         private const val TAG = "blazer-sorter"
         private const val CHANNEL = "sorter"
         private const val NOTIFICATION_ID = 0x50f7
+        private const val RUN_CHANNEL = "sorter_runs"
+
+        /** `nativeSortRunBackground` triggers. */
+        const val TRIGGER_CATCH_UP = 1
+        const val TRIGGER_SCHEDULE = 2
+
+        /** One notification id per rule (never the service's own). */
+        fun runNoteId(ruleId: Long): Int = 0x5200 + (ruleId % 0x1000).toInt()
 
         /** Catch-up period (deferred while the phone sleeps; that is fine). */
         const val CATCH_UP_MS = 6L * 60 * 60 * 1000

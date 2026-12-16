@@ -137,6 +137,11 @@ pub fn plan_json(ctx: &Ctx, rule: &SortRule, trash: Option<&Path>) -> Result<Val
 /// catch-up scan relies on that); the run id comes from the journal's
 /// allocator (R19-5).  A Delete rule goes to `trash/<run id>/`.
 pub fn run(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> Result<u64, FsError> {
+    run_with_id(ctx, rule, journal, trash).map(|(job, _)| job)
+}
+
+/// [`run`], also returning the run id (0 with job 0).
+fn run_with_id(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> Result<(u64, u64), FsError> {
     let errors = validate(rule);
     if let Some(first) = errors.first() {
         return Err(FsError::invalid_name(first));
@@ -154,9 +159,118 @@ pub fn run(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> 
         .filter(|i| !matches!(i.conflict, ConflictOutcome::Skip(_)))
         .count();
     if acts == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
-    fs_sort::execute(&ctx.engine, rule, &p, journal, run_id)
+    Ok((fs_sort::execute(&ctx.engine, rule, &p, journal, run_id)?, run_id))
+}
+
+/// A run started in the background (`trigger`: 1 catch-up, 2 schedule):
+/// as [`run`], and its result is reported through [`events_wait`] once the
+/// job ends.
+pub fn run_reported(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>, trigger: i32) -> Result<u64, FsError> {
+    let (job, run_id) = run_with_id(ctx, rule, journal, trash)?;
+    if job > 0 {
+        let what = match trigger {
+            2 => "schedule",
+            _ => "catch-up",
+        };
+        report_when_done(ctx.engine.clone(), job, run_id, rule.id, journal.to_path_buf(), what);
+    }
+    Ok(job)
+}
+
+// ---------------------------------------------------------------------------
+// Finished background runs, for the per-run notification.
+
+/// Most finished runs kept until the app reads them (the oldest go first).
+const EVENTS_KEPT: usize = 64;
+
+struct Events {
+    queue: std::collections::VecDeque<Value>,
+    /// Bumped by [`events_interrupt`]: every waiter returns.
+    generation: u64,
+}
+
+fn events() -> &'static (Mutex<Events>, std::sync::Condvar) {
+    static E: OnceLock<(Mutex<Events>, std::sync::Condvar)> = OnceLock::new();
+    E.get_or_init(|| {
+        (Mutex::new(Events { queue: std::collections::VecDeque::new(), generation: 0 }), std::sync::Condvar::new())
+    })
+}
+
+fn push_event(v: Value) {
+    let (m, cv) = events();
+    let mut e = m.lock().unwrap_or_else(|e| e.into_inner());
+    while e.queue.len() >= EVENTS_KEPT {
+        e.queue.pop_front();
+    }
+    e.queue.push_back(v);
+    cv.notify_all();
+}
+
+/// Waits for the job of a background run to end (a check every 300 ms while
+/// it runs; the run's own thread, no wake-ups once it ended), then reports
+/// the run as the journal has it: `{rule_id, rule_name, run_id, job, op,
+/// done, failed, skipped, replaced, trigger}`.  A run that did nothing is
+/// not reported.
+pub fn report_when_done(engine: fs_jobs::JobEngine, job: u64, run_id: u64, rule_id: u64, journal: PathBuf, trigger: &str) {
+    let trigger = trigger.to_string();
+    let _ = std::thread::Builder::new().name("blazer-sort-report".into()).spawn(move || {
+        use fs_types::wire::{STATE_CANCELLED, STATE_DONE, STATE_FAILED};
+        loop {
+            match engine.state(job) {
+                Some(STATE_DONE | STATE_FAILED | STATE_CANCELLED) | None => break,
+                _ => std::thread::sleep(Duration::from_millis(300)),
+            }
+        }
+        let Ok(runs) = fs_sort::journal_runs(&journal) else { return };
+        let Some(r) = runs.into_iter().find(|r| r.run_id == run_id) else { return };
+        if r.done == 0 && r.failed == 0 {
+            return;
+        }
+        push_event(json!({
+            "rule_id": rule_id,
+            "rule_name": r.rule_name,
+            "run_id": run_id,
+            "job": job,
+            "op": r.op,
+            "done": r.done,
+            "failed": r.failed,
+            "skipped": r.skipped,
+            "replaced": r.replaced,
+            "trigger": trigger,
+        }));
+    });
+}
+
+/// The background runs finished since the last call (JSON array, oldest
+/// first).  Blocks until there is one, `timeout_ms` passes (0 = no limit)
+/// or [`events_interrupt`] is called; then `[]`.
+pub fn events_wait(timeout_ms: u64) -> Value {
+    let (m, cv) = events();
+    let mut e = m.lock().unwrap_or_else(|e| e.into_inner());
+    let gen = e.generation;
+    let deadline = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
+    while e.queue.is_empty() && e.generation == gen {
+        match deadline {
+            None => e = cv.wait(e).unwrap_or_else(|e| e.into_inner()),
+            Some(d) => {
+                let left = d.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                e = cv.wait_timeout(e, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+    }
+    Value::Array(e.queue.drain(..).collect())
+}
+
+/// Wakes every [`events_wait`] (the service is stopping).
+pub fn events_interrupt() {
+    let (m, cv) = events();
+    m.lock().unwrap_or_else(|e| e.into_inner()).generation += 1;
+    cv.notify_all();
 }
 
 // ---------------------------------------------------------------------------
@@ -358,7 +472,12 @@ pub fn watch_start(ctx: &Ctx, rule: SortRule, journal: &Path, trash: Option<&Pat
     if rule.triggers.on_arrival.is_none() {
         rule.triggers.on_arrival = Some(fs_sort::ArrivalCfg { quiet_ms: 2000, settle_checks: 2 });
     }
-    let w = fs_sort::watch_rule_trashes(ctx.engine.clone(), rule, journal.to_path_buf(), trash)?;
+    let (engine, rule_id, j) = (ctx.engine.clone(), rule.id, journal.to_path_buf());
+    let on_run: fs_sort::OnRun = std::sync::Arc::new(move |job, run_id| {
+        report_when_done(engine.clone(), job, run_id, rule_id, j.clone(), "arrival");
+    });
+    let opts = fs_sort::WatchOpts { on_run: Some(on_run), ..Default::default() };
+    let w = fs_sort::watch_rule_with(ctx.engine.clone(), rule, journal.to_path_buf(), trash, opts)?;
     let id = NEXT_WATCH.fetch_add(1, Ordering::SeqCst);
     watchers().lock().unwrap_or_else(|e| e.into_inner()).insert(id, w);
     Ok(id)
@@ -433,6 +552,43 @@ mod tests {
             trash_roots: None,
             made: Instant::now() - Duration::from_millis(age_ms),
         }
+    }
+
+    /// A finished background run is reported once with what the journal
+    /// says it did; a waiter is woken by an interrupt.
+    #[test]
+    fn a_finished_run_is_reported_as_an_event() {
+        let t = std::env::temp_dir().join(format!("blazer-sort-ev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("in")).unwrap();
+        std::fs::write(t.join("in/a.pdf"), b"a").unwrap();
+        std::fs::write(t.join("in/b.pdf"), b"b").unwrap();
+        let rule = parse_rule(
+            format!(
+                r#"{{"id":42,"name":"PDFs","sources":[{{"path":"{0}/in"}}],"action":{{"Move":{{"dest":{{"root":"{0}/out"}}}}}}}}"#,
+                t.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let journal = t.join("j.jsonl");
+        let engine = fs_jobs::JobEngine::new(std::sync::Arc::new(fs_sort::local_registry()), 1);
+        let backend = fs_local::LocalBackend::new();
+        let token = CancelToken::new();
+        let listing = fs_sort::list_rule_files(&backend, &rule, SystemTime::now(), &OpCtx::new(&token)).unwrap();
+        let p = fs_sort::plan(&rule, &listing, &DiskDestView, SystemTime::now()).unwrap();
+        let job = fs_sort::execute(&engine, &rule, &p, &journal, 77).unwrap();
+        report_when_done(engine.clone(), job, 77, 42, journal.clone(), "arrival");
+        let ev = events_wait(10_000);
+        let ev = ev.as_array().unwrap();
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!((ev[0]["rule_id"].as_u64(), ev[0]["done"].as_u64(), ev[0]["op"].as_str()), (Some(42), Some(2), Some("move")));
+        assert_eq!(ev[0]["rule_name"], "PDFs");
+        let waiter = std::thread::spawn(|| events_wait(0));
+        std::thread::sleep(Duration::from_millis(100));
+        events_interrupt();
+        assert_eq!(waiter.join().unwrap(), json!([]));
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     /// Kept previews are capped by count AND by their items in all, oldest

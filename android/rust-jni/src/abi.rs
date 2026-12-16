@@ -1848,6 +1848,61 @@ pub extern "C" fn blazer_sort_overlaps(rule: *const u8, rule_len: usize, others:
     })
 }
 
+/// A background run (`trigger` 1 catch-up, 2 schedule): as
+/// [`blazer_sort_run`], and its result is reported through
+/// [`blazer_sort_events_wait`] once the job ends.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn blazer_sort_run_background(
+    ctx: *mut Ctx,
+    rule: *const u8,
+    rule_len: usize,
+    journal: *const u8,
+    journal_len: usize,
+    trash: *const u8,
+    trash_len: usize,
+    trigger: i32,
+) -> i64 {
+    guarded!(-(FsErrorKind::Internal.code() as i64), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            set_last_error(FsErrorKind::NotFound.code(), "context is closed");
+            return -(FsErrorKind::NotFound.code() as i64);
+        };
+        let result = crate::sorter::parse_rule(bytes_in(rule, rule_len)).and_then(|r| {
+            let journal = path_of(bytes_in(journal, journal_len))?;
+            let trash = opt_path_of(bytes_in(trash, trash_len))?;
+            crate::sorter::run_reported(&ctx, &r, &journal, trash.as_deref(), trigger)
+        });
+        match result {
+            Ok(job) => job as i64,
+            Err(e) => {
+                set_fs_error(&e);
+                -(e.kind.code() as i64)
+            }
+        }
+    })
+}
+
+/// Background runs finished since the last call: JSON array; blocks until
+/// one finishes, `timeout_ms` passes (0 = no limit) or an interrupt.
+#[no_mangle]
+pub extern "C" fn blazer_sort_events_wait(timeout_ms: i64) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        json_blob(Ok(crate::sorter::events_wait(timeout_ms.max(0) as u64)))
+    })
+}
+
+/// Wakes every waiting [`blazer_sort_events_wait`].
+#[no_mangle]
+pub extern "C" fn blazer_sort_events_interrupt() -> i32 {
+    guarded!(-FsErrorKind::Internal.code(), {
+        crate::sorter::events_interrupt();
+        0
+    })
+}
+
 /// The running arrival watchers: JSON `[{id, folders, partial, ready}]`.
 #[no_mangle]
 pub extern "C" fn blazer_sort_watch_status() -> *mut Blob {

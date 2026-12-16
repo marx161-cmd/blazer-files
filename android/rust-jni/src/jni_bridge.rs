@@ -1192,3 +1192,48 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortOverlaps(
         to_jbytes(&env, blazer_sort_overlaps(rule.as_ptr(), rule.len(), others.as_ptr(), others.len()))
     })
 }
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortRunBackground(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    ctx: jlong,
+    rule: jbyteArray,
+    journal: jbyteArray,
+    trash: jbyteArray,
+    trigger: jint,
+) -> jlong {
+    jguard(-22, || {
+        let (Some(rule), Some(journal)) = (read_byte_array(&env, rule), read_byte_array(&env, journal)) else {
+            return glue_error(-22, "could not read the rule or the journal path");
+        };
+        let trash = read_byte_array(&env, trash).unwrap_or_default();
+        blazer_sort_run_background(
+            ctx as *mut Ctx,
+            rule.as_ptr(),
+            rule.len(),
+            journal.as_ptr(),
+            journal.len(),
+            trash.as_ptr(),
+            trash.len(),
+            trigger,
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortEventsWait(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    timeout_ms: jlong,
+) -> jbyteArray {
+    jguard(std::ptr::null_mut(), || to_jbytes(&env, blazer_sort_events_wait(timeout_ms)))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortEventsInterrupt(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+) -> jint {
+    jguard(-22, || blazer_sort_events_interrupt())
+}

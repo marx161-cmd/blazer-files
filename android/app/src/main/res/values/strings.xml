@@ -317,6 +317,17 @@
     <string name="sorter_overlap_fed_by">Ping-pong: this rule sorts again what “%1$s” puts down</string>
     <string name="sorter_save_anyway">Save anyway</string>
     <string name="sorter_back_to_editor">Back to the editor</string>
+    <string name="sorter_run_channel">Sorter runs</string>
+    <plurals name="sorter_run_files">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
+    <string name="sorter_run_moved">%1$s: moved %2$s</string>
+    <string name="sorter_run_copied">%1$s: copied %2$s</string>
+    <string name="sorter_run_trashed">%1$s: moved %2$s to the trash</string>
+    <string name="sorter_run_deleted">%1$s: deleted %2$s</string>
+    <string name="sorter_run_failed">%1$d failed</string>
+    <string name="sorter_run_open_history">Tap for History (Undo)</string>
     <string name="chooser_use_folder">Use this folder</string>
     <string name="chooser_unreadable">(cannot read this folder)</string>
     <!-- Round 3: favourites -->

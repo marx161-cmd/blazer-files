@@ -3008,16 +3008,22 @@ pub fn watch_rule_trashes(
     watch_rule_with(engine, rule, journal, trashes, WatchOpts::default())
 }
 
+/// Called with `(job id, run id)` each time an arrival watcher starts a run.
+pub type OnRun = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
 /// Knobs of an arrival watcher beyond the rule itself.
 #[derive(Clone)]
 pub struct WatchOpts {
     /// Most folders watched ([`WATCH_LIMIT`]).
     pub limit: usize,
+    /// Told about every run the watcher starts (the app's per-run
+    /// notification waits for the job and reads the run from the journal).
+    pub on_run: Option<OnRun>,
 }
 
 impl Default for WatchOpts {
     fn default() -> Self {
-        WatchOpts { limit: WATCH_LIMIT }
+        WatchOpts { limit: WATCH_LIMIT, on_run: None }
     }
 }
 
@@ -3165,6 +3171,9 @@ pub fn watch_rule_with(
                     return None;
                 }
                 let job = execute(&engine, &rule, &p, &journal, run_id).ok()?;
+                if let Some(hook) = &opts.on_run {
+                    hook(job, run_id);
+                }
                 for f in &listing {
                     last.insert(
                         f.path.clone(),

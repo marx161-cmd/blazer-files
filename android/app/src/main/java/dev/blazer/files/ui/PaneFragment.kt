@@ -18,6 +18,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.core.view.GestureDetectorCompat
 import androidx.fragment.app.Fragment
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import dev.blazer.files.Core
@@ -28,6 +29,7 @@ import dev.blazer.files.host.HostSource
 import dev.blazer.files.logic.ArchiveFormats
 import dev.blazer.files.logic.BackRules
 import dev.blazer.files.logic.FolderSorts
+import dev.blazer.files.logic.GridRules
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.JobSources
@@ -164,6 +166,25 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private lateinit var emptyView: TextView
     private lateinit var progressView: View
     private lateinit var adapter: TreeAdapter
+
+    /** Round 5: the grid look of this pane ([GridAdapter]); [adapter] stays the tree's. */
+    private lateinit var grid: GridAdapter
+
+    /**
+     * This pane shows one folder as tiles: ONE switch per pane (strip button),
+     * persisted per pane index, never remembered per folder (owner decision).
+     */
+    private var gridMode = false
+
+    /** The grid shows the root rows as tiles (above every root's own folder). */
+    private var gridTop = false
+
+    /** The folder the grid showed last (null = root tiles): a new one starts at its top. */
+    private var gridShown: PathBytes? = null
+    private var gridShownSet = false
+
+    /** The adapter on screen: the switch point between list and grid. */
+    private val shown: PaneRows get() = if (gridMode) grid else adapter
 
     /**
      * The place whose tree this pane is currently inside.  Set when a network
@@ -320,6 +341,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             currentDir = it
             pendingStart = null
         }
+        gridTop = savedInstanceState?.getBoolean(KEY_GRID_TOP) ?: false
     }
 
     override fun onCreateView(
@@ -364,9 +386,17 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 NativeBridge.nativeImmichThumb(Core.ctx, location, large)?.takeIf { it.isNotEmpty() }
             }
         }
-        list.layoutManager = LinearLayoutManager(requireContext())
-        list.adapter = adapter
+        grid = GridAdapter(prefs, this)
+        grid.rowEnabled = adapter.rowEnabled
+        grid.thumbFile = adapter.thumbFile
+        grid.remoteThumb = adapter.remoteThumb
+        gridMode = prefs.isGrid(gridKey())
+        applyLayout()
         list.setHasFixedSize(false)
+        // Columns follow the pane width (rotation, single <-> dual pane).
+        list.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or, _ ->
+            if (r - l != or - ol) list.post { fitGrid() }
+        }
         holo.attach(dev.blazer.files.ui.holo.HoloMode.ofPref(prefs.holoMode), list)
         view.findViewById<FastScrollBar>(R.id.fast_scroll).attach(list)
         NetSession.addListener(this)
@@ -518,6 +548,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // Bytes, not the lossy display string (review F5): a pane inside `d\xff`
         // must come back inside `d\xff`, not in the U+FFFD look-alike.
         outState.putByteArray(KEY_CURRENT_BYTES, PaneState.saveCurrent(currentKind(), currentDir))
+        outState.putBoolean(KEY_GRID_TOP, gridTop)
         super.onSaveInstanceState(outState)
     }
 
@@ -768,6 +799,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         expanded.add(key)
         openRoots.add(root.id)
         currentDir = key
+        gridTop = false
         selection.clear()
         ensureDir(key, force = true)
         syncWatch(key)
@@ -813,6 +845,25 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             val root = searchRoot ?: currentDir
             out.add(Row.ofRoot(RootItem(getString(R.string.search_results, searchRows.size), root.display)))
             for (hit in searchRows) out.add(Row.ofHit(hit, 1))
+        } else if (gridMode) {
+            // Grid: ONE folder as tiles (or the root rows as tiles on top).
+            if (gridTop) {
+                val favourites = favouriteList()
+                out.add(Row.ofRoot(favouritesHeader(favourites.size)))
+                if (favouritesOpen) for (fav in favourites) out.add(Row.ofRoot(favouriteRow(fav), 1))
+                for (root in sources) out.add(Row.ofRoot(root))
+            } else {
+                val res = TreeBuilder.build(
+                    currentDir,
+                    emptySet(),
+                    TreeBuilder.MAX_ROWS,
+                    modelOf = { dirs[it]?.model },
+                    filter = pickFilter,
+                    containers = null,
+                )
+                out.addAll(res.rows)
+                truncated = res.truncated
+            }
         } else {
             // Favourites first, above Internal storage (both panes, the prefs).
             val favourites = favouriteList()
@@ -839,15 +890,20 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // current visible order.  Lookups are hashed, O(selected) (F12).
         if (selection.size > 0) {
             val visible = HashMap<PathBytes, Set<BytesKey>>(dirs.size * 2)
+            val gridOnly = gridMode && !searchActive
             for (node in dirs.values) {
-                if (!expanded.contains(node.path) && node.path != currentDir) continue
+                // The grid shows only the current folder (nothing on the root tiles).
+                val onScreen = if (gridOnly) !gridTop && node.path == currentDir
+                else expanded.contains(node.path) || node.path == currentDir
+                if (!onScreen) continue
                 node.visible?.let { visible[node.path] = it }
             }
             selection.retainVisible(visible)
         }
         partialListing = truncated || (dirs[currentDir]?.model?.isPartial == true)
-        adapter.highlight = revealed?.takeIf { it.parent == currentDir }
-        adapter.submit(
+        shown.highlight = revealed?.takeIf { it.parent == currentDir }
+        grid.searchMode = searchActive
+        shown.submit(
             out,
             selection,
             currentDir,
@@ -861,6 +917,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         progressView.visibility = if (current?.loading == true) View.VISIBLE else View.GONE
         if (::pathText.isInitialized) renderPath()
         renderSelectionCount()
+        if (gridMode && !searchActive) {
+            // Another folder in the grid starts at its top (the first build
+            // after a restore keeps the restored scroll position).  Before the
+            // reveal / pending scroll below, which then win.
+            val key = if (gridTop) null else currentDir
+            if (gridShownSet && key != gridShown) list.scrollToPosition(0)
+            gridShown = key
+            gridShownSet = true
+        }
         // A revealed file: scroll to it once its folder's rows exist.
         pendingReveal?.let { target ->
             val idx = rows.indexOfFirst { !it.isRootRow && !it.isSearchRow && it.pathBytes == target }
@@ -874,7 +939,20 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         // Scroll once the target's row exists (see `pendingScroll`).
         pendingScroll?.let { target ->
-            if (Row.indexOfPath(rows, target, dirOnly = true) >= 0) {
+            if (gridMode && !searchActive) {
+                // Grid: the target is a tile of the shown folder (the folder
+                // just left on the way up); the folder itself is not a tile.
+                val node = dirs[currentDir]
+                val idx = if (target == currentDir || gridTop) -1 else Row.indexOfPath(rows, target, dirOnly = false)
+                when {
+                    target == currentDir || gridTop -> pendingScroll = null
+                    idx >= 0 -> {
+                        pendingScroll = null
+                        (list.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(idx, list.height / 3)
+                    }
+                    node?.error != null || (node?.model != null && !node.loading) -> pendingScroll = null
+                }
+            } else if (Row.indexOfPath(rows, target, dirOnly = true) >= 0) {
                 pendingScroll = null
                 scrollToPath(target)
             } else if (dirs[target]?.error != null) {
@@ -1077,6 +1155,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     fun startAt(path: PathBytes, kind: Int = -1, place: Place? = null) {
         // Canonicalise the bytes, not the display string (non-UTF-8 names).
         val clean = PathRules.canonicalizeBytes(path.bytes)?.let { PathBytes.of(it) } ?: return
+        gridTop = false
         if (ready()) {
             if (kind >= 0) {
                 // Same bookkeeping as tapping the matching root row: the subtree
@@ -1100,7 +1179,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (this::currentDir.isInitialized) currentDir = clean
     }
 
-    fun goTo(target: PathBytes) {
+    /** [focus]: a tile the grid scrolls to once it is listed (the folder just left). */
+    fun goTo(target: PathBytes, focus: PathBytes? = null) {
         // Canonicalise the bytes, not the display string: a non-UTF-8 name must
         // survive navigation unchanged.
         val clean = PathRules.canonicalizeBytes(target.bytes)?.let { PathBytes.of(it) } ?: return
@@ -1113,6 +1193,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         cancelSearch()
         selection.clear()
         currentDir = clean
+        gridTop = false
         var p: PathBytes? = clean
         var guard = 0
         while (p != null && guard++ < 64) {
@@ -1124,7 +1205,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // only the target and render the root rows empty.
         listChainTo(clean)
         markRootOpenFor(clean)
-        pendingScroll = clean
+        pendingScroll = focus ?: clean
         ensureDir(clean, force = true)
         renderPath()
         host.onPaneTouched(paneIndex)
@@ -1151,6 +1232,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             onFavouriteClick(row.root)
             return
         }
+        if (gridMode && gridTap(row)) return
         if (row.isRootRow) {
             val root = row.root!!
             val key = root.pathBytes
@@ -1200,6 +1282,46 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         } else {
             fileTap(row, onIcon = false)
         }
+    }
+
+    /**
+     * Round 5: a tile tap that navigates — a root tile, a folder or an open
+     * archive is entered (never collapsed); false = the list's own handling.
+     */
+    private fun gridTap(row: Row): Boolean {
+        if (row.isRootRow) {
+            openRoot(row.root!!)
+            return true
+        }
+        if (row.isSearchRow) {
+            if (!row.isDir()) return false
+            goTo(row.pathBytes)
+            noteVisit()
+            return true
+        }
+        if (row.isDir()) {
+            gridEnter(row.pathBytes)
+            return true
+        }
+        if (isContainer(row)) {
+            if (archives.containsKey(row.pathBytes)) gridEnter(row.pathBytes) else toggleArchive(row)
+            return true
+        }
+        return false
+    }
+
+    /** The grid enters [key]: it becomes the current folder (the list's expand, without the toggle). */
+    private fun gridEnter(key: PathBytes) {
+        selection.clear()
+        currentDir = key
+        gridTop = false
+        expanded.add(key)
+        ensureDir(key, force = false)
+        syncWatch(key)
+        rebuildRows()
+        renderPath()
+        pickHandler?.onFolderChanged(key)
+        noteVisit()
     }
 
     override fun onIconClick(row: Row) {
@@ -1475,7 +1597,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 }
                 tickAnchor = PathKey(row.parentPath, row.rawName)
                 renderSelectionCount()
-                adapter.setChecked(selection)
+                shown.setChecked(selection)
                 pickHandler?.onSelectionChanged()
             }
             RangeSelect.Result.OtherFolder -> toast(getString(R.string.range_other_folder))
@@ -1526,7 +1648,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                         val gone = items.removeAt(position)
                         if (selection.contains(gone)) selection.toggle(gone)
                         renderSelectionCount()
-                        adapter.setChecked(selection)
+                        shown.setChecked(selection)
                         pickHandler?.onSelectionChanged()
                         if (items.isEmpty()) dialog.dismiss() else {
                             notifyDataSetChanged()
@@ -1564,7 +1686,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         )
         if (selection.contains(row.parentPath, row.rawName)) tickAnchor = PathKey(row.parentPath, row.rawName)
         renderSelectionCount()
-        adapter.setChecked(selection)
+        shown.setChecked(selection)
         pickHandler?.onSelectionChanged()
     }
 
@@ -1690,7 +1812,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             )
         )
         renderSelectionCount()
-        adapter.setChecked(selection)
+        shown.setChecked(selection)
         pickHandler?.onSelectionChanged()
     }
 
@@ -1897,6 +2019,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         expanded.add(key)
         selection.clear()
         currentDir = clean
+        gridTop = false
         for (dir in chain) {
             expanded.add(dir)
             if (dir != clean) ensureDir(dir, force = false)
@@ -2256,7 +2379,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     private fun onFolderCounted(path: PathBytes) {
-        if (destroyed || !ready()) return
+        if (destroyed || !ready() || gridMode) return
         val lm = list.layoutManager as? LinearLayoutManager ?: return
         val first = lm.findFirstVisibleItemPosition()
         val last = lm.findLastVisibleItemPosition()
@@ -2450,7 +2573,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         selection.selectAllIn(currentDir, rows, dirs[currentDir]?.visible, currentKind(), bulkRowAllowed())
         renderSelectionCount()
-        adapter.setChecked(selection)
+        shown.setChecked(selection)
         pickHandler?.onSelectionChanged()
     }
 
@@ -2469,7 +2592,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             bulkRowAllowed(),
         )
         renderSelectionCount()
-        adapter.setChecked(selection)
+        shown.setChecked(selection)
         pickHandler?.onSelectionChanged()
         return n
     }
@@ -2482,24 +2605,27 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         selection.invertIn(currentDir, rows, dirs[currentDir]?.visible, currentKind(), bulkRowAllowed())
         renderSelectionCount()
-        adapter.setChecked(selection)
+        shown.setChecked(selection)
         pickHandler?.onSelectionChanged()
     }
 
     fun clearSelection() {
         selection.clear()
         renderSelectionCount()
-        adapter.setChecked(selection)
+        shown.setChecked(selection)
         pickHandler?.onSelectionChanged()
     }
 
     fun up(): Boolean {
+        // Nothing is above the grid's root tiles.
+        if (gridMode && gridTop) return false
         val atRoot = sources.any { it.pathBytes == currentDir }
         if (atRoot && currentKind() != Core.KIND_NET) {
             openRootRowAt(currentDir)?.let { openRoots.remove(it.id) }
             expanded.remove(currentDir)
             stopWatch(currentDir)
             selection.clear()
+            if (gridMode) gridTop = true
             rebuildRows()
             renderPath()
             return true
@@ -2507,7 +2633,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // On a network place "Up" keeps going above the start folder; the
         // desktop's `/` is not the phone's `/`.
         val parent = currentDir.parent ?: return false
-        goTo(parent)
+        // The grid keeps the folder just left in view.
+        goTo(parent, focus = if (gridMode) currentDir else null)
         noteVisit()
         return true
     }
@@ -2520,6 +2647,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      */
     fun handleBack(): Boolean {
         if (!ready()) return false
+        if (gridMode && GridRules.backLeavesAtTop(gridTop, isSearching(), !selection.isEmpty)) return false
         val atRoot = sources.any { it.pathBytes == currentDir } && !archives.containsKey(currentDir)
         val step = BackRules.next(
             destinationOpen = false,
@@ -2536,6 +2664,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 openRootRowAt(currentDir)?.let { openRoots.remove(it.id) }
                 expanded.removeAll { it.startsWith(currentDir) }
                 stopWatch(currentDir)
+                if (gridMode) gridTop = true
                 rebuildRows()
                 renderPath()
                 scrollToPath(currentDir)
@@ -2819,7 +2948,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         selection.clear()
         for (p in paths) selection.add(p)
         renderSelectionCount()
-        adapter.setChecked(selection)
+        shown.setChecked(selection)
     }
 
     fun describeSelection(): String {
@@ -2851,6 +2980,86 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         rebuildRows()
     }
 
+    // ------------------------------------------------------------------
+    // round 5: grid view
+
+    private fun gridKey(): String = GridRules.modeKey(!isBrowserPane, paneIndex)
+
+    fun isGridMode(): Boolean = gridMode
+
+    /**
+     * The strip's Grid/List button.  List -> Grid shows the current folder as
+     * tiles (the root tiles when no root row is open); Grid -> List shows the
+     * tree with the current folder expanded and scrolled to.  Ticks stay.
+     */
+    fun setGridMode(on: Boolean) {
+        if (!ready() || on == gridMode) return
+        prefs.setGrid(gridKey(), on)
+        gridMode = on
+        if (on) {
+            gridTop = !isSearching() && GridRules.startsAtTop(openRoots.size)
+        } else if (!gridTop && !isSearching()) {
+            revealInTree()
+        }
+        gridShownSet = false
+        applyLayout()
+        rebuildRows()
+    }
+
+    /**
+     * The tree path to the current folder, as [goTo] opens it (every ancestor
+     * expanded, the chain listed, the row scrolled to) but keeping the ticks.
+     */
+    private fun revealInTree() {
+        var p: PathBytes? = currentDir
+        var guard = 0
+        while (p != null && guard++ < 64) {
+            expanded.add(p)
+            p = p.parent
+        }
+        listChainTo(currentDir)
+        markRootOpenFor(currentDir)
+        syncWatch(currentDir)
+        pendingScroll = currentDir
+    }
+
+    /** Puts the layout manager and adapter of the current mode on the list. */
+    private fun applyLayout() {
+        if (gridMode) {
+            val width = list.width - list.paddingLeft - list.paddingRight
+            val span = GridRules.spanCount(width, resources.displayMetrics.density, prefs.gridTileSize)
+            grid.tilePx = GridRules.tilePx(width, span)
+            val lm = GridLayoutManager(requireContext(), span)
+            lm.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                override fun getSpanSize(position: Int): Int = if (grid.isHeader(position)) lm.spanCount else 1
+            }
+            list.layoutManager = lm
+            list.adapter = grid
+        } else {
+            list.layoutManager = LinearLayoutManager(requireContext())
+            list.adapter = adapter
+        }
+    }
+
+    /** Columns and tile edge for the list's current width and the tile size setting. */
+    private fun fitGrid() {
+        if (!ready() || !gridMode) return
+        val lm = list.layoutManager as? GridLayoutManager ?: return
+        val width = list.width - list.paddingLeft - list.paddingRight
+        if (width <= 0) return
+        val span = GridRules.spanCount(width, resources.displayMetrics.density, prefs.gridTileSize)
+        val px = GridRules.tilePx(width, span)
+        if (span == lm.spanCount && px == grid.tilePx) return
+        lm.spanCount = span
+        grid.tilePx = px
+        grid.notifyDataSetChanged()
+    }
+
+    /** ⋮ -> Display changed the tile size (one global setting). */
+    fun gridSizeChanged() {
+        fitGrid()
+    }
+
     /** The holo setting changed: apply it without recreating the activity. */
     fun setHoloMode(mode: dev.blazer.files.ui.holo.HoloMode) {
         if (isAdded && !destroyed && ::holo.isInitialized) holo.setMode(mode)
@@ -2865,6 +3074,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         private const val KEY_CURRENT = "current"
         private const val KEY_CURRENT_BYTES = "current_bytes"
         private const val KEY_INDEX = "pane_index"
+        private const val KEY_GRID_TOP = "grid_top"
         private const val KEY_PICKER = "pane_picker"
         private const val POLL_MS = 500L
         private const val DEBOUNCE_MS = 250L

@@ -27,6 +27,13 @@
             <TextView style="@style/StripLabel" android:text="@string/action_sort" />
         </LinearLayout>
 
+        <!-- Round 5: Grid/List of the active pane; icon + label set in code
+             (PaneActivity.renderViewButton: the mode it switches TO). -->
+        <LinearLayout android:id="@+id/strip_view" style="@style/StripItem">
+            <ImageView android:id="@+id/strip_view_icon" style="@style/StripIcon" android:src="@drawable/ic_daemon_grid" />
+            <TextView android:id="@+id/strip_view_label" style="@style/StripLabel" android:text="@string/action_view_grid" />
+        </LinearLayout>
+
         <LinearLayout android:id="@+id/strip_refresh" style="@style/StripItem">
             <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_refresh" />
             <TextView style="@style/StripLabel" android:text="@string/action_refresh" />

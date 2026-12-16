@@ -412,7 +412,26 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             findViewById<View>(R.id.strip_select_all).setOnLongClickListener { showSelectionActions(); true }
         }
         findViewById<View>(R.id.strip_switch).setOnClickListener { onPaneSwiped() }
+        // Round 5: Grid/List for the active pane (its own mode, kept until pressed again).
+        findViewById<View>(R.id.strip_view).setOnClickListener {
+            val pane = activeFragment()
+            pane.setGridMode(!pane.isGridMode())
+            renderViewButton()
+        }
+        renderViewButton()
         updatePasteVisibility()
+    }
+
+    /**
+     * The Grid/List strip button names the mode it switches the active pane
+     * TO.  Read from the prefs, so it is right before the pane's view exists.
+     */
+    private fun renderViewButton() {
+        val grid = prefs.isGrid(dev.blazer.files.logic.GridRules.modeKey(isPicker(), activePane))
+        findViewById<android.widget.ImageView>(R.id.strip_view_icon)
+            .setImageResource(if (grid) R.drawable.ic_daemon_list else R.drawable.ic_daemon_grid)
+        findViewById<android.widget.TextView>(R.id.strip_view_label)
+            .setText(if (grid) R.string.action_view_list else R.string.action_view_grid)
     }
 
     // ------------------------------------------------------------------
@@ -423,6 +442,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             activePane = index
             if (!panes.dual) panes.showPane(index, true)
             renderDestinationBar()
+            renderViewButton()
         }
         if (destinationMode) {
             destinationText.text = getString(
@@ -436,6 +456,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         activePane = 1 - activePane
         panes.showPane(activePane, !panes.dual)
         renderDestinationBar()
+        renderViewButton()
     }
 
     /**
@@ -1946,6 +1967,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     }
 
     private fun showDisplayDialog() {
+        val sizeLabels = arrayOf(
+            getString(R.string.settings_small),
+            getString(R.string.settings_medium),
+            getString(R.string.settings_large),
+        )
         val items = arrayOf(
             getString(R.string.settings_row_height),
             getString(R.string.settings_text_size),
@@ -1953,6 +1979,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 R.string.settings_folder_counts,
                 getString(if (prefs.folderCounts) R.string.settings_on else R.string.settings_off),
             ),
+            getString(R.string.settings_grid_size, sizeLabels[prefs.gridTileSize]),
         )
         AlertDialog.Builder(this)
             .setTitle(R.string.settings_title)
@@ -1960,11 +1987,22 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 when (which) {
                     0 -> showScaleDialog(true)
                     1 -> showScaleDialog(false)
-                    else -> {
+                    2 -> {
                         prefs.folderCounts = !prefs.folderCounts
                         paneA.folderCountsChanged()
                         paneB.folderCountsChanged()
                     }
+                    // Round 5: grid tile size, one global setting for every pane.
+                    else -> AlertDialog.Builder(this)
+                        .setTitle(R.string.settings_grid_size_title)
+                        .setSingleChoiceItems(sizeLabels, prefs.gridTileSize) { dialog, size ->
+                            prefs.gridTileSize = size
+                            paneA.gridSizeChanged()
+                            paneB.gridSizeChanged()
+                            dialog.dismiss()
+                        }
+                        .setNegativeButton(R.string.action_cancel, null)
+                        .show()
                 }
             }
             .show()

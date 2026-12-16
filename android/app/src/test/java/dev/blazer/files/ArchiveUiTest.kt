@@ -38,6 +38,18 @@ class ArchiveUiTest {
     }
 
     @Test
+    fun apkLikeFilesOpenOnlyThroughOpenAsArchive() {
+        for (n in listOf("app.apk", "B.APKS", "game.xapk", "lib.jar")) {
+            assertTrue(n, ArchiveFormats.opensAsZip(n))
+            // A plain tap must open (install) them, not browse them.
+            assertFalse(n, ArchiveFormats.isArchive(n))
+        }
+        for (n in listOf("apk", ".apk", "a.zip", "a.apk.txt", "jar")) {
+            assertFalse(n, ArchiveFormats.opensAsZip(n))
+        }
+    }
+
+    @Test
     fun extractFolderDropsTheWholeSuffix() {
         assertEquals("trip", ArchiveFormats.extractFolderName("trip.tar.gz"))
         assertEquals("Trip", ArchiveFormats.extractFolderName("Trip.ZIP"))

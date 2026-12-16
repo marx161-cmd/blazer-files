@@ -7,6 +7,8 @@
     <!-- A network place (SFTP/SMB) is read from this process: without this the
          DNS lookup of a place host fails (netd refuses a uid without it). -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Open on an .apk hands it to the package installer. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- The sorter's on-arrival watchers (ui/SorterService). -->

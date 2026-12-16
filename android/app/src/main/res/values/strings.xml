@@ -54,6 +54,7 @@
     <string name="action_open">Open</string>
     <string name="action_open_with">Open with…</string>
     <string name="action_share">Share</string>
+    <string name="archive_open_as">Open as archive</string>
     <string name="name_exists">This name already exists here</string>
     <string name="name_invalid">Not a valid name</string>
     <string name="open_no_app">No app can open this file</string>

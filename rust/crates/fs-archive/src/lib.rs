@@ -46,7 +46,10 @@ pub enum ArchiveFormat {
 
 fn format_of(name: &[u8]) -> Option<ArchiveFormat> {
     let lower: Vec<u8> = name.iter().map(|b| b.to_ascii_lowercase()).collect();
-    if lower.ends_with(b".zip") {
+    // Android packages and Java archives are zip files: the app offers them
+    // only through an explicit "Open as archive" (a plain tap installs/opens).
+    const ZIP_LIKE: [&[u8]; 5] = [b".zip", b".apk", b".apks", b".xapk", b".jar"];
+    if ZIP_LIKE.iter().any(|s| lower.ends_with(s)) {
         Some(ArchiveFormat::Zip)
     } else if lower.ends_with(b".tar") {
         Some(ArchiveFormat::Tar)

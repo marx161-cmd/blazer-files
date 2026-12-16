@@ -84,6 +84,25 @@ fn zip_reads_listing_and_entries() {
 }
 
 #[test]
+fn apk_apks_xapk_jar_read_as_zip() {
+    let t = tempfile::tempdir().unwrap();
+    for name in ["app.apk", "Bundle.APKS", "game.xapk", "lib.jar"] {
+        let path = t.path().join(name);
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file("AndroidManifest.xml", o).unwrap();
+            w.write_all(b"manifest").unwrap();
+            w.finish().unwrap();
+        }
+        let (b, _local, token) = open(&path);
+        let cx = OpCtx::new(&token);
+        assert_eq!(names(&b, &cx), vec!["AndroidManifest.xml".to_string()], "{name}");
+        assert_eq!(read_all(&b, b"AndroidManifest.xml", &cx), b"manifest", "{name}");
+    }
+}
+
+#[test]
 fn zip_index_invalidates_on_change() {
     let t = tempfile::tempdir().unwrap();
     let path = t.path().join("inv.zip");

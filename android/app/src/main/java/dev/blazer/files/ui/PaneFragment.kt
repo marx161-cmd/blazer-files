@@ -1183,7 +1183,18 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      */
     override fun isContainer(row: Row): Boolean {
         if (pickHandler != null || row.isRootRow || row.isSearchRow || row.isDir()) return false
+        // An APK/JAR the owner opened as an archive stays a folder until closed.
+        if (archives.containsKey(row.pathBytes)) return true
         if (!ArchiveFormats.isArchive(row.name())) return false
+        val kind = kindOfSelection(row)
+        if (kind == Core.KIND_ARCHIVE || kind == Core.KIND_HOST) return false
+        return hostTreeOf(row.parentPath) < 0
+    }
+
+    /** An APK / APKS / XAPK / JAR that "Open as archive" can browse (same places as [isContainer]). */
+    private fun canOpenAsZip(row: Row): Boolean {
+        if (pickHandler != null || row.isRootRow || row.isSearchRow || row.isDir()) return false
+        if (!ArchiveFormats.opensAsZip(row.name())) return false
         val kind = kindOfSelection(row)
         if (kind == Core.KIND_ARCHIVE || kind == Core.KIND_HOST) return false
         return hostTreeOf(row.parentPath) < 0
@@ -1363,6 +1374,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (!inArchive) {
             actions.add(getString(R.string.action_move) to { selectOnly(row); host.onCopyRequested(this, true) })
             actions.add(getString(R.string.action_delete) to { selectOnly(row); host.onDeleteRequested(this) })
+            if (!isContainer(row) && canOpenAsZip(row)) {
+                actions.add(getString(R.string.archive_open_as) to { toggleArchive(row) })
+            }
             if (isContainer(row)) {
                 actions.add(getString(R.string.archive_extract_here) to {
                     host.onExtractRequested(this, entryOf(row), false)

@@ -34,6 +34,19 @@ object ArchiveFormats {
     /** True when [name] opens as a folder (its extension is a known archive). */
     fun isArchive(name: String): Boolean = suffixOf(name) != null
 
+    /**
+     * Zip files with their own meaning: Android packages (`.apk`, split
+     * `.apks`, `.xapk`) and Java archives.  A tap opens them (the installer);
+     * the row menu's "Open as archive" browses them through the zip reader
+     * (`fs-archive`'s `format_of` reads these suffixes as zip).
+     */
+    private val ZIP_LIKE = listOf(".apk", ".apks", ".xapk", ".jar")
+
+    fun opensAsZip(name: String): Boolean {
+        val lower = name.lowercase()
+        return ZIP_LIKE.any { lower.length > it.length && lower.endsWith(it) }
+    }
+
     fun isArchive(name: ByteArray): Boolean = isArchive(String(name, Charsets.UTF_8))
 
     /** The archive suffix of [name] as written (case kept), or null. */

@@ -1052,7 +1052,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 expanded.remove(key)
                 stopWatch(key)
                 selection.clear()
+                // The current folder leaves the closed tree with it, or the
+                // next Back would walk up inside it and open it again.
+                val moved = BackRules.currentAfterRootCollapse(currentDir, key, currentRootFor(currentDir))
+                if (moved != currentDir) {
+                    currentDir = moved
+                    pickHandler?.onFolderChanged(moved)
+                }
                 rebuildRows()
+                renderPath()
             } else {
                 openRoot(root)
             }
@@ -1964,11 +1972,12 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (archives.containsKey(leaving)) {
             closeArchive(leaving)
         } else {
-            for (p in expanded.filter { it.startsWith(leaving) }) stopWatch(p)
-            expanded.removeAll { it.startsWith(leaving) }
+            val keep = BackRules.expandedAfterUp(expanded, leaving)
+            for (p in expanded.filter { it !in keep }) stopWatch(p)
+            expanded.retainAll(keep)
         }
+        // Back never opens anything: the parent is not added to `expanded`.
         currentDir = parent
-        expanded.add(parent)
         ensureDir(parent, force = false)
         rebuildRows()
         renderPath()

@@ -54,4 +54,25 @@ object BackRules {
         hasParent -> Step.UP
         else -> Step.LEAVE
     }
+
+    /**
+     * The current folder after the root row [collapsed] was closed by a tap:
+     * the root itself when the current folder belongs to it ([currentRoot] =
+     * the root the current folder is under), else unchanged.  Leaving it deep
+     * inside the closed root made the next Back go [Step.UP] into a hidden
+     * tree and open it again; at the closed root the next Back is
+     * [Step.LEAVE] (nothing is expanded by Back, ever).
+     */
+    fun currentAfterRootCollapse(current: PathBytes, collapsed: PathBytes, currentRoot: PathBytes): PathBytes =
+        if (currentRoot == collapsed && (current == collapsed || current.startsWith(collapsed))) collapsed
+        else current
+
+    /**
+     * The folders still open after Back's [Step.UP] from [leaving]: everything
+     * at or below it closes, nothing opens — the parent is not added (it is
+     * already open when the folder was on screen, and must stay closed when
+     * it was not).
+     */
+    fun expandedAfterUp(expanded: Set<PathBytes>, leaving: PathBytes): Set<PathBytes> =
+        expanded.filterTo(LinkedHashSet()) { !(it == leaving || it.startsWith(leaving)) }
 }

@@ -94,9 +94,11 @@ notification, main button, schedules (store line v4, export version 2).
 - [ ] Rule groups. S-M
 - [x] Import / export of rules. S-M — 2026-12-16
 - [x] Schedules (daily / weekly / every N hours). M — 2026-12-16 round 4:
-      inexact allow-while-idle RTC_WAKEUP alarm -> SorterService tick (the
-      6 h Handler is uptime-based, so not used for times); missed slots run
-      once; re-armed at boot by the service start
+      inexact allow-while-idle RTC_WAKEUP alarm; missed slots run once.
+      Review fix S3: the alarm receiver re-arms FIRST and runs the due rules
+      through a JobScheduler job (`SorterScheduleJob`), never a background
+      FGS start (not exempt for inexact alarms); failures show in History;
+      re-armed on boot, app update, TIME_SET, TIMEZONE_CHANGED
 - [ ] Sidecar files travel with their media (xmp, aae, srt; FilePipe 3.14
       preview). M
 - [x] Overlap warning between rules. S — 2026-12-16 round 4
@@ -127,21 +129,42 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       round 4: the journal records what the run did; a replaced file is kept
       in `<volume>/.blazer-trash/<run id>/` and Undo puts it back; a name
       the preview showed free is never replaced (skipped)
-- [ ] An app downgrade drops rules: a build before store line v3 drops every
-      v3/v4 rule, a round-2/3 build (v3 only) drops every v4 rule (= every
-      rule once a round-4 build saved the list), because old decoders refuse
-      longer lines and the next save writes the list without them. Export
-      first (a round-4 export of rules without schedule / main-button
-      setting is version 1, which old builds import). v4 decoding is
-      forward-compatible from round 4 on (extra fields ignored). S
-- [ ] Keep-aside race (round 4): between moving a file that stands at the
-      destination into the trash and the engine's replacing move there is a
-      microsecond window; a file created at that name in it would be
-      replaced. Closing it needs a no-replace move in fs-jobs. S
+- [ ] An app downgrade to a build BEFORE the round-4 review fixes drops
+      rules: a build before store line v3 drops every v3/v4 rule, a
+      round-2/3 build drops every v4 rule, because old decoders refuse longer
+      lines and the next save writes the list without them. Export first.
+      From the review fixes on (S5) a line of an unknown version / field
+      count is never read as a rule and is kept verbatim on every save
+      ("N rules from a newer version are not shown"). S
+- [ ] M2 (round-4 review, LATER PASS, needs fs-jobs): after the keep-aside
+      the engine still writes with replace=true; for a Copy rule or a
+      cross-volume Move the window in which a file newly arrived at that
+      name is silently overwritten is the whole copy time. Needs a
+      no-replace conflict mode in fs-jobs. `TODO(round4-engine)` at
+      `fs-sort/src/lib.rs` (the SortConflict::Overwrite mapping in
+      execute_with). Interim: `fs_sort::held_for_engine_fix` — unattended
+      runs (arrival, catch-up, schedule) skip Copy / cross-volume replaces
+      and report them ("held"); manual runs unchanged. Remove the gate with
+      the engine fix. M
+- [ ] S1 (round-4 review, LATER PASS, needs fs-jobs): a cross-volume
+      `move_node` deletes the source after the copy without re-checking
+      size/mtime: a file whose writer paused > 3 s is truncated at the
+      destination and its source deleted (same-volume moves are a rename and
+      end whole, tested). Same TODO / gate as M2. M
+- [ ] `JobEngine`'s Drop runs for EVERY clone (cancels all jobs, stops the
+      transfer workers). The sorter keeps its clones in ManuallyDrop
+      (`TODO(round4-engine)`); fs-jobs should move the Drop to its shared
+      inner state. Other crates that clone the engine: check. S
 - [ ] Round 4, from the code only (no phone): inotify on /sdcard (FUSE)
       including new subfolders, the per-run notification + its History
       link, alarms in Doze (inexact: may come late), the rule-list main
       button, the schedule editor. S
+- [ ] Round-4 review fixes, from the code only (no phone): RENAME_NOREPLACE
+      on /sdcard (FUSE) and SD cards (falls back to check + rename when the
+      fs says EINVAL/ENOSYS/EOPNOTSUPP); the schedule's JobScheduler job
+      (expedited quota for a priv-app, runs while the app is cached); a
+      source folder deleted / card unmounted -> 'partial' in the service
+      notification, back to normal when it returns. S
 - [ ] RegEx switch exactness has two residuals: (1) a name holding a literal
       `*`: `fs_sort::glob_match` lets a pattern `*` facing a name `*` match it
       as a plain character (`*x` does not match `*ax`), the RegEx does not —

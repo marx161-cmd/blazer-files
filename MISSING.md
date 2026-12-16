@@ -22,22 +22,33 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
       open until the job succeeded)
 - [x] Back goes up a folder (2026-12-16: search, ticks, up the tree, leave;
       no setting — twig's "Up then close" is the fixed behaviour). S
-- [ ] Recent locations. S
-- [ ] "Show in other pane". S
-- [ ] Long-press range tick, folder tick cycle, tap the count to review the
-      selection. S
+- [x] Recent locations. S (2026-12-16: overflow "Recent", 15, dwell 1.5 s,
+      both panes, persisted; not in the picker)
+- [x] "Show in other pane". S (2026-12-16: row menu; folder opens, a file's
+      folder opens with the file highlighted; switches to dual)
+- [x] Long-press range tick, tap the count to review the selection. S
+      (2026-12-16: icon long-press with ticks = range in the same folder; count
+      tap = review list with untick + Clear all)
+- [ ] Folder tick cycle (twig's folder -> contents -> none). S — not built:
+      our folder tick stays as it is (round-3 decision)
 - [x] Select by pattern / invert selection (new in twig). S (2026-12-16)
 - [x] Scrollbar drag-to-scroll (new in twig; ours is display-only,
       `res/layout/fragment_pane.xml:82`). S (2026-12-16: `ui/FastScrollBar.kt`)
 - [x] APK opens as an archive (new in twig). S (2026-12-16: row menu "Open as
       archive" for .apk/.apks/.xapk/.jar; fs-archive reads them as zip)
-- [ ] "Retry unfinished items" after a failed transfer. S
+- [x] "Retry unfinished items" after a failed transfer. S (2026-12-16:
+      `logic/RetryRules.kt`; move exact, copy files exact, copied folders
+      offered again unless the run was clean; conflicts asked again — the
+      engine has no submit-time policy)
 - [ ] Copy confirm shows planned size. S
-- [ ] Favourites (with reorder). M
+- [x] Favourites (with reorder). M (2026-12-16: root row at the top,
+      Move up/down/Remove, removed places greyed; read-only in the picker)
 - [ ] Grid view for media in the pane. M
 - [ ] Row extras: folder counts, permissions column. M
-- [ ] Properties: tabbed card, hash (core `fs-query/src/checksum.rs` exists,
-      not bridged), EXIF, tap-to-copy. M
+- [x] Properties: hash, EXIF, tap-to-copy. M (2026-12-16: BLAKE3 / SHA-256
+      via `rust-jni/src/hashing.rs` with progress + cancel; EXIF basics for
+      local images, GPS behind a tap; tap a value copies it)
+- [ ] Properties: tabbed card layout (still one scrolling card). S
 - [ ] Edit permissions / owner (new in twig; core has `Backend::set_attrs`). M
 - [ ] Sort per folder, folder order. S-M
 - [ ] Duplicate, batch / regex rename. M
@@ -129,8 +140,8 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 - [ ] Own-data guard: a hard link to a secret file placed elsewhere is not detected. S
 - [ ] The picker's own write grant for OPEN_DOCUMENT results on root rows is unchanged (caller asked). review
 
-- [ ] Immich root row shares pane path `/` with Device root / Root: chevrons
-      open together (`ui/PaneFragment.kt:587-589`). S
+- [x] Immich root row shares pane path `/` with Device root / Root: chevrons
+      open together. S (2026-12-16: root rows open by their own id)
 - [ ] Case-only rename over SFTP fails on case-insensitive servers
       (`fs-net/src/sftp.rs:1241-1246`); local case-only rename is not checked
       afterwards (`fs-local/src/local.rs:734-756`). S
@@ -141,8 +152,9 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       (`fs-net/src/sftp.rs:864`). S
 - [ ] fsync per extracted file (slow, on purpose so far). S
 - [ ] Share discovery reads one 64 KiB reply. S
-- [ ] A cut can survive a paste finished while the pane was stopped; alias
-      paths compare bytes (`logic/FileClipboard.kt:129`). S
+- [x] A cut can survive a paste finished while the pane was stopped. S
+      (2026-12-16: `releaseStalePaste` reads the Transfers outcome)
+- [ ] Cut/paste alias paths compare bytes (`logic/FileClipboard.kt`). S
 - [ ] Network-places minors: `provider/ProviderIo.kt:191`,
       `ui/NetSession.kt:271-287`. S
 - [ ] Immich: folder times show 01:00; stalled stream fails after 30 s. S

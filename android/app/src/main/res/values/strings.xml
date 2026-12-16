@@ -29,6 +29,38 @@
     <string name="action_new">New</string>
     <string name="action_copy">Copy</string>
     <string name="action_move">Move</string>
+    <string name="action_duplicate">Duplicate</string>
+    <string name="batch_rename_title">Rename %1$d items</string>
+    <string name="batch_rename_pattern">Pattern</string>
+    <string name="batch_rename_help">{name} name · {ext} extension with its dot · {n} counter</string>
+    <string name="batch_rename_start">Counter starts at</string>
+    <string name="batch_rename_pad">Digits (0 = no padding)</string>
+    <string name="batch_rename_find">Find (optional)</string>
+    <string name="batch_rename_replace">Replace with</string>
+    <string name="batch_rename_regex">RegEx (Rust regex syntax; no backreferences or look-around)</string>
+    <string name="batch_rename_replace_help">With RegEx, Replace with: $1 or ${1} a group, ${name} a named group (?P&lt;name&gt;…), $0 the whole match, $$ a literal $</string>
+    <string name="batch_rename_unchanged">(unchanged)</string>
+    <string name="batch_rename_twice">twice in this batch</string>
+    <string name="batch_rename_too_long">longer than 255 bytes</string>
+    <string name="batch_rename_smb_chars">the SMB server may refuse this name (\\ : * ? \" &lt; &gt; | or a trailing dot)</string>
+    <string name="batch_rename_unlisted">This folder is not listed here: a clash with its other files is only found when the rename runs (that rename is then refused, never overwritten).</string>
+    <string name="batch_rename_blocked">%1$d name(s) in red: change the pattern</string>
+    <string name="batch_rename_one_folder">Batch rename works inside one folder: tick items of one folder</string>
+    <string name="batch_rename_not_text">A ticked name is not plain text: rename it alone</string>
+    <string name="batch_rename_running">Renaming %1$d items</string>
+    <string name="batch_rename_stop">Stop</string>
+    <string name="batch_rename_failed_head">Not renamed (%1$d):</string>
+    <string name="batch_rename_done_head">Renamed:</string>
+    <string name="batch_rename_skipped">Stopped: %1$d not tried</string>
+    <string name="batch_rename_error">failed</string>
+    <plurals name="batch_rename_count">
+        <item quantity="one">%1$d item will be renamed</item>
+        <item quantity="other">%1$d items will be renamed</item>
+    </plurals>
+    <plurals name="batch_rename_done">
+        <item quantity="one">Renamed %1$d of %2$d</item>
+        <item quantity="other">Renamed %1$d of %2$d</item>
+    </plurals>
     <string name="action_paste">Paste</string>
     <plurals name="clipboard_copied">
         <item quantity="one">%1$d item copied</item>
@@ -94,6 +126,9 @@
     <string name="sort_reverse">Reversed</string>
     <string name="sort_show_hidden">Show hidden files</string>
     <string name="sort_title">Sort</string>
+    <string name="sort_remember_folder">Remember for “%1$s”</string>
+    <string name="sort_folder_own">This folder has its own order: %1$s</string>
+    <string name="sort_folder_clear">Clear this folder\'s order</string>
 
     <!-- transfer -->
     <string name="transfer_copying">Copying</string>
@@ -145,6 +180,9 @@
     <string name="settings_title">Display</string>
     <string name="settings_row_height">Row height</string>
     <string name="settings_text_size">Text size</string>
+    <string name="settings_folder_counts">Folder item counts: %1$s</string>
+    <string name="settings_on">on</string>
+    <string name="settings_off">off</string>
     <string name="settings_small">Small</string>
     <string name="settings_medium">Medium</string>
     <string name="settings_large">Large</string>

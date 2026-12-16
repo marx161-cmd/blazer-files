@@ -1,20 +1,21 @@
 package dev.blazer.files.ui
 
 import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.RootRow
 import dev.blazer.files.logic.RowSelection
 import dev.blazer.files.wire.EntryView
 import dev.blazer.files.wire.ListingModel
 
 /** One browsable source shown at the top of the tree. */
 class RootItem(
-    val label: String,
+    override val label: String,
     path: String,
-    val hostTree: Int = -1,
+    override val hostTree: Int = -1,
     val subtitle: String? = null,
     /** 0 = local, 2 = the root daemon (uid 0), 3 = a network place. */
-    val kind: Int = 0,
+    override val kind: Int = 0,
     /** Only for kind 3: which place this row opens. */
-    val placeId: Int? = null,
+    override val placeId: Int? = null,
     /**
      * A favourite under the "Favourites" row ([KIND_FAVOURITES]); null on the
      * header row itself and on every other root row.
@@ -22,8 +23,8 @@ class RootItem(
     val favourite: dev.blazer.files.logic.SavedLocation? = null,
     /** Drawn dimmed: a favourite whose network place was removed. */
     val dimmed: Boolean = false,
-) {
-    val pathBytes: PathBytes = PathBytes.of(path)
+) : RootRow {
+    override val pathBytes: PathBytes = PathBytes.of(path)
     val path: String get() = pathBytes.display
 
     val key: String get() = when {
@@ -41,7 +42,7 @@ class RootItem(
     val id: String get() = "$kind|${placeId ?: -1}|$hostTree|$path"
 
     /** The "Favourites" header row or one favourite under it. */
-    val isFavourites: Boolean get() = kind == KIND_FAVOURITES
+    override val isFavourites: Boolean get() = kind == KIND_FAVOURITES
 
     companion object {
         /** Not a backend: the "Favourites" row and its entries. */

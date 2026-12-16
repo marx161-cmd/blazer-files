@@ -61,6 +61,15 @@ class TreeAdapter(
     /** Rows of a server that makes thumbnails (an Immich place), or null. */
     var remoteThumb: ((Row) -> RemoteThumb?)? = null
 
+    /**
+     * The "N items" of a folder row (null = none to show; the callback asks
+     * for it off the main thread when it is not known yet).
+     */
+    var folderCount: ((Row) -> Int?)? = null
+
+    /** A folder row left the screen: its pending count is not needed. */
+    var folderCountCancel: ((PathBytes) -> Unit)? = null
+
     /** One file row shown highlighted ("Show in other pane" on a file), or null. */
     var highlight: PathBytes? = null
 
@@ -121,6 +130,9 @@ class TreeAdapter(
         val row = rows.getOrNull(position) ?: return
         if (payloads.isNotEmpty() && payloads[0] == PAYLOAD_SELECTION) {
             bindCheck(holder, row)
+        } else if (payloads.isNotEmpty() && payloads[0] == PAYLOAD_COUNT) {
+            holder.meta.text = metaText(row, row.isDir())
+            holder.meta.visibility = if (holder.meta.text.isNullOrEmpty()) View.GONE else View.VISIBLE
         } else {
             bind(holder, row)
         }
@@ -175,6 +187,10 @@ class TreeAdapter(
             holder.icon.setColorFilter(IconTable.TEAL)
         }
         bindThumb(holder, row, dir, iconPx)
+        // A recycled holder that waited for another folder's count lets it go.
+        val countFor = if (dir && !row.isRootRow && !row.isSearchRow) row.pathBytes else null
+        holder.countPath?.let { if (it != countFor) folderCountCancel?.invoke(it) }
+        holder.countPath = countFor
 
         val link = row.linkTarget()
         if (link != null) {
@@ -234,6 +250,8 @@ class TreeAdapter(
 
     override fun onViewRecycled(holder: VH) {
         Thumbnails.cancel(holder.icon)
+        holder.countPath?.let { folderCountCancel?.invoke(it) }
+        holder.countPath = null
         super.onViewRecycled(holder)
     }
 
@@ -266,6 +284,9 @@ class TreeAdapter(
         val parts = ArrayList<String>(2)
         if (!row.isRootRow) {
             if (!dir) parts.add(Format.size(row.size()))
+            else folderCount?.invoke(row)?.let { n ->
+                parts.add(itemsText(n))
+            }
             val date = Format.date(row.mtimeNs())
             if (date.isNotEmpty()) parts.add(date)
         } else {
@@ -286,6 +307,9 @@ class TreeAdapter(
         val meta: TextView = view.findViewById(R.id.meta)
         val check: ImageView = view.findViewById(R.id.check)
         val progress: ProgressBar = view.findViewById(R.id.progress)
+
+        /** The folder whose count this holder shows / waits for. */
+        var countPath: PathBytes? = null
 
         init {
             // adapterPosition is NO_POSITION in the window between
@@ -314,5 +338,8 @@ class TreeAdapter(
 
     companion object {
         const val PAYLOAD_SELECTION = "sel"
+        const val PAYLOAD_COUNT = "count"
+
+        fun itemsText(n: Int): String = dev.blazer.files.logic.FolderCountRules.itemsText(n)
     }
 }

@@ -83,5 +83,23 @@ class PaneLocation(
 
         fun archive(outer: ByteArray, mount: PathBytes, path: PathBytes): PaneLocation =
             PaneLocation(KIND_ARCHIVE, path, null, outer, mount)
+
+        /**
+         * Which backend serves [path] in a pane: inside an open archive, the
+         * archive; on a network place, the place; else the kind of the opened
+         * root row whose path is the longest prefix of [path] (`/` opened as
+         * Root (uid 0) is root, `/` opened as Device root is local); local
+         * when no opened root covers it.
+         */
+        fun kindAt(path: PathBytes, inArchive: Boolean, onNetPlace: Boolean, openedRoots: Map<PathBytes, Int>): Int {
+            if (inArchive) return KIND_ARCHIVE
+            if (onNetPlace) return KIND_NET
+            var best: PathBytes? = null
+            for (key in openedRoots.keys) {
+                if (!path.startsWith(key)) continue
+                if (best == null || key.bytes.size > best.bytes.size) best = key
+            }
+            return best?.let { openedRoots[it] } ?: KIND_LOCAL
+        }
     }
 }

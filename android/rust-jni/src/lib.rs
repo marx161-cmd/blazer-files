@@ -15,6 +15,8 @@
 
 pub mod abi;
 pub mod archive;
+pub mod batch_rename;
+pub mod counts;
 pub mod ctx;
 pub mod doc;
 pub mod fsop;

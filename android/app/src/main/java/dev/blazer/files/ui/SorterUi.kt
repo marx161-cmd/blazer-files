@@ -1035,6 +1035,9 @@ class SorterUi(
                         val failed = MiniJson.long(r["failed"])
                         buildString {
                             if (id == focus) append("▶ ")
+                            // said up front: Undo cannot bring these back
+                            val gone = MiniJson.long(r["kept_gone"])
+                            if (gone > 0) append("⚠ ").append(ctx.getString(R.string.sorter_history_kept_gone, gone)).append("\n")
                             append(MiniJson.str(r["rule_name"]).ifEmpty { "run" })
                             append(" · ").append(Format.date(id * 1_000_000L))
                             val op = MiniJson.str(r["op"]).let { if (it == "trash") "to trash" else it.ifEmpty { "done" } }
@@ -1042,6 +1045,8 @@ class SorterUi(
                             val replaced = MiniJson.long(r["replaced"])
                             if (replaced > 0) append(" · ").append(ctx.getString(R.string.sorter_history_replaced, replaced))
                             if (failed > 0) append(" · ").append(failed).append(" failed")
+                            val aside = MiniJson.long(r["kept_aside"])
+                            if (aside > 0) append(" · ").append(ctx.getString(R.string.sorter_history_kept_aside, aside))
                             if (undone > 0) append(" · undone ").append(undone)
                         }
                     }.toTypedArray()
@@ -1103,9 +1108,12 @@ class SorterUi(
             showHistory()
             return
         }
+        val gone = MiniJson.long(run["kept_gone"])
+        val message = ctx.getString(R.string.sorter_undo_message, done - undone, MiniJson.str(run["rule_name"])) +
+            (if (gone > 0) "\n\n" + ctx.getString(R.string.sorter_undo_kept_gone, gone) else "")
         val dialog = AlertDialog.Builder(activity)
             .setTitle(R.string.sorter_undo)
-            .setMessage(ctx.getString(R.string.sorter_undo_message, done - undone, MiniJson.str(run["rule_name"])))
+            .setMessage(message)
             .setPositiveButton(R.string.sorter_undo) { _, _ -> undo(id) }
             .setNegativeButton(R.string.action_cancel) { _, _ -> showHistory() }
             .setOnCancelListener { showHistory() }

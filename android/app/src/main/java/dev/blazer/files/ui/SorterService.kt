@@ -125,7 +125,8 @@ class SorterService : Service() {
     private fun postRun(e: Map<String, Any?>) {
         val done = MiniJson.long(e["done"]).toInt()
         val failed = MiniJson.long(e["failed"]).toInt()
-        if (done == 0 && failed == 0) return
+        val keptAside = MiniJson.long(e["kept_aside"]).toInt()
+        if (done == 0 && failed == 0 && keptAside == 0) return
         val ruleId = MiniJson.long(e["rule_id"])
         val runId = MiniJson.long(e["run_id"])
         val name = MiniJson.str(e["rule_name"])
@@ -143,6 +144,7 @@ class SorterService : Service() {
                 )
             )
             if (failed > 0) append(" · ").append(getString(R.string.sorter_run_failed, failed))
+            if (keptAside > 0) append(" · ").append(getString(R.string.sorter_run_kept_aside, keptAside))
         }
         val id = runNoteId(ruleId)
         val open = PendingIntent.getActivity(

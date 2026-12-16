@@ -327,6 +327,10 @@
     <string name="sorter_run_trashed">%1$s: moved %2$s to the trash</string>
     <string name="sorter_run_deleted">%1$s: deleted %2$s</string>
     <string name="sorter_run_failed">%1$d failed</string>
+    <string name="sorter_run_kept_aside">%1$d old files kept aside in the trash, not put back: name taken</string>
+    <string name="sorter_history_kept_aside">%1$d kept aside in the trash, not put back (name taken; Undo puts them back once the name is free)</string>
+    <string name="sorter_history_kept_gone">%1$d replaced files can no longer come back (their kept copies expired or the trash was emptied)</string>
+    <string name="sorter_undo_kept_gone">%1$d of the files this run replaced can no longer come back (their kept copies expired or the trash was emptied). Undo puts back what it can and lists the rest.</string>
     <string name="sorter_run_open_history">Tap for History (Undo)</string>
     <string name="sorter_primary_run">Main button runs at once (no preview; Undo in History)</string>
     <string name="sorter_turn_on_delete_schedule">, also on its schedule</string>

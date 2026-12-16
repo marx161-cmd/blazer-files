@@ -97,3 +97,189 @@ fn stopping_a_watcher_leaves_the_engine_working() {
     assert_eq!(wait(&e, id), STATE_DONE, "{:?}", e.job_error(id));
     assert_eq!(std::fs::read(other.join("x.bin")).unwrap(), b"payload");
 }
+
+// ---------------------------------------------------------------------------
+// M1: a kept-aside file of an item that did not complete goes back
+
+fn lines(j: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(j).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn kept_back(j: &Path) -> Vec<serde_json::Value> {
+    lines(j).into_iter().filter_map(|v| v.get("KeptBack").cloned()).collect()
+}
+
+fn set_mode(p: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn undo_run(j: &Path, run: u64) -> UndoReport {
+    let backend = LocalBackend::new();
+    let token = CancelToken::new();
+    undo(j, &backend, &OpCtx::new(&token), run).unwrap()
+}
+
+/// The reviewer's repro: the source folder is read-only, Move + Replace,
+/// `out/a.pdf` exists.  The item fails (the source cannot be removed); the
+/// old `out/a.pdf` must be back under its name, not left in the trash for
+/// the 30-day expiry.
+#[test]
+fn m1_a_failed_replace_puts_the_old_file_back() {
+    let f = fx();
+    std::fs::write(f.src.join("a.pdf"), b"new").unwrap();
+    std::fs::write(f.dest.join("a.pdf"), b"old, the only copy").unwrap();
+    let r = rule(1, &s(&f.src), &s(&f.dest), false, ConflictPolicy::Overwrite);
+    let p = preview(&r);
+    assert!(matches!(p.items[0].conflict, ConflictOutcome::Overwrite(_)));
+    set_mode(&f.src, 0o555);
+    let e = engine();
+    let id = execute_keep(&e, &r, &p, &f.journal, 21, Some(&f.keep)).unwrap();
+    wait(&e, id);
+    set_mode(&f.src, 0o755);
+    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"old, the only copy", "back under its name");
+    assert!(!f.keep.join("21").join("a.pdf").exists(), "nothing left in the trash");
+    assert_eq!(std::fs::read(f.src.join("a.pdf")).unwrap(), b"new");
+    let kb = kept_back(&f.journal);
+    assert_eq!(kb.len(), 1, "{kb:?}");
+    assert_eq!(kb[0]["state"], KEPT_RESTORED);
+    let runs = journal_runs(&f.journal).unwrap();
+    assert_eq!((runs[0].replaced, runs[0].failed, runs[0].kept_aside), (0, 1, 0), "{runs:?}");
+    // and undo neither moves nor reports anything lost
+    let rep = undo_run(&f.journal, 21);
+    assert_eq!((rep.lost_overwrites, rep.restored_replaced), (0, 0), "{rep:?}");
+    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"old, the only copy");
+}
+
+/// The keep-aside rename itself fails (the destination folder is
+/// read-only): no file was kept, so undo must not report a lost one.
+#[test]
+fn m1_a_failed_keep_rename_is_not_a_lost_file() {
+    let f = fx();
+    std::fs::write(f.src.join("a.pdf"), b"new").unwrap();
+    std::fs::write(f.dest.join("a.pdf"), b"old").unwrap();
+    let r = rule(1, &s(&f.src), &s(&f.dest), false, ConflictPolicy::Overwrite);
+    let p = preview(&r);
+    std::fs::create_dir_all(&f.keep).unwrap();
+    set_mode(&f.dest, 0o555);
+    let e = engine();
+    let id = execute_keep(&e, &r, &p, &f.journal, 22, Some(&f.keep)).unwrap();
+    wait(&e, id);
+    set_mode(&f.dest, 0o755);
+    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"old");
+    assert_eq!(std::fs::read(f.src.join("a.pdf")).unwrap(), b"new");
+    assert_eq!(kept_back(&f.journal)[0]["state"], KEPT_NOT_MOVED);
+    let rep = undo_run(&f.journal, 22);
+    assert_eq!(rep.lost_overwrites, 0, "nothing was ever kept: {rep:?}");
+    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"old");
+}
+
+/// A run killed between the keep-aside and the move (an Intent with `kept`,
+/// no Done): the next start puts the file back; when the name was taken
+/// meanwhile it stays in the trash, is journalled and counted, and the trash
+/// expiry never removes it.
+#[test]
+fn m1_an_interrupted_run_is_recovered_at_the_next_start() {
+    let f = fx();
+    let run_ok: u64 = 1_000_000;
+    let run_taken: u64 = 1_000_001;
+    let kept_dir = |run: u64| f.keep.join(run.to_string());
+    for run in [run_ok, run_taken] {
+        std::fs::create_dir_all(kept_dir(run)).unwrap();
+    }
+    std::fs::write(kept_dir(run_ok).join("a.pdf"), b"old A").unwrap();
+    std::fs::write(kept_dir(run_taken).join("b.pdf"), b"old B").unwrap();
+    std::fs::write(f.dest.join("b.pdf"), b"a newer b").unwrap();
+    std::fs::write(f.src.join("a.pdf"), b"new A").unwrap();
+    std::fs::write(f.src.join("b.pdf"), b"new B").unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let key = |p: &Path| {
+        let m = std::fs::metadata(p).unwrap();
+        (m.dev(), m.ino())
+    };
+    let mut text = String::new();
+    for (run, name) in [(run_ok, "a.pdf"), (run_taken, "b.pdf")] {
+        let kept = kept_dir(run).join(name);
+        text += &serde_json::json!({"Start": {"run_id": run, "rule_id": 1, "rule_name": "r",
+            "dest_roots": [s(&f.dest), s(&kept_dir(run))], "created_dirs": []}})
+        .to_string();
+        text += "\n";
+        text += &serde_json::json!({"Intent": {"run_id": run, "op": "copy", "src": s(&f.src.join(name)),
+            "dst": s(&f.dest.join(name)), "replaced": true, "kept": s(&kept),
+            "kept_size": std::fs::metadata(&kept).unwrap().len(), "kept_key": key(&kept)}})
+        .to_string();
+        text += "\n";
+    }
+    std::fs::write(&f.journal, text).unwrap();
+    let got = recover_kept(&f.journal).unwrap();
+    assert_eq!(got, Recovered { restored: 1, left: 1 });
+    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"old A", "put back");
+    assert_eq!(std::fs::read(f.dest.join("b.pdf")).unwrap(), b"a newer b", "never overwritten");
+    assert_eq!(std::fs::read(kept_dir(run_taken).join("b.pdf")).unwrap(), b"old B", "left in the trash");
+    let kb = kept_back(&f.journal);
+    let left = kb.iter().find(|v| v["state"] == KEPT_LEFT).unwrap();
+    assert_eq!(left["why"], "name taken");
+    let runs = journal_runs(&f.journal).unwrap();
+    let r_taken = runs.iter().find(|r| r.run_id == run_taken).unwrap();
+    assert_eq!(r_taken.kept_aside, 1, "counted in the summary");
+    // a second start does nothing more
+    assert_eq!(recover_kept(&f.journal).unwrap(), Recovered::default());
+    // 60 days later the expiry still keeps that only copy
+    let later = SystemTime::UNIX_EPOCH + Duration::from_millis(run_taken) + Duration::from_secs(60 * 86400);
+    expire_journal_trash(&f.journal, later, TRASH_MAX_AGE);
+    assert_eq!(std::fs::read(kept_dir(run_taken).join("b.pdf")).unwrap(), b"old B", "never expired");
+    // once the name is free again, undo puts it back
+    std::fs::remove_file(f.dest.join("b.pdf")).unwrap();
+    let rep = undo_run(&f.journal, run_taken);
+    assert_eq!(rep.restored_replaced, 1, "{rep:?}");
+    assert_eq!(std::fs::read(f.dest.join("b.pdf")).unwrap(), b"old B");
+}
+
+/// A replace run of a big copy cancelled mid-item: once the job ended the
+/// destination name holds a whole file again (the old one put back), never
+/// nothing; the trash holds no only-copy.
+#[test]
+fn m1_a_cancelled_replace_puts_the_old_file_back() {
+    let mut cancelled_mid_item = false;
+    for attempt in 0..6u64 {
+        let f = fx();
+        let big = vec![7u8; 96 * 1024 * 1024];
+        std::fs::write(f.src.join("a.bin"), &big).unwrap();
+        std::fs::write(f.dest.join("a.bin"), b"old").unwrap();
+        let r = rule(1, &s(&f.src), &s(&f.dest), true, ConflictPolicy::Overwrite);
+        let p = preview(&r);
+        let e = engine();
+        let run = 30 + attempt;
+        let id = execute_keep(&e, &r, &p, &f.journal, run, Some(&f.keep)).unwrap();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) {
+            if std::fs::read_to_string(&f.journal).unwrap_or_default().contains("\"kept\":") {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        e.cancel(id);
+        wait(&e, id);
+        // the end-of-job restore runs on its own thread
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(5) && f.keep.join(run.to_string()).join("a.bin").exists() {
+            let done = lines(&f.journal).iter().any(|v| v.get("Done").is_some());
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let at_name = std::fs::read(f.dest.join("a.bin")).unwrap();
+        let done = lines(&f.journal).iter().any(|v| v.get("Done").and_then(|d| d.get("outcome")) == Some(&"done".into()));
+        if done {
+            assert_eq!(at_name.len(), big.len(), "completed: the new file");
+            continue;
+        }
+        cancelled_mid_item = true;
+        assert_eq!(at_name, b"old", "cancelled: the old file is back");
+        assert!(!f.keep.join(run.to_string()).join("a.bin").exists());
+        break;
+    }
+    assert!(cancelled_mid_item, "the cancel never hit the item (machine too fast?)");
+}

@@ -75,13 +75,15 @@ fn distinct(roots: &[PathBuf]) -> Vec<PathBuf> {
 
 /// The trash of every volume the journal's Delete runs used (including an
 /// old in-app trash): `action` 0 = usage, 1 = Empty trash (all runs, for
-/// good), 2 = expiry (runs older than 30 days).  JSON `{files, bytes, removed}`.
+/// good), 2 = expiry (runs older than 30 days; never a run folder that holds
+/// the only copy of a file kept aside for an item that did not complete,
+/// `fs_sort::expire_journal_trash`).  JSON `{files, bytes, removed}`.
 pub fn trash_json(journal: &Path, action: i32) -> Result<Value, FsError> {
     let roots = fs_sort::trash_roots_from_journal(journal);
     let removed = match action {
         0 => 0,
         1 => fs_sort::expire_trash(&roots, SystemTime::now(), None),
-        2 => fs_sort::expire_trash(&roots, SystemTime::now(), Some(fs_sort::TRASH_MAX_AGE)),
+        2 => fs_sort::expire_journal_trash(journal, SystemTime::now(), fs_sort::TRASH_MAX_AGE),
         _ => return Err(FsError::invalid_name("unknown trash action")),
     };
     let (files, bytes) = fs_sort::trash_usage(&roots);
@@ -231,7 +233,7 @@ pub fn report_when_done(engine: fs_jobs::JobEngine, job: u64, run_id: u64, rule_
         }
         let Ok(runs) = fs_sort::journal_runs(&journal) else { return };
         let Some(r) = runs.into_iter().find(|r| r.run_id == run_id) else { return };
-        if r.done == 0 && r.failed == 0 {
+        if r.done == 0 && r.failed == 0 && r.kept_aside == 0 {
             return;
         }
         push_event(json!({
@@ -244,6 +246,7 @@ pub fn report_when_done(engine: fs_jobs::JobEngine, job: u64, run_id: u64, rule_
             "failed": r.failed,
             "skipped": r.skipped,
             "replaced": r.replaced,
+            "kept_aside": r.kept_aside,
             "trigger": trigger,
         }));
     });
@@ -442,8 +445,12 @@ pub fn run_preview(ctx: &Ctx, plan_id: u64, rule: &SortRule, journal: &Path) -> 
 }
 
 /// Drops journal runs older than 90 days (never one whose trash still
-/// exists); the number of runs dropped.
+/// exists); the number of runs dropped.  First (service start, History) the
+/// files an interrupted run kept aside go back to their names
+/// (`fs_sort::recover_kept`).
 pub fn prune(journal: &Path) -> Result<usize, FsError> {
+    // a file left in the trash is counted in its run's History line
+    let _ = fs_sort::recover_kept(journal);
     fs_sort::prune_journal(journal, SystemTime::now(), fs_sort::JOURNAL_MAX_AGE)
 }
 

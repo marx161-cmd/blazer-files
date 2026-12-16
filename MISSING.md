@@ -54,7 +54,9 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
       Move up/down/Remove, removed places greyed; read-only in the picker)
 - [ ] Grid view for media in the pane. M
 - [x] Row extras: folder counts. (2026-12-16 round 4: "12 items" on folder rows, ⋮ -> Display
-      toggle, default on; phone storage + root daemon only, off the main thread, visible rows only)
+      toggle, default on; phone storage + root daemon only, off the main thread, visible rows only;
+      review fix: count-only native call `rust-jni/src/counts.rs`, cap 10,000+, cancel token,
+      4 s limit per count, off for the session after 2 stuck counts, `logic/CountLane.kt`)
 - [ ] Row extras: permissions column. S
 - [x] Properties: hash, EXIF, tap-to-copy. M (2026-12-16: BLAKE3 / SHA-256
       via `rust-jni/src/hashing.rs` with progress + cancel; EXIF basics for
@@ -65,7 +67,8 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
       `logic/FolderSorts.kt`, 200 folders max)
 - [ ] Folder order (folders first / mixed) as a setting. S
 - [x] Duplicate, batch / regex rename. (2026-12-16 round 4: row menu Duplicate = copy into the
-      same folder, engine names `x (1).ext`; Rename with 2+ ticked = batch dialog, `logic/BatchRename.kt`)
+      same folder, engine names `x (1).ext`; Rename with 2+ ticked = batch dialog, `logic/BatchRename.kt`;
+      review fix: RegEx in Rust's linear-time `regex` crate, `rust-jni/src/batch_rename.rs`)
 - [ ] Batch rename: a chain or swap (a->b while b->c) is refused, not ordered; renaming runs one
       job per item (no single core job, no undo). S
 - [ ] Settings page (date format, hidden files default, bar positions). M
@@ -159,6 +162,10 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       root-row label rule); hidden pane re-recorded at the top / listed first at start (round 4:
       only user navigation in a visible pane records); Recent -> Device root did nothing
       (round 4: `PathBytes.startsWith("/")` was false for `/` itself).
+- [ ] Duplicate on SFTP/SMB asks the conflict question instead of naming the copy `x (1)`:
+      fs-jobs `engine.rs` keeps both only when the stat has a file key (network stats have none).
+      Owned by the fs-jobs agent; until fixed the row menu hides Duplicate on network places
+      (`ui/PaneFragment.kt`, Duplicate action). S
 - [ ] Row menu / toolbar "Pane" in dual mode did not go back to one pane on a tap at the hidden
       display (not re-checked; may be a missed tap). S
 
@@ -247,6 +254,13 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       daemon (was kind 0); Duplicate on a file + a folder (local, root, SFTP, SMB); sort per folder
       (remember, clear, survives restart); folder counts while fast-scrolling a big folder;
       batch rename (counter, RegEx, red collision, Stop, partial-failure report).
+- [ ] Round 4 review fixes (2026-12-16, `round4-browser`), not run on the phone: batch rename
+      RegEx `(a|aa)+$` on a 30-`a` name answers at once and listings keep working (Rust `regex`,
+      `rust-jni/src/batch_rename.rs`); `$1` / `${1}x` / `${name}` / `$$`; a 256-byte name is red;
+      SMB place: `a:b` amber, not blocking; search-hit batch shows the "not listed" note;
+      folder counts: a 10,001-entry folder says "10,000+ items", counts while fast-scrolling
+      `/sdcard/DCIM`, Root (uid 0) counts only after the daemon is up (never a su prompt);
+      Duplicate is gone from the row menu on SFTP/SMB/Immich and still there locally.
 - [ ] Round 2 (2026-12-16), not run on the phone: Advanced fields other than folder exclude (patterns,
       RegEx switch refusal, size, max age, hidden, several sources, mirror); Duplicate / Undo delete;
       Import (incl. refused rules); min-age wake-up on arrival; journal prune; two-source Delete rule with

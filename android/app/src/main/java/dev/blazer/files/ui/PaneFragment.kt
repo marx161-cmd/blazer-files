@@ -1628,8 +1628,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         actions.add(getString(R.string.action_copy) to { selectOnly(row); host.onCopyRequested(this, false) })
         // Duplicate: a copy next to itself under the engine's keep-both name
         // (`name (1).ext`).  Not for a search hit (its folder is not a listed
-        // pane folder) and never inside an archive.
-        if (!inArchive && !row.isSearchRow) {
+        // pane folder) and never inside an archive.  Not on network places
+        // either until keep-both works there (MISSING.md, "Duplicate on SFTP/SMB").
+        if (!inArchive && !row.isSearchRow && !locationAt(row.parentPath).isNet) {
             actions.add(getString(R.string.action_duplicate) to {
                 host.onDuplicateRequested(this, entryOf(row), locationAt(row.parentPath))
             })

@@ -18,6 +18,7 @@ import android.view.LayoutInflater
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
+import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -37,6 +38,7 @@ import dev.blazer.files.Format
 import dev.blazer.files.R
 import dev.blazer.files.logic.Answers
 import dev.blazer.files.logic.ArchiveFormats
+import dev.blazer.files.logic.BatchRename
 import dev.blazer.files.logic.EntryNames
 import dev.blazer.files.logic.FileClipboard
 import dev.blazer.files.logic.FolderSorts
@@ -647,12 +649,17 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     override fun onRenameRequested(source: PaneFragment) {
         if (isPicker()) return
         val targets = source.selectedItems()
-        if (targets.size != 1) {
+        if (targets.isEmpty()) {
             toast("Select exactly one item")
             return
         }
         if (refuseArchiveSources(targets)) return
         if (refuseImmichSources(source, targets)) return
+        // Two or more ticked: batch rename (one folder only).
+        if (targets.size >= 2) {
+            showBatchRename(source, targets)
+            return
+        }
         val target = targets[0]
         val input = EditText(this)
         input.setText(target.name)
@@ -711,6 +718,286 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             }
         }
         dialog.show()
+    }
+
+    // ------------------------------------------------------------------
+    // batch rename (round 4, logic/BatchRename.kt)
+
+    /**
+     * Batch rename: pattern (`{name}` `{ext}` `{n}`), counter start + zero
+     * padding, optional find -> replace (plain or RegEx), a live preview old
+     * -> new where every collision is red and blocks OK.  Runs as one
+     * operation: the renames go through the normal rename job one after the
+     * other, and the end says which were renamed and which not.  Never
+     * overwrites (collisions block, and the core refuses an existing name).
+     */
+    private fun showBatchRename(source: PaneFragment, targets: List<SelectionEntry>) {
+        if (isPicker()) return
+        val parent = targets[0].parent
+        if (targets.any { it.parent != parent }) {
+            toast(getString(R.string.batch_rename_one_folder))
+            return
+        }
+        // A name that is not text cannot be put through a text pattern.
+        if (targets.any { !String(it.nameBytes, Charsets.UTF_8).toByteArray(Charsets.UTF_8).contentEquals(it.nameBytes) }) {
+            toast(getString(R.string.batch_rename_not_text))
+            return
+        }
+        val folder = source.locationAt(parent)
+        if (folder.isReadOnly) {
+            toast(readOnlyText(folder))
+            return
+        }
+        val model = source.listingModelOf(parent)
+        // Folder order: the order the rows are shown in.
+        val position = HashMap<Int, Int>()
+        model?.order?.forEachIndexed { pos, entry -> if (entry >= 0) position[entry] = pos }
+        val ordered = targets.sortedBy { t -> position[t.entry]?.takeIf { t.stillValid() } ?: Int.MAX_VALUE }
+        val items = ordered.map { BatchRename.Item(it.name, it.isDir) }
+        val ci = BatchRename.caseInsensitiveFolder(folder.kind, parent.display) ||
+            (folder.isNet && folder.netSpec?.startsWith("smb://") == true)
+
+        fun field(hintRes: Int, value: String, number: Boolean = false) = EditText(this).apply {
+            setSingleLine(true)
+            hint = getString(hintRes)
+            setText(value)
+            if (number) inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+        }
+        val pattern = field(R.string.batch_rename_pattern, "{name}{ext}")
+        val find = field(R.string.batch_rename_find, "")
+        val replace = field(R.string.batch_rename_replace, "")
+        val regex = CheckBox(this).apply { text = getString(R.string.batch_rename_regex) }
+        val start = field(R.string.batch_rename_start, "1", number = true)
+        val pad = field(R.string.batch_rename_pad, "0", number = true).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        val status = TextView(this).apply {
+            textSize = 12f
+            setTextColor(themeColor(R.attr.blazerTextSecondary))
+        }
+        val numbers = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(start, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(pad, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        var lines: List<BatchRename.Line> = emptyList()
+        val previewAdapter = object : android.widget.BaseAdapter() {
+            override fun getCount(): Int = lines.size
+            override fun getItem(position: Int): Any = lines[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                val line = lines[position]
+                val tv = (convertView as? TextView) ?: TextView(this@PaneActivity).apply {
+                    textSize = 12f
+                    setPadding(dp(4), dp(3), dp(4), dp(3))
+                }
+                val why = when (line.problem) {
+                    BatchRename.Problem.UNCHANGED -> "  " + getString(R.string.batch_rename_unchanged)
+                    BatchRename.Problem.INVALID -> "  " + getString(R.string.name_invalid)
+                    BatchRename.Problem.DUPLICATE_IN_BATCH -> "  " + getString(R.string.batch_rename_twice)
+                    BatchRename.Problem.EXISTS -> "  " + getString(R.string.name_exists)
+                    null -> ""
+                }
+                tv.text = "${line.old}  →  ${line.new}$why"
+                tv.setTextColor(
+                    when {
+                        line.blocks -> themeColor(R.attr.blazerDanger)
+                        line.problem != null -> themeColor(R.attr.blazerTextSecondary)
+                        else -> themeColor(R.attr.blazerText)
+                    }
+                )
+                return tv
+            }
+        }
+        val preview = android.widget.ListView(this).apply { adapter = previewAdapter }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), 0)
+            addView(pattern)
+            addView(TextView(this@PaneActivity).apply {
+                text = getString(R.string.batch_rename_help)
+                textSize = 11f
+                setTextColor(themeColor(R.attr.blazerTextSecondary))
+            })
+            addView(numbers)
+            addView(find)
+            addView(replace)
+            addView(regex)
+            addView(status)
+            addView(preview, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.batch_rename_title, targets.size))
+            .setView(box)
+            .setPositiveButton(R.string.action_rename, null)
+            .setNegativeButton(R.string.action_cancel, null)
+            .create()
+
+        // The preview runs off the main thread (a RegEx may take its whole
+        // second); only the newest request is applied.
+        var generation = 0
+        var current: BatchRename.Result.Preview? = null
+        val existing: List<String> = model?.let { m -> (0 until m.entryCount).map { m.name(it) } } ?: items.map { it.name }
+        fun spec() = BatchRename.Spec(
+            pattern.text.toString(),
+            find.text.toString(),
+            replace.text.toString(),
+            regex.isChecked,
+            start.text.toString().toIntOrNull() ?: 1,
+            (pad.text.toString().toIntOrNull() ?: 0).coerceIn(0, BatchRename.MAX_PAD),
+        )
+        val recompute = Runnable {
+            val gen = ++generation
+            val s = spec()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
+            Core.io {
+                val result = runCatching { BatchRename.preview(s, items, existing, ci) }
+                    .getOrElse { BatchRename.Result.BadInput(it.message ?: "error") }
+                Core.main {
+                    if (gen != generation || !dialog.isShowing) return@main
+                    when (result) {
+                        is BatchRename.Result.BadInput -> {
+                            current = null
+                            status.text = result.message
+                            status.setTextColor(themeColor(R.attr.blazerDanger))
+                            lines = emptyList()
+                        }
+                        is BatchRename.Result.Preview -> {
+                            current = result
+                            lines = result.lines
+                            val n = result.changes.size
+                            val bad = result.lines.count { it.blocks }
+                            status.text = if (bad > 0) getString(R.string.batch_rename_blocked, bad)
+                            else resources.getQuantityString(R.plurals.batch_rename_count, n, n)
+                            status.setTextColor(themeColor(if (bad > 0) R.attr.blazerDanger else R.attr.blazerTextSecondary))
+                        }
+                    }
+                    previewAdapter.notifyDataSetChanged()
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled =
+                        current?.let { !it.blocked && it.changes.isNotEmpty() } == true
+                }
+            }
+        }
+        val watcher = object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                main.removeCallbacks(recompute)
+                main.postDelayed(recompute, 150)
+            }
+        }
+        for (f in listOf(pattern, find, replace, start, pad)) f.addTextChangedListener(watcher)
+        regex.setOnCheckedChangeListener { _, _ -> main.removeCallbacks(recompute); main.post(recompute) }
+        dialog.setOnShowListener {
+            val ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ok.isEnabled = false
+            recompute.run()
+            ok.setOnClickListener {
+                val plan = current ?: return@setOnClickListener
+                if (plan.blocked || plan.changes.isEmpty()) return@setOnClickListener
+                val byName = ordered.associateBy { it.name }
+                val jobs = plan.changes.mapNotNull { line -> byName[line.old]?.let { it to line.new } }
+                ok.isEnabled = false
+                confirmDestructive(
+                    R.string.action_rename,
+                    jobs.map { it.first },
+                    R.string.action_rename,
+                    onCancelled = { ok.isEnabled = true },
+                ) {
+                    source.jobSourcesAsync(jobs.map { it.first }) { sources ->
+                        if (sources == null || sources.size != jobs.size) {
+                            ok.isEnabled = true
+                            return@jobSourcesAsync
+                        }
+                        dialog.dismiss()
+                        source.clearSelection()
+                        runBatchRename(source, jobs.mapIndexed { i, (entry, name) -> Triple(entry, sources[i], name) })
+                    }
+                }
+            }
+        }
+        dialog.setOnDismissListener { main.removeCallbacks(recompute); generation++ }
+        dialog.show()
+    }
+
+    /**
+     * Runs the renames one after the other through the rename job and reports
+     * once at the end: renamed old -> new, and not renamed with the reason.
+     * "Stop" ends it after the rename that is running.
+     */
+    private fun runBatchRename(source: PaneFragment, work: List<Triple<SelectionEntry, ByteArray, String>>) {
+        val done = ArrayList<String>()
+        val failed = ArrayList<String>()
+        var stopped = false
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = work.size
+            setPadding(dp(24), dp(12), dp(24), dp(12))
+        }
+        val progress = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.batch_rename_running, work.size))
+            .setView(bar)
+            .setCancelable(false)
+            .setNegativeButton(R.string.batch_rename_stop) { _, _ -> stopped = true }
+            .show()
+
+        fun finish() {
+            if (progress.isShowing) progress.dismiss()
+            source.refresh()
+            if (isFinishing) return
+            val skipped = work.size - done.size - failed.size
+            val text = StringBuilder()
+            text.append(resources.getQuantityString(R.plurals.batch_rename_done, done.size, done.size, work.size))
+            if (failed.isNotEmpty()) {
+                text.append("\n\n").append(getString(R.string.batch_rename_failed_head, failed.size)).append('\n')
+                failed.forEach { text.append("• ").append(it).append('\n') }
+            }
+            if (skipped > 0) text.append("\n").append(getString(R.string.batch_rename_skipped, skipped)).append('\n')
+            if (done.isNotEmpty()) {
+                text.append("\n").append(getString(R.string.batch_rename_done_head)).append('\n')
+                done.forEach { text.append("• ").append(it).append('\n') }
+            }
+            AlertDialog.Builder(this)
+                .setTitle(R.string.action_rename)
+                .setMessage(text.toString().trimEnd())
+                .setPositiveButton(R.string.action_ok, null)
+                .show()
+        }
+
+        fun step(i: Int) {
+            if (i >= work.size || stopped || isFinishing) {
+                finish()
+                return
+            }
+            bar.progress = i
+            val (entry, location, newName) = work[i]
+            val job = Transfers.rename(this, location, entry.pathBytes, newName.toByteArray(Charsets.UTF_8))
+            if (job <= 0) {
+                failed.add("${entry.name}: ${Core.lastError()}")
+                step(i + 1)
+                return
+            }
+            val poll = object : Runnable {
+                override fun run() {
+                    val j = Transfers.find(job)
+                    if (j != null && j.isActive) {
+                        main.postDelayed(this, 150)
+                        return
+                    }
+                    val state = j?.state ?: Transfers.outcome(job)?.state
+                    val code = j?.lastErrorCode ?: Transfers.outcome(job)?.lastErrorCode ?: 0
+                    when {
+                        state == JobSnapshot.STATE_DONE && (j?.errors ?: 0L) == 0L ->
+                            done.add("${entry.name} → $newName")
+                        state == null -> failed.add("${entry.name}: ${getString(R.string.name_result_unknown)}")
+                        code == NameDialogRules.ERR_EXISTS -> failed.add("${entry.name}: ${getString(R.string.name_exists)}")
+                        else -> failed.add("${entry.name}: ${j?.errorText ?: getString(R.string.batch_rename_error)}")
+                    }
+                    step(i + 1)
+                }
+            }
+            main.postDelayed(poll, 100)
+        }
+        step(0)
     }
 
     override fun onDeleteRequested(source: PaneFragment) {

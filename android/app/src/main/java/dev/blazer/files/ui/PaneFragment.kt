@@ -2294,6 +2294,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     fun currentPath(): PathBytes = currentDir
 
+    /** The loaded listing of [dir] (main thread), or null. */
+    fun listingModelOf(dir: PathBytes): ListingModel? = dirs[dir]?.model
+
     fun currentKind(): Int = dirs[currentDir]?.kind ?: kindOf(currentDir)
 
     /**

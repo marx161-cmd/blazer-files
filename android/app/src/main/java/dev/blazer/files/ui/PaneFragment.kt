@@ -661,17 +661,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private fun rootRowFor(kind: Int, place: Place?, path: PathBytes): RootItem? {
         val tree = hostTreeOf(path)
         if (tree >= 0) return sources.firstOrNull { it.hostTree == tree }
-        if (kind == Core.KIND_NET) {
-            val id = place?.id ?: return null
-            return sources.firstOrNull { it.kind == Core.KIND_NET && it.placeId == id }
-        }
-        var best: RootItem? = null
-        for (root in sources) {
-            if (root.hostTree >= 0 || root.kind != kind) continue
-            if (!path.startsWith(root.pathBytes)) continue
-            if (best == null || root.pathBytes.bytes.size > best.pathBytes.bytes.size) best = root
-        }
-        return best
+        if (kind == Core.KIND_NET && place == null) return null
+        return SavedLocations.rootFor(sources, kind, place?.id, path)
     }
 
     /** Marks the root row that shows [path] in this pane's current context as open. */
@@ -1864,13 +1855,21 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             if (dir != clean) ensureDir(dir, force = false)
         }
         expanded.add(clean)
-        pendingScroll = clean
+        // A root row's own folder: scroll to THAT row.  "Device root" and
+        // "Root (uid 0)" (and an Immich place) all sit at `/`, so a path
+        // lookup would land on whichever comes first.
+        val atRootRow = clean == key
+        pendingScroll = if (atRootRow) null else clean
         revealed = reveal?.let { clean.child(it) }
         pendingReveal = revealed
         ensureDir(clean, force = true)
         syncWatch(clean)
         rebuildRows()
         renderPath()
+        if (atRootRow && reveal == null) {
+            val idx = rows.indexOfFirst { it.root === root }
+            if (idx >= 0) (list.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(idx, 0)
+        }
         pickHandler?.onFolderChanged(clean)
         host.onPaneTouched(paneIndex)
         return true

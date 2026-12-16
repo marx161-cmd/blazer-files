@@ -551,36 +551,45 @@ fn a_write_open_on_a_network_place_reaches_the_transport_now() {
 }
 
 #[test]
-fn an_append_open_on_a_network_place_is_refused_before_connecting() {
-    // Task 6 fix round 1: `fs-net` has no append (its `open_write` ignores
-    // `WriteOpts::append` and starts at offset 0), so a `wa` handle on a place
-    // would overwrite the start of the file.  Typed `NotSupported`, raised before
-    // the registry resolves the place — the `.invalid` address proves no
-    // connection was attempted (it would be a timeout, not this message).
+fn an_append_open_on_an_smb_place_is_refused_before_connecting() {
+    // Task 6 fix round 1, narrowed in round 3 (item 7): SMB append has no
+    // offline proof yet, so a `wa` handle on an SMB place stays a typed
+    // `NotSupported`, raised before the registry resolves the place — the
+    // `.invalid` address proves no connection was attempted (it would be a
+    // timeout, not this message).
     let ctx = blazer_ctx_new(1);
-    let spec = "sftp://comrade@example.invalid:22";
+    let spec = "smb://u@example.invalid:445";
     register_sftp(ctx, 701, spec);
-    let loc = net(spec, b"/home/comrade/x.txt");
+    let loc = net(spec, b"/share/x.txt");
     let handle = open(ctx, &loc, DOC_MODE_APPEND);
     assert_eq!(handle, negative(FsErrorKind::NotSupported), "{}", error_text());
     let text = error_text().to_lowercase();
     assert!(text.contains("append"), "the message should name append: {text}");
-    assert!(
-        text.contains("network"),
-        "the message should say where append is missing: {text}"
-    );
+    assert!(text.contains("smb"), "the message should say where append is missing: {text}");
+    blazer_ctx_free(ctx);
+}
 
-    // The other write modes still reach the transport: only append is refused.
+#[test]
+fn an_sftp_append_open_reaches_the_transport() {
+    // Round 3 item 7: fs-net's SFTP `open_write` honours append now, so the
+    // core no longer refuses it; the open goes to the transport (here a
+    // refused port, so a transport failure, not `NotSupported`).
+    let ctx = blazer_ctx_new(1);
     let refused = "sftp://comrade@127.0.0.1:1";
     register_sftp(ctx, 702, refused);
-    let other = net(refused, b"/home/comrade/x.txt");
-    let handle = open(ctx, &other, DOC_MODE_READ_WRITE);
+    let loc = net(refused, b"/home/comrade/x.txt");
+    let handle = open(ctx, &loc, DOC_MODE_APPEND);
     assert!(handle < 0);
+    assert_ne!(handle, negative(FsErrorKind::NotSupported), "{}", error_text());
     assert!(
         is_transport_failure(&error_text().to_lowercase()),
-        "read+write must still try the transport: {}",
+        "an SFTP append must try the transport: {}",
         error_text()
     );
+    // The other write modes reach it as before.
+    let handle = open(ctx, &loc, DOC_MODE_READ_WRITE);
+    assert!(handle < 0);
+    assert!(is_transport_failure(&error_text().to_lowercase()), "{}", error_text());
     blazer_ctx_free(ctx);
 }
 

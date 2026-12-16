@@ -165,20 +165,21 @@ impl DocHandle {
         // names.
         //
         // **Append is different** (task 6 fix round 1): it is not a per-place
-        // gate but a capability `fs-net` does not have.  Its `open_write`
-        // ignores `WriteOpts::append` and the file handle starts at offset 0, so
-        // a `wa` handle on a place would write over the first bytes of the file
-        // instead of appending to it — silent data loss for every caller of this
-        // ABI, not just the provider.  Refused here, before the registry
-        // resolves (and connects to) the place; `fs-local` and the root daemon
-        // keep append, they honour it.  The provider refuses it too, so a caller
-        // never sees a connection it did not need.
+        // gate but a capability of the transport.  A handle that ignored
+        // `WriteOpts::append` would start at offset 0 and write over the first
+        // bytes of the file — silent data loss for every caller of this ABI.
+        // `fs-local` and the root daemon honour it; SFTP does since round 3
+        // (item 7: `SSH_FXF_APPEND` plus a cursor at the open handle's size,
+        // proven against OpenSSH in fs-net's `sftp_local_sshd` tests).  SMB
+        // has the same code but no offline proof yet, so it stays refused here,
+        // before the registry resolves (and connects to) the place.  The
+        // provider has its own refusal (`DocumentOps.appendProblem`).
         if mode.append {
             match location.root {
-                RootSpec::Sftp { .. } | RootSpec::Smb { .. } => {
+                RootSpec::Smb { .. } => {
                     return Err(FsError::with_message(
                         FsErrorKind::NotSupported,
-                        "append (\"wa\") is not supported on a network place: the transport would write from the start of the file",
+                        "append (\"wa\") is not supported on an SMB network place yet",
                     )
                     .path(location.path.clone()))
                 }

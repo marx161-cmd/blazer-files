@@ -1201,6 +1201,7 @@ dependencies = [
 name = "fs-net"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "data-encoding",
  "fs-backend",
  "fs-types",

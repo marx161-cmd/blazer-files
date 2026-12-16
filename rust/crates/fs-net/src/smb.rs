@@ -793,9 +793,15 @@ impl Backend for SmbBackend {
                 Some(f) => f,
                 None => return Err(FsError::at(FsErrorKind::IsDir, Some(p.clone()))),
             };
+            let file = FileGuard::new(file);
+            // Round-3 item 7: append.  Every SMB WRITE carries its offset, so
+            // the sequential cursor starts at the end of the file as the open
+            // handle reports it.  (Concurrent writers are not serialised: SMB2
+            // has no "write at end" for a plain file handle.)
+            let pos = if o.append { file.get().get_len().map_err(map_err)? } else { 0 };
             Ok(Box::new(SmbWrite {
-                file: Some(FileGuard::new(file)),
-                pos: 0,
+                file: Some(file),
+                pos,
             }) as Box<dyn WriteHandle>)
         })
     }

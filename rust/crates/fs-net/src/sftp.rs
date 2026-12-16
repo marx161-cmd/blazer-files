@@ -1384,13 +1384,37 @@ impl Backend for SftpBackend {
         if o.truncate {
             flags |= OpenFlags::TRUNCATE;
         }
+        // Round-3 item 7: append.  SSH_FXF_APPEND makes OpenSSH open with
+        // O_APPEND, but the protocol addresses every WRITE by offset and
+        // russh-sftp's cursor starts at 0, so a server that ignores the flag
+        // would overwrite the start of the file.  The cursor is therefore also
+        // moved to the size the open handle reports: both kinds of server
+        // append.  A server that does not report the size is refused rather
+        // than guessed at.
+        if o.append {
+            flags |= OpenFlags::APPEND;
+        }
         self.with_session(cx, false, |conn| {
-            let file = self.run(cx, async {
+            let mut file = self.run(cx, async {
                 conn.sftp
                     .open_with_flags(path.clone(), flags)
                     .await
                     .map_err(map_sftp)
             })?;
+            if o.append {
+                let end = self
+                    .run(cx, async { file.metadata().await.map_err(map_sftp) })?
+                    .size
+                    .ok_or_else(|| {
+                        FsError::at(FsErrorKind::NotSupported, Some(p.clone()))
+                            .message("the SFTP server does not report the file size needed to append")
+                    })?;
+                self.run(cx, async {
+                    file.seek(std::io::SeekFrom::Start(end))
+                        .await
+                        .map_err(|e| FsError::from_io(&e, Some(p.clone())))
+                })?;
+            }
             Ok(Box::new(SftpWrite {
                 rt: Arc::clone(&self.runtime),
                 session: Arc::clone(&self.session),

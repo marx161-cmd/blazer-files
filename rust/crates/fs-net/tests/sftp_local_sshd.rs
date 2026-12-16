@@ -23,7 +23,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fs_backend::{Backend, CancelToken, OpCtx, RenameFlags, SetAttrs};
+use fs_backend::{Backend, CancelToken, Create, OpCtx, RenameFlags, SetAttrs, WriteOpts};
 use fs_net::{Credentials, NetConfig, Secret, SftpBackend, StaticCredentials};
 use fs_types::{BPath, FsErrorKind, RootSpec, TimeSpec};
 
@@ -267,4 +267,64 @@ fn the_fallback_replace_leaves_nothing_behind_on_a_healthy_link() {
     assert_eq!(names(&f), ["t.txt"]);
     assert_eq!(std::fs::read(f.join("t.txt")).unwrap(), b"new");
     assert!(b.pending_backups().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Round-3 item 7: append ("wa")
+
+fn append_opts() -> WriteOpts {
+    // What rust-jni's DocHandle asks for on a `wa` open.
+    WriteOpts { create: Create::Never, truncate: false, append: true, mode: None, in_place: true }
+}
+
+#[test]
+fn an_append_handle_writes_after_the_existing_bytes() {
+    if !enabled("an_append_handle_writes_after_the_existing_bytes") {
+        return;
+    }
+    let s = Sshd::start();
+    std::fs::write(s.files().join("log.txt"), b"line 1\n").unwrap();
+    let b = s.backend();
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    for line in [&b"line 2\n"[..], &b"line 3\n"[..]] {
+        let mut w = b.open_write(&s.remote("log.txt"), append_opts(), &cx).unwrap();
+        w.write_all(line).unwrap();
+        w.finish().unwrap();
+    }
+    // Before round 3 the handle started at offset 0: "line 3\n" over the
+    // first bytes, the old content lost.
+    assert_eq!(std::fs::read(s.files().join("log.txt")).unwrap(), b"line 1\nline 2\nline 3\n");
+}
+
+#[test]
+fn a_plain_write_handle_still_starts_at_zero() {
+    // The append change must not move an ordinary in-place handle.
+    if !enabled("a_plain_write_handle_still_starts_at_zero") {
+        return;
+    }
+    let s = Sshd::start();
+    std::fs::write(s.files().join("f.txt"), b"abcdef").unwrap();
+    let b = s.backend();
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    let opts = WriteOpts { append: false, ..append_opts() };
+    let mut w = b.open_write(&s.remote("f.txt"), opts, &cx).unwrap();
+    w.write_all(b"XY").unwrap();
+    w.finish().unwrap();
+    assert_eq!(std::fs::read(s.files().join("f.txt")).unwrap(), b"XYcdef");
+}
+
+#[test]
+fn append_to_a_missing_file_with_create_never_is_not_found() {
+    if !enabled("append_to_a_missing_file_with_create_never_is_not_found") {
+        return;
+    }
+    let s = Sshd::start();
+    let b = s.backend();
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    let e = b.open_write(&s.remote("nope.txt"), append_opts(), &cx).err().expect("must fail");
+    assert_eq!(e.kind, FsErrorKind::NotFound, "{e:?}");
+    assert!(names(&s.files()).is_empty());
 }

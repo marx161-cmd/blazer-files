@@ -38,7 +38,11 @@ cancel token.
   behind a `Collator` trait, deterministic sorting, streaming name search,
   recursive directory size, BLAKE3/SHA-256 checksums and extension MIME types.
 - **fs-net** — SMB (`smb` 0.12.1, blocking multi-threaded; the vendored
-  `smb-transport` sets `TCP_NODELAY`, see `vendor/smb-transport/PATCH.md`) and
+  `smb-transport` sets `TCP_NODELAY`, see `vendor/smb-transport/PATCH.md`; the
+  vendored `smb` fails requests on a connection the server closed at once
+  instead of after the receive timeout, see `vendor/smb/PATCH.md`; both are
+  patched in here *and* in `android/rust-jni/Cargo.toml`, the APK's own
+  workspace) and
   SFTP (`russh` + `russh-sftp` on a private tokio runtime).  Credentials come
   from a `CredentialProvider` (never a URI), SFTP host keys are mandatory
   (unknown → typed fingerprint question with `pending_host_key`/`accept_host_key`,

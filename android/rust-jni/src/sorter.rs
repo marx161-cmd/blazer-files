@@ -105,7 +105,16 @@ fn listing_and_plan_for(
     trash_run: Option<&[String]>,
     journal: Option<&Path>,
 ) -> Result<fs_sort::Plan, FsError> {
-    let backend = ctx.registry.require(&RootSpec::Local)?;
+    plan_with(&ctx.registry, rule, trash_run, journal)
+}
+
+fn plan_with(
+    registry: &fs_backend::Registry,
+    rule: &SortRule,
+    trash_run: Option<&[String]>,
+    journal: Option<&Path>,
+) -> Result<fs_sort::Plan, FsError> {
+    let backend = registry.require(&RootSpec::Local)?;
     let token = CancelToken::new();
     let cx = OpCtx::new(&token);
     let now = SystemTime::now();
@@ -147,6 +156,16 @@ pub fn run(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> 
 
 /// [`run`], also returning the run id (0 with job 0).
 fn run_with_id(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> Result<(u64, u64), FsError> {
+    run_parts(&ctx.registry, &ctx.engine, rule, journal, trash)
+}
+
+fn run_parts(
+    registry: &fs_backend::Registry,
+    engine: &fs_jobs::JobEngine,
+    rule: &SortRule,
+    journal: &Path,
+    trash: Option<&Path>,
+) -> Result<(u64, u64), FsError> {
     let errors = validate(rule);
     if let Some(first) = errors.first() {
         return Err(FsError::invalid_name(first));
@@ -155,9 +174,14 @@ fn run_with_id(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>)
     if let Some(dir) = journal.parent() {
         std::fs::create_dir_all(dir).map_err(|e| FsError::from_io(&e, None))?;
     }
+    // S2: the rule's run is going — refused before any listing (the run
+    // itself checks again, `fs_sort::execute`)
+    if fs_sort::active_run(engine, journal, rule.id).is_some() {
+        return Err(busy(rule));
+    }
     let run_id = fs_sort::allocate_run_id(journal);
     let trash_run = trash.map(|t| run_dirs(&t, &run_id.to_string()));
-    let p = listing_and_plan_for(ctx, rule, trash_run.as_deref(), Some(journal))?;
+    let p = plan_with(registry, rule, trash_run.as_deref(), Some(journal))?;
     let acts = p
         .items
         .iter()
@@ -166,22 +190,61 @@ fn run_with_id(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>)
     if acts == 0 {
         return Ok((0, 0));
     }
-    Ok((fs_sort::execute(&ctx.engine, rule, &p, journal, run_id)?, run_id))
+    Ok((fs_sort::execute(engine, rule, &p, journal, run_id)?, run_id))
+}
+
+fn busy(rule: &SortRule) -> FsError {
+    FsError::with_message(
+        FsErrorKind::Busy,
+        format!("“{}” is already running; try again when it has finished", rule.name),
+    )
 }
 
 /// A run started in the background (`trigger`: 1 catch-up, 2 schedule):
 /// as [`run`], and its result is reported through [`events_wait`] once the
 /// job ends.
+///
+/// S2: while another run of the rule is going (an arrival burst, a manual
+/// run, the catch-up) the request is not dropped: it waits for that run on
+/// its own thread and then runs ONCE (answer 0: nothing started now).
 pub fn run_reported(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>, trigger: i32) -> Result<u64, FsError> {
-    let (job, run_id) = run_with_id(ctx, rule, journal, trash)?;
-    if job > 0 {
-        let what = match trigger {
-            2 => "schedule",
-            _ => "catch-up",
-        };
-        report_when_done(ctx.engine.clone(), job, run_id, rule.id, journal.to_path_buf(), what);
+    let what = match trigger {
+        2 => "schedule",
+        _ => "catch-up",
+    };
+    match run_with_id(ctx, rule, journal, trash) {
+        Ok((job, run_id)) => {
+            if job > 0 {
+                report_when_done(ctx.engine.clone(), job, run_id, rule.id, journal.to_path_buf(), what);
+            }
+            Ok(job)
+        }
+        Err(e) if fs_sort::is_busy(&e) => {
+            requeue_once(ctx, rule.clone(), journal.to_path_buf(), trash.map(Path::to_path_buf), what);
+            Ok(0)
+        }
+        Err(e) => Err(e),
     }
-    Ok(job)
+}
+
+/// Waits (a check every 500 ms) for the rule's running job to end, then runs
+/// the rule once more and reports it; a second busy answer drops it (the
+/// next catch-up or slot covers it).
+fn requeue_once(ctx: &Ctx, rule: SortRule, journal: PathBuf, trash: Option<PathBuf>, what: &'static str) {
+    // Never dropped: a dropped `JobEngine` clone shuts the engine down
+    // (TODO(round4-engine)).
+    let engine = std::mem::ManuallyDrop::new(ctx.engine.clone());
+    let registry = std::sync::Arc::clone(&ctx.registry);
+    let _ = std::thread::Builder::new().name("blazer-sort-requeue".into()).spawn(move || {
+        while fs_sort::active_run(&engine, &journal, rule.id).is_some() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if let Ok((job, run_id)) = run_parts(&registry, &engine, &rule, &journal, trash.as_deref()) {
+            if job > 0 {
+                report_when_done((*engine).clone(), job, run_id, rule.id, journal.clone(), what);
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +474,10 @@ pub fn run_preview(ctx: &Ctx, plan_id: u64, rule: &SortRule, journal: &Path) -> 
     let errors = validate(rule);
     if let Some(first) = errors.first() {
         return Err(FsError::invalid_name(first));
+    }
+    // S2: refused while the rule runs; the preview stays for a later Run
+    if fs_sort::active_run(&ctx.engine, journal, rule.id).is_some() {
+        return Err(busy(rule));
     }
     let pv = previews().lock().unwrap_or_else(|e| e.into_inner()).remove(&plan_id);
     let Some(pv) = pv.filter(|pv| pv.made.elapsed() < PREVIEW_TTL) else {

@@ -283,3 +283,79 @@ fn m1_a_cancelled_replace_puts_the_old_file_back() {
     }
     assert!(cancelled_mid_item, "the cancel never hit the item (machine too fast?)");
 }
+
+// ---------------------------------------------------------------------------
+// S2: one active run per rule
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Catch-up and schedule plan the same Copy + Keep-both rule at once: the
+/// second run is refused while the first one goes, so every file is copied
+/// ONCE (before: `a (1).bin`, `y (1).pdf`).
+#[test]
+fn s2_a_second_run_of_a_busy_rule_is_refused() {
+    let f = fx();
+    std::fs::write(f.src.join("a.bin"), vec![1u8; 32 * 1024 * 1024]).unwrap();
+    std::fs::write(f.src.join("y.pdf"), b"y").unwrap();
+    let r = rule(5, &s(&f.src), &s(&f.dest), true, ConflictPolicy::RenameSuffix);
+    let first = preview(&r);
+    let second = preview(&r);
+    let e = engine();
+    let id = execute(&e, &r, &first, &f.journal, 40).unwrap();
+    e.pause(id);
+    let again = execute(&e, &r, &second, &f.journal, 41);
+    assert!(again.as_ref().is_err_and(is_busy), "{again:?}");
+    assert_eq!(active_run(&e, &f.journal, 5), Some(id));
+    // another rule is not held up
+    let other = rule(6, &s(&f.src), &s(&f.t.path().join("other")), true, ConflictPolicy::RenameSuffix);
+    let oid = execute(&e, &other, &preview(&other), &f.journal, 42).unwrap();
+    assert_eq!(wait(&e, oid), STATE_DONE);
+    e.resume(id);
+    assert_eq!(wait(&e, id), STATE_DONE);
+    assert_eq!(names(&f.dest), vec!["a.bin", "y.pdf"], "copied once");
+    assert_eq!(active_run(&e, &f.journal, 5), None);
+    // free again once it ended
+    let third = preview(&r);
+    let id3 = execute(&e, &r, &third, &f.journal, 43).unwrap();
+    assert_eq!(wait(&e, id3), STATE_DONE);
+}
+
+/// An arrival burst while a manual run of the same rule goes: the burst
+/// waits for it and then runs once; nothing is copied twice.
+#[test]
+fn s2_an_arrival_burst_waits_for_the_running_manual_run() {
+    let f = fx();
+    std::fs::write(f.src.join("a.bin"), vec![1u8; 32 * 1024 * 1024]).unwrap();
+    std::fs::write(f.src.join("y.pdf"), b"y").unwrap();
+    let mut r = rule(7, &s(&f.src), &s(&f.dest), true, ConflictPolicy::RenameSuffix);
+    r.triggers.on_arrival = Some(ArrivalCfg { quiet_ms: 200, settle_checks: 2 });
+    let e = engine();
+    let w = watch_rule(e.clone(), r.clone(), f.journal.clone()).unwrap();
+    let t0 = Instant::now();
+    while !w.status().ready && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let manual = preview(&r);
+    let id = execute(&e, &r, &manual, &f.journal, 50).unwrap();
+    e.pause(id);
+    std::fs::write(f.src.join("z.txt"), b"arrived").unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!f.dest.join("z.txt").exists(), "waits for the manual run");
+    e.resume(id);
+    assert_eq!(wait(&e, id), STATE_DONE);
+    let t0 = Instant::now();
+    while !f.dest.join("z.txt").exists() && t0.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(w);
+    assert_eq!(names(&f.dest), vec!["a.bin", "y.pdf", "z.txt"], "each file once");
+}

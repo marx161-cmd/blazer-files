@@ -990,10 +990,15 @@ class SorterUi(
                 NativeBridge.nativeSortRunPreview(Core.ctx, planId, stored!!.toJson().toByteArray(Charsets.UTF_8), journal)
             }.getOrNull()
             val error = if (bytes == null) Core.lastError() else null
+            // S2: the rule is running (a background run): said as it is, the preview stays
+            val busy = bytes == null && Core.lastErrorCode() == ERROR_BUSY
             val r = bytes?.let { runCatching { MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8))) }.getOrNull() }
             Core.main {
                 if (r == null) {
-                    toast(ctx.getString(R.string.sorter_preview_gone, error ?: ctx.getString(R.string.error_generic)))
+                    toast(
+                        if (busy) error ?: ctx.getString(R.string.error_generic)
+                        else ctx.getString(R.string.sorter_preview_gone, error ?: ctx.getString(R.string.error_generic))
+                    )
                     return@main
                 }
                 val job = MiniJson.long(r["job"])
@@ -1169,6 +1174,9 @@ class SorterUi(
 
         /** Marks a size field that is not a number. */
         const val BAD = -1L
+
+        /** `FsErrorKind::Busy`'s code: the rule's run is going (one run per rule). */
+        const val ERROR_BUSY = 23
 
         /** Bytes as MB text, exact (1 MB = 1,048,576 bytes); empty for null. */
         fun mb(bytes: Long?): String = bytes?.let {

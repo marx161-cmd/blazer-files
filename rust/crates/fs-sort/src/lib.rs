@@ -1530,6 +1530,21 @@ pub fn execute_keep(
     if journal.exists() {
         let _ = recover_kept(journal);
     }
+    // S2: ONE active run per rule, whoever asks (arrival burst, catch-up,
+    // schedule, Preview -> Run, the main button): every run goes through
+    // here, and the slot is held from this check until the job is submitted
+    // and recorded.  A second request while the rule's job runs is refused
+    // with `Busy` (the callers re-queue background requests once).
+    let mut slots = rule_slots().lock().unwrap_or_else(|e| e.into_inner());
+    let slot_key = (journal.to_path_buf(), rule.id);
+    if let Some(&job) = slots.get(&slot_key) {
+        if matches!(engine.state(job), Some(s) if !job_finished(s)) {
+            return Err(FsError::with_message(
+                fs_types::FsErrorKind::Busy,
+                format!("“{}” is already running; try again when it has finished", rule.name),
+            ));
+        }
+    }
     let keep_run: Option<PathBuf> = match (&rule.action, rule.conflict) {
         (Action::Move { dest } | Action::Copy { dest }, ConflictPolicy::Overwrite)
             if p.items.iter().any(|i| matches!(i.conflict, ConflictOutcome::Overwrite(_))) =>
@@ -1774,6 +1789,8 @@ pub fn execute_keep(
         items,
         sink: Some(sink),
     });
+    slots.insert(slot_key, job);
+    drop(slots);
     if let Some((kept_at, writer)) = kept_left {
         // The job's end (done, failed, cancelled — a panic in the engine
         // ends it as failed): every file still kept aside belongs to an
@@ -1798,6 +1815,23 @@ pub fn execute_keep(
         }
     }
     Ok(job)
+}
+
+/// The job of each rule's latest run, per journal (S2: [`execute_keep`]).
+fn rule_slots() -> &'static Mutex<HashMap<(PathBuf, RuleId), u64>> {
+    static S: std::sync::OnceLock<Mutex<HashMap<(PathBuf, RuleId), u64>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The job of `rule_id`'s run on `journal` while it is still going (S2).
+pub fn active_run(engine: &JobEngine, journal: &Path, rule_id: RuleId) -> Option<u64> {
+    let job = *rule_slots().lock().unwrap_or_else(|e| e.into_inner()).get(&(journal.to_path_buf(), rule_id))?;
+    matches!(engine.state(job), Some(s) if !job_finished(s)).then_some(job)
+}
+
+/// True for the error [`execute`] returns while the rule's run is going.
+pub fn is_busy(e: &FsError) -> bool {
+    matches!(e.kind, fs_types::FsErrorKind::Busy)
 }
 
 /// Runs of this process that may still have files kept aside
@@ -3538,12 +3572,17 @@ pub fn watch_rule_with(
                 batch.retain(|b| b.path != f.path);
                 batch.push(f);
             };
-            // Plans and starts one run of the batch; its job id.
+            // Plans and starts one run of the batch: its job id, or (S2:
+            // another run of this rule is going) that run's job and the
+            // files, which wait for it and then run once.
             let flush = |batch: Vec<ListedFile>,
                          tracker: &mut ArrivalTracker,
                          rels: &mut HashMap<String, String>,
                          last: &mut HashMap<String, LastIdent>|
-             -> Option<u64> {
+             -> Result<Option<u64>, (u64, Vec<ListedFile>)> {
+                if let Some(other) = active_run(&engine, &journal, rule.id) {
+                    return Err((other, batch));
+                }
                 let mut ready = Vec::with_capacity(batch.len());
                 for f in batch {
                     match std::fs::symlink_metadata(&f.path) {
@@ -3558,7 +3597,7 @@ pub fn watch_rule_with(
                 }
                 let listing = drop_undone(ready, &undone_files(&journal));
                 if listing.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
                 let now = SystemTime::now();
                 // R19-5: ids come from the journal's one allocator, so two
@@ -3575,12 +3614,19 @@ pub fn watch_rule_with(
                     ),
                     _ => plan(&rule, &listing, &DiskDestView, now),
                 };
-                let p = planned.ok()?;
+                let Ok(p) = planned else { return Ok(None) };
                 // Nothing to do (all skipped, nothing matching): no run.
                 if !p.items.iter().any(|i| !matches!(i.conflict, ConflictOutcome::Skip(_))) {
-                    return None;
+                    return Ok(None);
                 }
-                let job = execute(&engine, &rule, &p, &journal, run_id).ok()?;
+                let job = match execute(&engine, &rule, &p, &journal, run_id) {
+                    Ok(job) => job,
+                    Err(e) if is_busy(&e) => {
+                        let other = active_run(&engine, &journal, rule.id).unwrap_or(0);
+                        return Err((other, listing));
+                    }
+                    Err(_) => return Ok(None),
+                };
                 if let Some(hook) = &opts.on_run {
                     hook(job, run_id);
                 }
@@ -3595,7 +3641,7 @@ pub fn watch_rule_with(
                         ),
                     );
                 }
-                Some(job)
+                Ok(Some(job))
             };
             while !stop2.is_cancelled() {
                 // Idle: sleep until an event (or the stop's wake).  Only a
@@ -3742,7 +3788,17 @@ pub fn watch_rule_with(
                     if quiet || since.elapsed() >= batch_max {
                         let b = std::mem::take(&mut batch);
                         batch_since = None;
-                        running = flush(b, &mut tracker, &mut rels, &mut last);
+                        running = match flush(b, &mut tracker, &mut rels, &mut last) {
+                            Ok(job) => job,
+                            Err((other, back)) => {
+                                // re-queued: runs once that run has ended
+                                for f in back {
+                                    admit(f, &mut batch, &mut pending);
+                                }
+                                batch_since = Some(Instant::now());
+                                Some(other).filter(|j| *j > 0)
+                            }
+                        };
                     }
                 }
             }

@@ -17,11 +17,24 @@ use crate::abi::context_of;
 use crate::ctx::Ctx;
 
 /// 1 when the job's changed-path list was truncated, 0 when it is complete,
-/// -1 for a closed context.  An unknown (forgotten) job reports 0.
+/// -1 when it cannot tell: a closed context or a job the engine does not
+/// know (never submitted, or already forgotten).  An unknown job must never
+/// read as "complete": its empty change list would mark every item as done
+/// (copy) or as missing (move).
 #[no_mangle]
 pub extern "C" fn blazer_job_results_truncated(ctx: *mut Ctx, job: u64) -> i32 {
     catch_unwind(AssertUnwindSafe(|| match context_of(ctx) {
-        Some(c) => i32::from(c.engine.results_truncated(job)),
+        Some(c) => {
+            if c.engine.state(job).is_none() {
+                return -1;
+            }
+            let truncated = c.engine.results_truncated(job);
+            // Forgotten between the two calls: the flag read is meaningless.
+            if c.engine.state(job).is_none() {
+                return -1;
+            }
+            i32::from(truncated)
+        }
         None => -1,
     }))
     .unwrap_or(-1)

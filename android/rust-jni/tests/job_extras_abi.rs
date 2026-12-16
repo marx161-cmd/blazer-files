@@ -67,6 +67,9 @@ fn a_small_move_records_every_removed_source_untruncated() {
     let text = String::from_utf8_lossy(&res);
     assert!(text.contains(&*root.join("a.txt").to_string_lossy()));
     assert!(text.contains(&*root.join("d").to_string_lossy()));
+    // Once forgotten the job is unknown: "cannot tell", never "complete".
+    blazer_job_forget(ctx, job);
+    assert_eq!(blazer_job_results_truncated(ctx, job), -1);
     blazer_ctx_free(ctx);
 }
 
@@ -91,7 +94,8 @@ fn a_copy_over_the_cap_reports_truncation() {
 #[test]
 fn closed_context_and_unknown_job() {
     let ctx = blazer_ctx_new(1);
-    assert_eq!(blazer_job_results_truncated(ctx, 987_654), 0);
+    // An unknown job cannot tell: never 0 ("complete").
+    assert_eq!(blazer_job_results_truncated(ctx, 987_654), -1);
     blazer_ctx_free(ctx);
     assert_eq!(blazer_job_results_truncated(std::ptr::null_mut(), 1), -1);
 }

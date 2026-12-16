@@ -177,7 +177,9 @@ object NativeBridge {
 
     /**
      * 1 when the job's changed-path list ([nativeJobResults]) was cut at the
-     * core's cap, 0 when complete, -1 for a closed context (`job_extras.rs`).
+     * core's cap, 0 when complete, -1 when it cannot tell: a closed context or
+     * a job the core does not know (`job_extras.rs`).  Only 0 lets a retry
+     * be derived from the list ([dev.blazer.files.logic.RetryRules]).
      */
     external fun nativeJobResultsTruncated(ctx: Long, job: Long): Int
 

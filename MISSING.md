@@ -89,6 +89,28 @@ the editor now exposes what the core has (Advanced part, store line v3).
       `rust-jni/src/sorter.rs:90`). M-L
 - [x] Folder pickers in the editor instead of typed paths. S — 2026-12-16
 
+Known limits after the round-2 review fixes (2026-12-16, open):
+
+- [ ] The journal's `replaced` flag reflects the PREVIEW: a run of a preview
+      marks an item `replaced` when the preview planned a replace, even if the
+      destination changed (or vanished) between preview and run (`execute`'s
+      `planned_replace`, `fs-sort/src/lib.rs`). Undo reports from it. S
+- [ ] An app downgrade to a build before store line v3 drops every v3 rule
+      (`SortRuleSpec.decode` of the old build refuses 24 fields; the next
+      save then writes the list without them). Export first, or keep
+      decoding forward-compatible. S
+- [ ] RegEx switch exactness has two residuals: (1) a name holding a literal
+      `*`: `fs_sort::glob_match` lets a pattern `*` facing a name `*` match it
+      as a plain character (`*x` does not match `*ax`), the RegEx does not —
+      changing `glob_match` would change what existing rules match; FAT/exFAT
+      cards cannot hold such names; (2) Unicode case mapping beyond simple
+      1:1 folding (Turkish İ/ı, final sigma, long s): the wildcard lower-cases
+      the whole name, the RegEx folds per character. S
+- [ ] Per-volume trash for a multi-source Delete rule (internal storage + SD
+      card) is unit-tested with two stand-in folders on one file system only;
+      that the rename stays on the card (no copy, same inode) needs a phone
+      with an SD card. S
+
 ## 3. Provider / picker contract
 
 - [ ] Append (`wa`) on network places (`rust-jni/src/doc.rs:176-181`). M

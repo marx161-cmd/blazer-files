@@ -205,6 +205,7 @@ object IconTable {
         RESUME("ic_daemon_resume", ActionKind.NORMAL),
         REPLACE("ic_daemon_replace", ActionKind.DESTRUCTIVE),
         ADD_PLACE("ic_daemon_network", ActionKind.NORMAL),
+        SHARE("ic_daemon_share", ActionKind.NORMAL),
     }
 
     fun drawableForAction(action: Action): Int = drawableOf(action.drawable)
@@ -255,6 +256,7 @@ object IconTable {
         "ic_daemon_pause" to R.drawable.ic_daemon_pause,
         "ic_daemon_resume" to R.drawable.ic_daemon_resume,
         "ic_daemon_replace" to R.drawable.ic_daemon_replace,
+        "ic_daemon_share" to R.drawable.ic_daemon_share,
     )
 
     /** Every drawable name this table can produce (used by the completeness test). */

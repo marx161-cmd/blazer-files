@@ -82,6 +82,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
          * ([openTargetOf]); [chooser] = "Open with…" (always the chooser).
          */
         fun onOpenRequested(source: PaneFragment, row: Row, chooser: Boolean) {}
+        /** Share [row] alone, or the ticked files when [row] is null (ACTION_SEND). */
+        fun onShareRequested(source: PaneFragment, row: Row?) {}
     }
 
     /** Picker face hook: return true from onFile to consume the click. */
@@ -1326,6 +1328,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             if (!row.isDir()) {
                 actions.add(getString(R.string.action_open) to { host.onOpenRequested(this, row, false) })
                 actions.add(getString(R.string.action_open_with) to { host.onOpenRequested(this, row, true) })
+                actions.add(getString(R.string.action_share) to { host.onShareRequested(this, row) })
             }
             actions.add(getString(R.string.action_properties) to { selectOnly(row); host.onPropertiesRequested(this) })
             actions.add(getString(R.string.action_copy) to { selectOnly(row); host.onCopyRequested(this, false) })
@@ -1348,6 +1351,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (!row.isDir() && !inArchive) {
             actions.add(getString(R.string.action_open) to { host.onOpenRequested(this, row, false) })
             actions.add(getString(R.string.action_open_with) to { host.onOpenRequested(this, row, true) })
+            actions.add(getString(R.string.action_share) to { host.onShareRequested(this, row) })
         }
         actions.add(getString(R.string.action_properties) to { selectOnly(row); host.onPropertiesRequested(this) })
         if (!inArchive) {

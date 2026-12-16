@@ -77,6 +77,11 @@
             <TextView style="@style/StripLabel" android:text="@string/action_properties" />
         </LinearLayout>
 
+        <LinearLayout android:id="@+id/strip_share" style="@style/StripItem">
+            <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_share" />
+            <TextView style="@style/StripLabel" android:text="@string/action_share" />
+        </LinearLayout>
+
         <LinearLayout android:id="@+id/strip_search" style="@style/StripItem">
             <ImageView style="@style/StripIcon" android:src="@drawable/ic_daemon_search" />
             <TextView style="@style/StripLabel" android:text="@string/action_search" />

@@ -53,6 +53,7 @@
     <string name="action_ok">OK</string>
     <string name="action_open">Open</string>
     <string name="action_open_with">Open with…</string>
+    <string name="action_share">Share</string>
     <string name="open_no_app">No app can open this file</string>
     <string name="open_not_possible">This file cannot be handed to another app</string>
     <string name="open_in_archive">Files inside an archive cannot be opened; copy them out first</string>

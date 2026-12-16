@@ -69,6 +69,7 @@ SOURCES = {
     "pause": "actions/media-playback-pause.svg",
     "resume": "actions/media-playback-start.svg",
     "replace": "actions/edit-find-replace.svg",
+    "share": "actions/document-share.svg",
 }
 
 WHITE = "#FFFFFFFF"
@@ -115,7 +116,7 @@ def transform_group(t):
         sx = float(m.group(1))
         sy = float(m.group(2)) if m.group(2) is not None else sx
         return {"android:scaleX": fmt(sx), "android:scaleY": fmt(sy)}, None
-    m = re.fullmatch(r"translate\(\s*([-\d.]+)(?:\s*,\s*([-\d.]+))?\s*\)", t)
+    m = re.fullmatch(r"translate\(\s*([-\d.]+)(?:(?:\s*,\s*|\s+)([-\d.]+))?\s*\)", t)
     if m:
         tx = float(m.group(1))
         ty = float(m.group(2)) if m.group(2) is not None else 0.0

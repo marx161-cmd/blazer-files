@@ -82,4 +82,21 @@ class OpenRulesTest {
         assertFalse(OpenRules.grantsWrite(OpenRules.KIND_HOST, netWrites = true, immich = false))
         assertFalse(OpenRules.grantsWrite(OpenRules.KIND_ARCHIVE, netWrites = true, immich = false))
     }
+
+    @Test
+    fun shareFilesOnly() {
+        val local = OpenRules.KIND_LOCAL
+        assertEquals(null, OpenRules.shareProblem(listOf(false, false), listOf(local, OpenRules.KIND_NET)))
+        assertEquals("Folders cannot be shared", OpenRules.shareProblem(listOf(false, true), listOf(local, local)))
+        assertTrue(OpenRules.shareProblem(emptyList(), emptyList()) != null)
+        assertTrue(OpenRules.shareProblem(listOf(false), listOf(OpenRules.KIND_ARCHIVE)) != null)
+    }
+
+    @Test
+    fun shareTypeIsTheCommonOne() {
+        assertEquals("image/jpeg", OpenRules.commonMime(listOf("image/jpeg", "IMAGE/JPEG")))
+        assertEquals("image/*", OpenRules.commonMime(listOf("image/jpeg", "image/png")))
+        assertEquals("*/*", OpenRules.commonMime(listOf("image/jpeg", "video/mp4")))
+        assertEquals("*/*", OpenRules.commonMime(emptyList()))
+    }
 }

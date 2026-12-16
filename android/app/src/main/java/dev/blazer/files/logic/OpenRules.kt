@@ -90,4 +90,31 @@ object OpenRules {
         KIND_NET -> netWrites && !immich
         else -> false
     }
+
+    /**
+     * Why the ticked entries cannot be shared, or null.  Files only: a folder
+     * has no single stream to send; files inside an archive have no document.
+     */
+    fun shareProblem(isDir: List<Boolean>, kinds: List<Int>): String? = when {
+        isDir.isEmpty() -> "Nothing selected"
+        isDir.any { it } -> "Folders cannot be shared"
+        kinds.any { !canOpenKind(it) } -> "Files inside an archive cannot be shared"
+        else -> null
+    }
+
+    /**
+     * The one type an ACTION_SEND(_MULTIPLE) carries: the common type when all
+     * agree, the family with a `*` subtype when only the family agrees
+     * (`image/` + `*`), anything (`*` + `/` + `*`) otherwise.
+     */
+    fun commonMime(mimes: List<String>): String {
+        if (mimes.isEmpty()) return "*/*"
+        val first = mimes[0].lowercase(Locale.ROOT)
+        if (mimes.all { it.lowercase(Locale.ROOT) == first }) return first
+        val family = first.substringBefore('/')
+        if (family.isNotEmpty() && mimes.all { it.lowercase(Locale.ROOT).substringBefore('/') == family }) {
+            return "$family/*"
+        }
+        return "*/*"
+    }
 }

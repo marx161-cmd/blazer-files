@@ -1,6 +1,8 @@
 package dev.blazer.files.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -42,6 +44,7 @@ import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.PaneLocation
 import dev.blazer.files.logic.NetStates
 import dev.blazer.files.logic.NetPlaces
+import dev.blazer.files.logic.OpenRules
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceError
@@ -165,6 +168,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 R.id.strip_paste,
                 R.id.strip_rename,
                 R.id.strip_delete,
+                R.id.strip_share,
             )) {
                 findViewById<View>(id).visibility = View.GONE
             }
@@ -347,6 +351,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         findViewById<View>(R.id.strip_rename).setOnClickListener { onRenameRequested(actingFragment()) }
         findViewById<View>(R.id.strip_delete).setOnClickListener { onDeleteRequested(actingFragment()) }
         findViewById<View>(R.id.strip_properties).setOnClickListener { onPropertiesRequested(actingFragment()) }
+        findViewById<View>(R.id.strip_share).setOnClickListener { onShareRequested(actingFragment(), null) }
         findViewById<View>(R.id.strip_search).setOnClickListener { onSearchRequested(actingFragment()) }
         findViewById<View>(R.id.strip_hidden).setOnClickListener { onHiddenToggled(actingFragment()) }
         findViewById<View>(R.id.strip_select_all).setOnClickListener {
@@ -901,6 +906,47 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     override fun onOpenRequested(source: PaneFragment, row: Row, chooser: Boolean) {
         val target = source.openTargetOf(row) ?: return
         startView(target, row.name(), chooser)
+    }
+
+    /**
+     * Share the [row] (row menu) or the ticked files (strip): ACTION_SEND for
+     * one, ACTION_SEND_MULTIPLE for several, our provider's URIs in
+     * EXTRA_STREAM and in ClipData, READ granted.  Files only.
+     */
+    override fun onShareRequested(source: PaneFragment, row: Row?) {
+        if (isPicker()) return
+        val targets = ArrayList<PaneFragment.OpenTarget>()
+        if (row != null) {
+            targets.add(source.openTargetOf(row) ?: return)
+        } else {
+            val selected = source.selectedItems()
+            OpenRules.shareProblem(selected.map { it.isDir }, selected.map { it.kind })?.let {
+                toast(it)
+                return
+            }
+            for (item in selected) targets.add(source.openTargetOf(item.pathBytes, item.kind, item.name) ?: return)
+        }
+        val mime = OpenRules.commonMime(targets.map { it.mime })
+        val uris = ArrayList(targets.map { it.uri })
+        val send = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        }
+        send.type = mime
+        // The grant travels with ClipData (EXTRA_STREAM alone is not granted
+        // on every path through the chooser).
+        val clip = ClipData(ClipDescription(null, arrayOf(mime)), ClipData.Item(uris[0]))
+        for (i in 1 until uris.size) clip.addItem(ClipData.Item(uris[i]))
+        send.clipData = clip
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(Intent.createChooser(send, getString(R.string.action_share)))
+        } catch (e: android.content.ActivityNotFoundException) {
+            toast(getString(R.string.open_no_app))
+        } catch (e: SecurityException) {
+            toast(getString(R.string.open_not_possible))
+        }
     }
 
     private fun startView(target: PaneFragment.OpenTarget, title: String, chooser: Boolean) {

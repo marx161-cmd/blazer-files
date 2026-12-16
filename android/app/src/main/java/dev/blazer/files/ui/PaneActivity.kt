@@ -148,11 +148,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
         val fm = supportFragmentManager
         paneA = fm.findFragmentByTag(TAG_A) as? PaneFragment
-            ?: PaneFragment.newInstance(0, initialPath()).also {
+            ?: PaneFragment.newInstance(0, initialPath(), isPicker()).also {
                 fm.beginTransaction().add(R.id.pane_a, it, TAG_A).commitNow()
             }
         val restoredB = fm.findFragmentByTag(TAG_B) as? PaneFragment
-        paneB = restoredB ?: PaneFragment.newInstance(1, initialPath()).also {
+        paneB = restoredB ?: PaneFragment.newInstance(1, initialPath(), isPicker()).also {
             fm.beginTransaction().add(R.id.pane_b, it, TAG_B).commitNow()
         }
         // Pane B opens on the desktop's home (plan 2026-11-30-network-places):

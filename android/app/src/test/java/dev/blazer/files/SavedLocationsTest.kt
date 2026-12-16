@@ -112,4 +112,13 @@ class SavedLocationsTest {
         assertEquals("DCIM", local("/storage/emulated/0/DCIM").label)
         assertEquals("/", root("/").label)
     }
+
+    @Test fun only_a_browser_pane_records_recents_or_edits_favourites() {
+        assertTrue(SavedLocations.browserPane(pickerArgument = false, pickHandlerSet = false))
+        // The picker's panes are created (and navigate) before the handler is
+        // attached: the creation argument alone already says "picker".
+        assertFalse(SavedLocations.browserPane(pickerArgument = true, pickHandlerSet = false))
+        assertFalse(SavedLocations.browserPane(pickerArgument = true, pickHandlerSet = true))
+        assertFalse(SavedLocations.browserPane(pickerArgument = false, pickHandlerSet = true))
+    }
 }

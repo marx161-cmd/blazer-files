@@ -129,6 +129,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     var pickHandler: PickHandler? = null
 
+    /**
+     * A browser pane (not a picker's).  Decided by the fragment argument set
+     * before the pane is committed — `commitNow()` runs the pane's first
+     * navigation before the picker attaches [pickHandler] — and by the handler
+     * once it is there ([SavedLocations.browserPane]).
+     */
+    private val isBrowserPane: Boolean
+        get() = SavedLocations.browserPane(arguments?.getBoolean(KEY_PICKER) == true, pickHandler != null)
+
     /** Picker mode hides files that cannot be picked; directories stay. */
     var pickFilter: ((Row) -> Boolean)? = null
 
@@ -1408,7 +1417,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (row.isRootRow && row.root!!.isFavourites) {
             // A picker only navigates through favourites: no menu there.
             val fav = row.root.favourite ?: return false
-            if (pickHandler != null) return false
+            if (!isBrowserPane) return false
             host.onFavouriteLongPress(this, fav, !row.root.dimmed)
             return true
         }
@@ -1441,7 +1450,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private fun tickRangeTo(row: Row) {
         val ph = pickHandler
         // A picker that asked for one document has no range (PickSelectRules).
-        if (!PickSelectRules.bulkAllowed(ph != null, ph?.allowsBulk() == true)) {
+        if (!PickSelectRules.bulkAllowed(!isBrowserPane, ph?.allowsBulk() == true)) {
             toast("Pick one file")
             return
         }
@@ -1724,7 +1733,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     /** "Add to favourites" / "Remove from favourites" for a folder row (never in a picker). */
     private fun addFavouriteAction(row: Row, actions: MutableList<Pair<String, () -> Unit>>) {
-        if (pickHandler != null || !row.isDir() || row.isSearchRow) return
+        if (!isBrowserPane || !row.isDir() || row.isSearchRow) return
         val loc = savedLocationOf(row) ?: return
         val list = favouriteList()
         if (loc in list) {
@@ -1747,7 +1756,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * SAF tree (the other pane could not read them), never in a picker.
      */
     private fun addOtherPaneAction(row: Row, actions: MutableList<Pair<String, () -> Unit>>) {
-        if (pickHandler != null || row.isRootRow) return
+        if (!isBrowserPane || row.isRootRow) return
         val kind = kindOfSelection(row)
         val folder = if (row.isDir()) row.pathBytes else row.parentPath
         val place = if (kind == Core.KIND_NET) placeFor(row.parentPath) else null
@@ -1771,6 +1780,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private val recentCheck = Runnable {
         val due = recentDue ?: return@Runnable
         recentDue = null
+        // Re-checked here: the gate may have become known after scheduling.
+        if (!isBrowserPane) return@Runnable
         if (!ready() || isSearching() || dirs[currentDir]?.error != null) return@Runnable
         if (currentSaved() != due) return@Runnable
         val live = NetSession.places.map { it.id }.toSet()
@@ -1784,7 +1795,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * only: a picker never writes the list.
      */
     private fun scheduleRecent() {
-        if (pickHandler != null || !ready()) return
+        if (!isBrowserPane || !ready()) return
         val loc = currentSaved() ?: return
         if (loc == recentDue) return
         recentDue = loc
@@ -2691,6 +2702,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         private const val KEY_CURRENT = "current"
         private const val KEY_CURRENT_BYTES = "current_bytes"
         private const val KEY_INDEX = "pane_index"
+        private const val KEY_PICKER = "pane_picker"
         private const val POLL_MS = 500L
         private const val DEBOUNCE_MS = 250L
         private const val SEARCH_LIMIT = 5000
@@ -2702,11 +2714,12 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         /** Not a real folder: the "Favourites" header row's path. */
         private const val FAVOURITES_PATH = "//favourites"
 
-        fun newInstance(index: Int, start: String?): PaneFragment {
+        fun newInstance(index: Int, start: String?, picker: Boolean): PaneFragment {
             val f = PaneFragment()
             f.paneIndex = index
             val args = Bundle()
             args.putInt(KEY_INDEX, index)
+            args.putBoolean(KEY_PICKER, picker)
             if (start != null) args.putString(KEY_CURRENT, start)
             f.arguments = args
             return f

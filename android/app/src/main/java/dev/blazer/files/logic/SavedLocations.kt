@@ -69,6 +69,16 @@ object SavedLocations {
     const val RECENT_DWELL_MS = 1500L
 
     /**
+     * True for a browser pane: only it records recent locations or edits
+     * favourites.  [pickerArgument] is fixed when the pane is created (its
+     * fragment argument, set before the commit); [pickHandlerSet] is the
+     * picker's handler, which is attached only after the pane exists — so it
+     * alone can never be the gate, either one marks a picker.
+     */
+    fun browserPane(pickerArgument: Boolean, pickHandlerSet: Boolean): Boolean =
+        !pickerArgument && !pickHandlerSet
+
+    /**
      * True when a folder can be saved: a folder the pane reads by itself
      * (phone storage, the root daemon, a network place) — not inside an
      * archive, not a SAF host tree, not a search hit, and a network folder

@@ -115,7 +115,10 @@ class SorterRound2Test {
         for (w in listOf("*.tmp", "a?c", "x(1)[2]{3}^$|+.y", "/cache/", "a/b*/")) {
             assertEquals(w, wc(re(w, true)!!, true).text)
         }
-        assertEquals(listOf("a", "b c"), SortPatterns.lines("  a \n\n b c\n"))
+        // only line breaks separate lines; spaces stay (`^ ` = a name starting with a space)
+        assertEquals(listOf("  a ", " b c", "^ ", "  "), SortPatterns.lines("  a \n\n b c\r\n^ \n  \n"))
+        assertTrue(SortPatterns.isFolderLine("x/", regex = false))
+        assertFalse(SortPatterns.isFolderLine("x/ ", regex = false))
         assertTrue(SortPatterns.isFolderLine("x/", regex = true))
         assertFalse(SortPatterns.isFolderLine("x\\/", regex = true))
         assertTrue(SortPatterns.isFolderLine("x\\/", regex = false))

@@ -1,5 +1,6 @@
 package dev.blazer.files
 
+import dev.blazer.files.logic.MiniJson
 import dev.blazer.files.logic.SortPatterns
 import dev.blazer.files.logic.SortRuleSpec
 import org.junit.Assert.assertEquals
@@ -109,6 +110,31 @@ class SortPatternsExactTest {
         assertNull(SortPatterns.convert("IMG_*\n/", folders = true, toRegex = true).text)
         // fully empty lines stay
         assertEquals("(?s)^a$\n\n(?s)^b$", SortPatterns.convert("a\n\nb", folders = false, toRegex = true).text)
+    }
+
+    /** Through the host library: what the editor saves keeps its spaces; blank lines are errors at save. */
+    @Test
+    fun spacesReachRustAndBlankLinesAreErrorsAtSave() {
+        HostTestSupport.requireLibrary()
+        val base = SortRuleSpec(
+            id = 1, name = "p", source = "/storage/emulated/0/Download", recursive = false,
+            action = SortRuleSpec.Act.DELETE, dest = "", template = "", extensions = emptyList(),
+            kinds = emptyList(), conflict = SortRuleSpec.Conflict.KEEP_BOTH, minAgeDays = null,
+        )
+        fun errors(r: SortRuleSpec) = MiniJson.arr(
+            MiniJson.obj(MiniJson.parse(String(NativeBridge.nativeSortValidate(r.toJson().toByteArray())!!)))["errors"]
+        )
+        val spaced = base.copy(namePatterns = SortPatterns.lines("^ \n\nx"), nameRegex = true)
+        assertEquals(listOf("^ ", "x"), spaced.namePatterns)
+        assertTrue(spaced.toJson().contains("\"Regexes\":[\"^ \",\"x\"]"))
+        assertEquals(0, errors(spaced).size)
+        for (bad in listOf(
+            base.copy(namePatterns = SortPatterns.lines("a\n  ")),
+            base.copy(excludePatterns = SortPatterns.lines("/")),
+            base.copy(excludePatterns = SortPatterns.lines("*.tmp\n /"), excludeRegex = true),
+        )) {
+            assertTrue(bad.toJson(), errors(bad).isNotEmpty())
+        }
     }
 
     @Test

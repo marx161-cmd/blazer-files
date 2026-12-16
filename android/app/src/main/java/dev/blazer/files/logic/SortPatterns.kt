@@ -2,8 +2,10 @@ package dev.blazer.files.logic
 
 /**
  * The sorter's pattern boxes, following FilePipe's convention (3.14):
- * - one pattern per line; lines are trimmed, blank lines ignored, commas are
- *   ordinary characters;
+ * - one pattern per line; only the line break separates lines (spaces are
+ *   part of a pattern: `^ ` = a name starting with a space), fully empty lines
+ *   are skipped, commas are ordinary characters; a line of spaces only is an
+ *   error at save (Rust validates);
  * - one RegEx switch per box: off = wildcards (`*` any run, `?` one
  *   character, the whole name, case-insensitive), on = regular expressions
  *   (found anywhere in the name, case-insensitive);
@@ -38,13 +40,11 @@ object SortPatterns {
     /** Every converted RegEx starts with this: `.` matches any character, line breaks too. */
     const val DOT_ALL = "(?s)"
 
-    /** The patterns of a box: trimmed, non-blank lines. */
-    fun lines(text: String): List<String> = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    /** The patterns of a box: its lines, without the line breaks; fully empty lines skipped. */
+    fun lines(text: String): List<String> = text.lines().filter { it.isNotEmpty() }
 
-    fun isFolderLine(line: String, regex: Boolean): Boolean {
-        val t = line.trim()
-        return t.endsWith("/") && (!regex || !t.endsWith("\\/"))
-    }
+    fun isFolderLine(line: String, regex: Boolean): Boolean =
+        line.endsWith("/") && (!regex || !line.endsWith("\\/"))
 
     /** An Exclude box split into file-name lines and folder lines (folder lines keep their `/`). */
     fun splitExclude(lines: List<String>, regex: Boolean): Pair<List<String>, List<String>> =

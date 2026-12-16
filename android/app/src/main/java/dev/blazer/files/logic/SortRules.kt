@@ -111,7 +111,7 @@ data class SortRuleSpec(
         append(",\"name\":").append(if (namePatterns.isEmpty()) "null" else pattern(namePatterns, nameRegex))
         append(",\"exclude\":[").append(if (fileEx.isEmpty()) "" else pattern(fileEx, excludeRegex)).append(']')
         append(",\"exclude_dirs\":[")
-            .append(if (folderEx.isEmpty()) "" else pattern(folderEx.map { it.trim().trimEnd('/') }, excludeRegex))
+            .append(if (folderEx.isEmpty()) "" else pattern(folderEx.map { it.trimEnd('/') }, excludeRegex))
             .append(']')
         append(",\"min_size\":").append(minSizeBytes?.toString() ?: "null")
         append(",\"max_size\":").append(maxSizeBytes?.toString() ?: "null")

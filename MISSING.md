@@ -45,10 +45,8 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
       prefs today, `logic/PlaceStore.kt:26`). M
 - [ ] SPEC §4.2 extras: BLAKE3 check after copy, tabs, drag between panes,
       launcher shortcuts. L
-- [ ] File index / instant search (twig's `tools/twig-index` writes
-      `.twigindex.db` on a server; a nightly run on comrade + a reader in our
-      core would give offline browse/search of SMB/SFTP). L — owner decides
-- [ ] RAR reading (twig: unrar5j, Java). M — owner decides
+Dropped by the owner 2026-12-16 (do not reopen): twig server index / offline
+search of SMB/SFTP data, RAR reading.
 
 Skipped on purpose (twig-only): Markdown/PDF/text viewers, Wi-Fi sharing,
 customizable menus, SQLite editor, NFS.
@@ -137,8 +135,7 @@ empty (`logic/SortRules.kt:63-86`).
 ## 6. Housekeeping
 
 - [x] `main` fast-forwarded to the ROM commit line (2026-12-16, local only).
-- [ ] Push `main`; delete merged branches `step4-ui`, `step5`, `step6-immich`
-      (owner's word).
+- [x] `main` pushed, merged branches deleted (local + GitHub, default branch = main), 2026-12-16.
 - [ ] Stale docs: `android/README.md` (:105, :137, :176-178, :187),
       `~/homelab/docs-consolidated/80-pixel-apps.md` "Blazer Files",
       `70-crdroid-rom.md` (:185, :203), manifest comment
@@ -150,8 +147,7 @@ empty (`logic/SortRules.kt:63-86`).
 ## 7. Open questions for the owner
 
 1. ACTION_PICK image/video: tap "Always -> Files" once in the chooser?
-2. Immich smart search: `immich-ml-baremetal.service` on comrade is inactive
-   since 2026-12-08 01:15, so search gives file-name hits only. Keep it running?
+2. (answered 12-16: yes) `immich-ml-baremetal.service` restarted 12-16; it had been inactive since 12-08 01:15.
 3. Retire MiXplorer from the ROM (SPEC milestone 4)?
 4. Prove Immich provider uploads (needs a small probe app)?
-5. twig index and RAR: wanted?
+5. (answered 12-16: no to both.)

@@ -1677,7 +1677,8 @@ fn line_run_id(l: &JournalLine) -> u64 {
 /// Drops every run older than `max_age` at `now` from the journal (a run id
 /// is its start time in milliseconds) and returns how many runs went.  Kept
 /// whatever their age: a run whose trash folder (`…/<run id>` among its
-/// destinations) still exists — it can still be undone — and a run with an
+/// destinations) is not definitely gone — it can still be undone; a volume
+/// that is unmounted or unreadable right now keeps it — and a run with an
 /// undone item whose file still sits unchanged where the undo put it (the
 /// on-arrival rules read those lines to leave such a file alone,
 /// [`undone_files`]).  Torn lines stay.  The file is rewritten atomically
@@ -1717,7 +1718,7 @@ pub fn prune_journal(journal: &Path, now: SystemTime, max_age: Duration) -> Resu
                 let id = h.run_id.to_string();
                 if h.dest_roots.iter().any(|d| {
                     let p = Path::new(d);
-                    p.file_name().map(|n| n == id.as_str()).unwrap_or(false) && p.exists()
+                    p.file_name().map(|n| n == id.as_str()).unwrap_or(false) && !trash_surely_gone(p)
                 }) {
                     keep.insert(h.run_id);
                 }
@@ -1772,6 +1773,25 @@ pub fn prune_journal(journal: &Path, now: SystemTime, max_age: Duration) -> Resu
         return Err(FsError::from_io(&e, None));
     }
     Ok(drop.len())
+}
+
+/// True only when a run's trash folder (`<volume>/.blazer-trash/<run id>`) is
+/// definitely gone: looking it up says NotFound while its volume root (the
+/// folder holding the trash root) is there and readable.  An unmounted SD
+/// card, a volume not readable right now, or any other error keeps the run
+/// (and so its undo and its trash, which expiry finds through the journal).
+fn trash_surely_gone(run_dir: &Path) -> bool {
+    match std::fs::symlink_metadata(run_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    let Some(volume) = run_dir.parent().and_then(|t| t.parent()) else {
+        return false;
+    };
+    match std::fs::metadata(volume) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(volume).is_ok(),
+        _ => false,
+    }
 }
 
 /// When a file that is rejected now only for being younger than the rule's

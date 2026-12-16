@@ -63,3 +63,45 @@ fn the_same_source_twice_is_refused_in_any_spelling() {
     let r = rule_with_sources(&[(&s(&real), false), (&s(&link), false)]);
     assert!(plan(&r, &[], &DiskDestView, SystemTime::now()).is_err());
 }
+
+fn start_line(run_id: u64, dest_roots: &[String]) -> String {
+    serde_json::json!({"Start":{"run_id":run_id,"rule_id":1,"rule_name":"r","dest_roots":dest_roots,"created_dirs":[]}})
+        .to_string()
+}
+
+/// A trash folder that cannot be seen right now (volume unmounted, or not
+/// readable) keeps its run; only NotFound with the volume root present drops it.
+#[test]
+fn prune_keeps_a_run_whose_trash_volume_is_missing_or_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let journal = t.path().join("journal.jsonl");
+    let now = SystemTime::now();
+    let base = now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64 - 100 * 86_400_000;
+    let (unmounted, locked, gone) = (base, base + 1, base + 2);
+    // an SD card that is not mounted: the volume root itself is missing
+    let unmounted_dir = t.path().join("storage/ABCD-1234/.blazer-trash").join(unmounted.to_string());
+    // a volume that is there but cannot be read
+    let locked_vol = t.path().join("locked");
+    std::fs::create_dir_all(locked_vol.join(".blazer-trash").join(locked.to_string())).unwrap();
+    let locked_dir = locked_vol.join(".blazer-trash").join(locked.to_string());
+    // a volume that is there and readable, the run's trash folder emptied away
+    let vol = t.path().join("vol");
+    std::fs::create_dir_all(vol.join(".blazer-trash")).unwrap();
+    let gone_dir = vol.join(".blazer-trash").join(gone.to_string());
+    let lines = [
+        start_line(unmounted, &[s(&unmounted_dir)]),
+        start_line(locked, &[s(&locked_dir)]),
+        start_line(gone, &[s(&gone_dir)]),
+    ];
+    std::fs::write(&journal, lines.join("\n") + "\n").unwrap();
+    std::fs::set_permissions(&locked_vol, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let dropped = prune_journal(&journal, now, JOURNAL_MAX_AGE);
+    std::fs::set_permissions(&locked_vol, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ids: Vec<u64> = journal_runs(&journal).unwrap().iter().map(|r| r.run_id).collect();
+    // (as root, mode 000 locks nothing: the folder is simply found and kept)
+    assert_eq!(dropped.unwrap(), 1);
+    assert!(ids.contains(&unmounted), "unmounted volume dropped its run: {ids:?}");
+    assert!(ids.contains(&locked), "unreadable volume dropped its run: {ids:?}");
+    assert!(!ids.contains(&gone), "a trash folder surely gone keeps its run: {ids:?}");
+}

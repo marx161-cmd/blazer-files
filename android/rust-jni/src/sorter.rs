@@ -327,8 +327,9 @@ fn watchers() -> &'static Mutex<HashMap<u64, fs_sort::RuleWatcher>> {
 
 static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
 
-/// Start watching a rule's source folders (inotify; idle costs no wake-ups).
-/// Each file that arrives and settles is planned and run like a manual run
+/// Start watching a rule's source folders (inotify, subfolders included for
+/// a recursive source; idle costs no wake-ups).  The files of one burst of
+/// arrivals, once settled, are planned and run as ONE run like a manual run
 /// (minimum age respected, journal + undo); a Delete rule goes to the trash.
 /// Returns a watch id for [`watch_stop`].
 pub fn watch_start(ctx: &Ctx, rule: SortRule, journal: &Path, trash: Option<&Path>) -> Result<u64, FsError> {

@@ -417,3 +417,71 @@ fn a_vanished_candidate_is_forgotten() {
     assert!(wait_for(&f.dest.join("real.pdf"), 10));
     drop(w);
 }
+
+// ---------------------------------------------------------------------------
+// Item 3: one run per burst of arrivals.
+
+/// Twenty files landing together are ONE run (one journal entry); a later
+/// burst is a second run.
+#[test]
+fn a_burst_of_arrivals_is_one_run() {
+    let f = fx();
+    let mut r = move_rule(1, &s(&f.src), &s(&f.dest), ConflictPolicy::RenameSuffix);
+    arrival(&mut r, 150);
+    let w = watch_rule(engine(), r, f.journal.clone()).unwrap();
+    wait_ready(&w);
+    for i in 0..20 {
+        std::fs::write(f.src.join(format!("a{i:02}.pdf")), b"burst one").unwrap();
+    }
+    assert!(wait_for(&f.dest.join("a19.pdf"), 10));
+    let t0 = Instant::now();
+    while names(&f.dest).len() < 20 && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(800));
+    for i in 0..5 {
+        std::fs::write(f.src.join(format!("b{i}.pdf")), b"burst two").unwrap();
+    }
+    assert!(wait_for(&f.dest.join("b4.pdf"), 10));
+    std::thread::sleep(Duration::from_millis(500));
+    drop(w);
+    let runs = journal_runs(&f.journal).unwrap();
+    let mut done: Vec<usize> = runs.iter().map(|r| r.done).collect();
+    done.sort();
+    assert_eq!(done, vec![5, 20], "{runs:?}");
+}
+
+/// A file still being written is not moved half-written; while it is, a file
+/// that settled long ago still runs once the batch's maximum wait is over.
+#[test]
+fn a_growing_file_waits_and_the_batch_has_a_maximum_wait() {
+    let f = fx();
+    let mut r = move_rule(1, &s(&f.src), &s(&f.dest), ConflictPolicy::RenameSuffix);
+    arrival(&mut r, 150); // batch: quiet 225 ms, max 2.25 s
+    let w = watch_rule(engine(), r, f.journal.clone()).unwrap();
+    wait_ready(&w);
+    std::fs::write(f.src.join("early.pdf"), b"early").unwrap();
+    let grow = f.src.join("growing.mkv");
+    let mut file = std::fs::File::create(&grow).unwrap();
+    let t0 = Instant::now();
+    let mut early_at = None;
+    let mut written = 0usize;
+    use std::io::Write;
+    while t0.elapsed() < Duration::from_millis(4000) {
+        file.write_all(&[7u8; 4096]).unwrap();
+        file.flush().unwrap();
+        written += 4096;
+        if early_at.is_none() && f.dest.join("early.pdf").exists() {
+            early_at = Some(t0.elapsed());
+        }
+        assert!(!f.dest.join("growing.mkv").exists(), "moved while still being written");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(file);
+    let early_at = early_at.expect("the settled file waited for the growing one");
+    assert!(early_at < Duration::from_millis(3500), "max wait not honoured: {early_at:?}");
+    assert!(wait_for(&f.dest.join("growing.mkv"), 10));
+    assert_eq!(std::fs::metadata(f.dest.join("growing.mkv")).unwrap().len() as usize, written);
+    drop(w);
+    assert_eq!(journal_runs(&f.journal).unwrap().len(), 2);
+}

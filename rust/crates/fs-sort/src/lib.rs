@@ -11,7 +11,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Datelike, FixedOffset, TimeZone, Timelike};
 use fs_backend::{Backend, CancelToken, OpCtx, Registry};
@@ -3061,6 +3061,10 @@ pub fn watch_rule_with(
     });
     let quiet = Duration::from_millis(already.quiet_ms as u64);
     let settle = Duration::from_millis((already.quiet_ms / 2).max(50) as u64);
+    // A burst: runs once the rule is quiet for 1.5 x the arrival quiet time
+    // (3 s by default), or 15 x it (30 s) after its first file settled.
+    let batch_quiet = Duration::from_millis(already.quiet_ms as u64 * 3 / 2);
+    let batch_max = Duration::from_millis(already.quiet_ms as u64 * 15);
     let stop = CancelToken::new();
     let stop2 = stop.clone();
     let join = std::thread::Builder::new()
@@ -3073,8 +3077,7 @@ pub fn watch_rule_with(
             // NEW-7: content identity of the last sorted version.  A chmod
             // changes the watcher fingerprint but not size/mtime/key, so it
             // must not trigger another copy.
-            let mut last: std::collections::HashMap<String, LastIdent> =
-                std::collections::HashMap::new();
+            let mut last: HashMap<String, LastIdent> = HashMap::new();
             let skip_identical = matches!(rule.conflict, ConflictPolicy::SkipIfIdentical);
             // Minimum age: a file that settles but is still too young waits
             // here until it comes of age — one timed wake-up for the earliest
@@ -3095,25 +3098,54 @@ pub fn watch_rule_with(
                     }
                 }
             }
-            // Plans and runs one settled file; a file only too young for now
-            // is queued in `pending`.
-            let process = |f: ListedFile,
-                           pending: &mut Vec<(SystemTime, ListedFile)>,
-                           last: &mut std::collections::HashMap<String, LastIdent>| {
-                let path = f.path.clone();
-                let listing = drop_undone(vec![f.clone()], &undone_files(&journal));
-                if listing.is_empty() {
-                    return;
-                }
-                let now = SystemTime::now();
-                if let Some(at) = cm.as_ref().and_then(|c| ripe_at(c, &facts_of(&f), now)) {
-                    pending.retain(|(_, p)| p.path != path);
+            // One run per BURST of arrivals (item 3, 2026-12-16): a file
+            // that settled joins `batch`; the batch runs as ONE run (one job,
+            // one journal entry) once the rule has been quiet for
+            // `batch_quiet` (no event since, nothing still settling) or its
+            // first file has waited `batch_max`; never while this rule's
+            // previous run is still going.  Before it runs, each file must
+            // still have the size and mtime it settled with, else it goes
+            // back to settling (still being written).
+            let mut batch: Vec<ListedFile> = Vec::new();
+            let mut batch_since: Option<Instant> = None;
+            let mut last_activity = Instant::now();
+            let mut running: Option<u64> = None;
+            // A settled file: into the batch, or (too young) into `pending`.
+            let admit = |f: ListedFile, batch: &mut Vec<ListedFile>, pending: &mut Vec<(SystemTime, ListedFile)>| {
+                if let Some(at) = cm.as_ref().and_then(|c| ripe_at(c, &facts_of(&f), SystemTime::now())) {
+                    pending.retain(|(_, p)| p.path != f.path);
                     pending.push((at, f));
                     return;
                 }
-                // R19-5: ids come from the journal's one allocator, so
-                // two rules (or a manual run) sharing a journal never
-                // reuse an id and undo never crosses rules.
+                batch.retain(|b| b.path != f.path);
+                batch.push(f);
+            };
+            // Plans and starts one run of the batch; its job id.
+            let flush = |batch: Vec<ListedFile>,
+                         tracker: &mut ArrivalTracker,
+                         rels: &mut HashMap<String, String>,
+                         last: &mut HashMap<String, LastIdent>|
+             -> Option<u64> {
+                let mut ready = Vec::with_capacity(batch.len());
+                for f in batch {
+                    match std::fs::symlink_metadata(&f.path) {
+                        Ok(m) if m.is_file() && m.len() == f.size && m.mtime_ns() == f.mtime_ns => ready.push(f),
+                        Ok(m) if m.is_file() => {
+                            if tracker.on_change(&f.path, SystemTime::now()) {
+                                rels.insert(f.path.clone(), f.rel_path.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let listing = drop_undone(ready, &undone_files(&journal));
+                if listing.is_empty() {
+                    return None;
+                }
+                let now = SystemTime::now();
+                // R19-5: ids come from the journal's one allocator, so two
+                // rules (or a manual run) sharing a journal never reuse an id
+                // and undo never crosses rules.
                 let run_id = allocate_run_id(&journal);
                 let planned = match (&rule.action, &trashes) {
                     (Action::Delete, Some(ts)) => plan_to_trashes(
@@ -3125,36 +3157,49 @@ pub fn watch_rule_with(
                     ),
                     _ => plan(&rule, &listing, &DiskDestView, now),
                 };
-                let Ok(p) = planned else {
-                    return;
-                };
-                if p.items.is_empty() {
-                    return;
+                let p = planned.ok()?;
+                // Nothing to do (all skipped, nothing matching): no run.
+                if !p.items.iter().any(|i| !matches!(i.conflict, ConflictOutcome::Skip(_))) {
+                    return None;
                 }
-                if execute(&engine, &rule, &p, &journal, run_id).is_ok() {
+                let job = execute(&engine, &rule, &p, &journal, run_id).ok()?;
+                for f in &listing {
                     last.insert(
-                        path.clone(),
+                        f.path.clone(),
                         (
                             f.size,
                             f.mtime_ns,
                             f.key.map(|k| (k.a, k.b)),
-                            if skip_identical { file_hash(&path) } else { None },
+                            if skip_identical { file_hash(&f.path) } else { None },
                         ),
                     );
                 }
+                Some(job)
             };
             while !stop2.is_cancelled() {
                 // Idle: sleep until an event (or the stop's wake).  Only a
-                // file that is settling needs the short timed wait; a young
-                // file waits until the earliest one comes of age.
-                let ripe_wait = pending
+                // file that is settling, a batch waiting for quiet, or a run
+                // still going needs a timed wait; a young file waits until
+                // the earliest one comes of age.
+                let mut wait: Option<Duration> = pending
                     .iter()
                     .map(|(at, _)| at.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO))
                     .min();
-                let got = match (tracker.is_idle(), ripe_wait) {
-                    (true, None) => rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
-                    (true, Some(w)) => rx.recv_timeout(w),
-                    (false, w) => rx.recv_timeout(w.map_or(Duration::from_millis(150), |w| w.min(Duration::from_millis(150)))),
+                let mut cap = |w: Duration| wait = Some(wait.map_or(w, |x| x.min(w)));
+                if !tracker.is_idle() {
+                    cap(Duration::from_millis(150));
+                }
+                if let Some(since) = batch_since {
+                    let quiet_left = batch_quiet.saturating_sub(last_activity.elapsed());
+                    let max_left = batch_max.saturating_sub(since.elapsed());
+                    cap(quiet_left.min(max_left).max(Duration::from_millis(20)));
+                }
+                if running.is_some() {
+                    cap(Duration::from_millis(250));
+                }
+                let got = match wait {
+                    None => rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+                    Some(w) => rx.recv_timeout(w),
                 };
                 match got {
                     Ok(WatchMsg::Wake) => continue,
@@ -3170,6 +3215,7 @@ pub fn watch_rule_with(
                                 }
                             }
                         }
+                        last_activity = Instant::now();
                     }
                     Ok(WatchMsg::File(path, rel)) => {
                         let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
@@ -3193,14 +3239,17 @@ pub fn watch_rule_with(
                                 }
                             }
                         }
+                        // Written to again: out of the batch, settle anew.
+                        batch.retain(|b| b.path != path);
                         if tracker.on_change(&path, SystemTime::now()) {
                             rels.insert(path, rel);
                         }
+                        last_activity = Instant::now();
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                // Young files whose time has come: stat again and run.
+                // Young files whose time has come: stat again, into the batch.
                 let now = SystemTime::now();
                 let (due, rest): (Vec<_>, Vec<_>) = pending.drain(..).partition(|(at, _)| *at <= now);
                 pending = rest;
@@ -3219,8 +3268,11 @@ pub fn watch_rule_with(
                         key: m.ino_key(),
                         ..f
                     };
-                    process(fresh, &mut pending, &mut last);
+                    admit(fresh, &mut batch, &mut pending);
                 }
+                // Settling: two equal stats `settle` apart after `quiet`
+                // without events (the tracker); no sleeping here, a burst
+                // of files settles side by side.
                 for path in tracker.due(SystemTime::now()) {
                     // Gone (a temporary file) or not a file: stop waiting for
                     // it, or the watcher would keep its short timed wait.
@@ -3232,50 +3284,45 @@ pub fn watch_rule_with(
                             continue;
                         }
                     };
-                    let (size, mtime_ns, key) = (meta.len(), meta.mtime_ns(), meta.ino_key());
-                    let mut meta2 = meta;
-                    let confirmed = tracker.confirm(&path, SystemTime::now(), size, mtime_ns, key)
-                        || {
-                            std::thread::sleep(settle);
-                            match std::fs::metadata(&path) {
-                                Ok(m) => {
-                                    let ok = tracker.confirm(
-                                        &path,
-                                        SystemTime::now(),
-                                        m.len(),
-                                        m.mtime_ns(),
-                                        m.ino_key(),
-                                    );
-                                    meta2 = m;
-                                    ok
-                                }
-                                Err(_) => false,
-                            }
-                        };
-                    if !confirmed {
+                    if !tracker.confirm(&path, SystemTime::now(), meta.len(), meta.mtime_ns(), meta.ino_key()) {
                         continue;
                     }
                     let name = path.rsplit('/').next().unwrap_or_default().to_string();
                     let rel = rels.remove(&path).unwrap_or_else(|| name.clone());
                     // W6: hidden if any component below the source is a dot entry.
                     let hidden = rel.split('/').any(|c| c.starts_with('.') && c.len() > 1);
-                    let mtime = meta2
+                    let mtime = meta
                         .mtime_ns()
-                        .and_then(|ns| {
-                            SystemTime::UNIX_EPOCH
-                                .checked_add(Duration::from_nanos(ns.max(0) as u64))
-                        })
+                        .and_then(|ns| SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(ns.max(0) as u64)))
                         .unwrap_or_else(SystemTime::now);
                     let f = ListedFile {
                         path: path.clone(),
                         rel_path: rel,
-                        size: meta2.len(),
+                        size: meta.len(),
                         mtime,
-                        mtime_ns: meta2.mtime_ns(),
+                        mtime_ns: meta.mtime_ns(),
                         hidden,
-                        key: meta2.ino_key(),
+                        key: meta.ino_key(),
                     };
-                    process(f, &mut pending, &mut last);
+                    admit(f, &mut batch, &mut pending);
+                }
+                if batch.is_empty() {
+                    batch_since = None;
+                } else if batch_since.is_none() {
+                    batch_since = Some(Instant::now());
+                }
+                if let Some(job) = running {
+                    if !matches!(engine.state(job), Some(s) if !job_finished(s)) {
+                        running = None;
+                    }
+                }
+                if let (Some(since), None) = (batch_since, running) {
+                    let quiet = last_activity.elapsed() >= batch_quiet && tracker.is_idle();
+                    if quiet || since.elapsed() >= batch_max {
+                        let b = std::mem::take(&mut batch);
+                        batch_since = None;
+                        running = flush(b, &mut tracker, &mut rels, &mut last);
+                    }
                 }
             }
         })
@@ -3284,6 +3331,12 @@ pub fn watch_rule_with(
 }
 
 type LastIdent = (u64, Option<i64>, Option<(u64, u64)>, Option<[u8; 32]>);
+
+/// A job state that will not change any more.
+fn job_finished(state: u8) -> bool {
+    use fs_types::wire::{STATE_CANCELLED, STATE_DONE, STATE_FAILED};
+    matches!(state, STATE_DONE | STATE_FAILED | STATE_CANCELLED)
+}
 
 fn file_hash(path: &str) -> Option<[u8; 32]> {
     use std::io::Read;

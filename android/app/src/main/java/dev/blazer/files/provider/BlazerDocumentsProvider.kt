@@ -354,12 +354,12 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         val open = OpenMode.parse(mode)
             ?: throw FileNotFoundException("unsupported mode: $mode")
         val kind = kindOf(doc)
-        // Append lands at the end for local storage and the root daemon, but a
-        // transport has no append: `fs-net` would write from byte 0 and the
-        // caller would silently lose the start of its file.  Refused before the
-        // fd (and before any connection), like the core's own refusal.
+        // Append lands at the end for local storage, the root daemon and SFTP
+        // places.  SMB and Immich are refused before the fd (and before any
+        // connection), like the core's own refusal.
         if (open.append) {
-            DocumentOps.appendProblem(kind)?.let { throw UnsupportedOperationException(it) }
+            DocumentOps.appendProblem(kind, netPlaceOrNull(doc)?.proto)
+                ?.let { throw UnsupportedOperationException(it) }
         }
         return when (kind) {
             DocIds.Kind.LOCAL -> openLocal(doc, documentId, open)

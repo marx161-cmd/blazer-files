@@ -2,6 +2,7 @@ package dev.blazer.files.provider
 
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
+import dev.blazer.files.logic.Proto
 
 /**
  * The rules of the provider's document operations (task 3c), as plain Kotlin:
@@ -355,19 +356,19 @@ internal object DocumentOps {
      * Why an **append** open (`wa`) of a document of [kind] must be refused, or
      * `null` when it may be served.
      *
-     * Append is honoured by `fs-local` and by the root daemon, but not by
-     * `fs-net`: its `open_write` ignores `WriteOpts::append`, and the SFTP/SMB
-     * file handle starts at offset 0, so a `wa` on a place would write over the
-     * first bytes of the existing file instead of the end — a silent overwrite
-     * the caller never asked for.  Refused here, before any connection, and
-     * again in `rust-jni`'s `DocHandle::open` for any other caller of the ABI.
+     * Append is honoured by `fs-local`, by the root daemon and, since round 3
+     * (2026-12-16), by SFTP: `fs-net` opens with `SSH_FXF_APPEND` and keeps its
+     * cursor at the end of the file.  SMB has the same code but no proof against
+     * a live server yet, and Immich has no append at all, so both stay refused
+     * here, before any connection, and again in `rust-jni`'s `DocHandle::open`.
+     * A handle that ignored append would write over the first bytes of the file.
      *
-     * Implementing append in `fs-net` (re-open at the file's size, or seek to
-     * the end and keep it there) is the follow-up that lets this rule go.
+     * [proto] is the place's transport for a [DocIds.Kind.NETWORK] document;
+     * `null` (unknown place) is refused.
      */
-    fun appendProblem(kind: DocIds.Kind): String? =
-        if (kind == DocIds.Kind.NETWORK) {
-            "append (\"wa\") is not supported on a network place: the transport would write from the start of the file"
+    fun appendProblem(kind: DocIds.Kind, proto: Proto? = null): String? =
+        if (kind == DocIds.Kind.NETWORK && proto != Proto.SFTP) {
+            "append (\"wa\") is not supported on this network place: only SFTP places serve it"
         } else {
             null
         }

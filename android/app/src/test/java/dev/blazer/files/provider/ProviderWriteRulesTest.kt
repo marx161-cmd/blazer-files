@@ -1,5 +1,6 @@
 package dev.blazer.files.provider
 
+import dev.blazer.files.logic.Proto
 import android.provider.DocumentsContract.Document
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,12 +65,14 @@ class ProviderWriteRulesTest {
     }
 
     @Test
-    fun appendIsServedEverywhereButOnANetworkPlace() {
-        // Task 6 fix round 1: `fs-net` ignores `WriteOpts::append` and starts its
-        // file at offset 0, so a `wa` handle on a place would overwrite the start
-        // of the file.  Local storage and the root daemon honour append, so the
-        // refusal is a place rule only.
-        assertEquals(DocumentOps.appendProblem(DocIds.Kind.NETWORK)?.contains("append"), true)
+    fun appendIsServedEverywhereButOnSmbAndImmichPlaces() {
+        // Round 3 (2026-12-16): SFTP honours append (`SSH_FXF_APPEND` + cursor at
+        // the end).  SMB is unproven and Immich has none, so they stay refused,
+        // and so does a network document whose place is unknown.
+        assertNull(DocumentOps.appendProblem(DocIds.Kind.NETWORK, Proto.SFTP))
+        for (proto in listOf(Proto.SMB, Proto.IMMICH, null)) {
+            assertEquals("$proto", true, DocumentOps.appendProblem(DocIds.Kind.NETWORK, proto)?.contains("append"))
+        }
         for (kind in listOf(DocIds.Kind.LOCAL, DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC)) {
             assertNull("$kind serves append", DocumentOps.appendProblem(kind))
         }

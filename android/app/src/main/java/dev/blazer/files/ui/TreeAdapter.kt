@@ -340,6 +340,6 @@ class TreeAdapter(
         const val PAYLOAD_SELECTION = "sel"
         const val PAYLOAD_COUNT = "count"
 
-        fun itemsText(n: Int): String = if (n == 1) "1 item" else "$n items"
+        fun itemsText(n: Int): String = dev.blazer.files.logic.FolderCountRules.itemsText(n)
     }
 }

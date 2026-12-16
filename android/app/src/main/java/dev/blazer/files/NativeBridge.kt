@@ -205,6 +205,25 @@ object NativeBridge {
      * Pure CPU, no context.
      */
     external fun nativeRegexRename(names: ByteArray, count: Int, pattern: ByteArray, replacement: ByteArray): ByteArray?
+
+    // -- folder row counts (rust-jni counts.rs, round 4 fix) ----------------
+
+    /** A new cancel token for [nativeCountEntries] (> 0). */
+    external fun nativeCountToken(): Long
+
+    /** Stops a running count at its next entry. */
+    external fun nativeCountCancel(token: Long)
+
+    /** Cancels and forgets the token. */
+    external fun nativeCountFree(token: Long)
+
+    /**
+     * The entries of the folder at [location] (dot-names only when [hidden]),
+     * names only, no listing built; stops past [cap] (a result above it =
+     * "more").  Phone storage, or the root daemon only when it already runs;
+     * negative code otherwise.  Blocking: off the main thread.
+     */
+    external fun nativeCountEntries(ctx: Long, token: Long, location: ByteArray, hidden: Boolean, cap: Long): Long
     external fun nativeJobForget(ctx: Long, job: Long): Int
 
     // archives as folders (location tag 4)

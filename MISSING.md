@@ -53,37 +53,38 @@ customizable menus, SQLite editor, NFS.
 
 ## 2. Sorter (vs FilePipe)
 
-The core (`fs-sort`) already has name patterns, excludes, size, max age,
-several source folders and mirrored subfolders; the editor hard-codes them to
-empty (`logic/SortRules.kt:63-86`).
+Round 2 (branch `round2-sorter`, 2026-12-16, not merged, not phone-tested):
+the editor now exposes what the core has (Advanced part, store line v3).
 
-- [ ] Editor exposes what the core has (patterns, size, max age, hidden,
-      several sources, mirror subfolders, `{rel_dir}`). M
-- [ ] Patterns one per line, wildcard <-> regex conversion. S-M
-- [ ] Exclude whole folders. S
-- [ ] Run acts on exactly the previewed files (Run plans again,
-      `rust-jni/src/sorter.rs:155-179`). S
+
+- [x] Editor exposes what the core has (patterns, size, max age, hidden,
+      several sources, mirror subfolders, `{rel_dir}`). M — 2026-12-16
+- [x] Patterns one per line, wildcard <-> regex conversion. S-M — 2026-12-16
+- [x] Exclude whole folders. S — 2026-12-16
+- [x] Run acts on exactly the previewed files (Run plans again,
+      `rust-jni/src/sorter.rs:155-179`). S — 2026-12-16
 - [ ] Per-file history + undo of only some files. M
-- [ ] Duplicate rule, undo a rule delete. S
+- [x] Duplicate rule, undo a rule delete. S — 2026-12-16
 - [ ] Rule groups. S-M
-- [ ] Import / export of rules. S-M
+- [x] Import / export of rules. S-M — 2026-12-16
 - [ ] Schedules (daily / weekly / every N hours). M — needed next to on-arrival?
 - [ ] Sidecar files travel with their media (xmp, aae, srt; FilePipe 3.14
       preview). M
 - [ ] Overlap warning between rules. S
 - [ ] Per-run notification that opens History; home-screen shortcut for a
       rule. S each
-- [ ] Journal pruning (history grows without limit). S
+- [x] Journal pruning (history grows without limit). S — 2026-12-16 (90 days)
 - [ ] Photo orientation filter. M — worth it?
 - [ ] Primary action setting (Preview or Run). trivial
 - [ ] Arrival watcher sees subfolders (`fs-sort/src/lib.rs:2154`). M
 - [ ] One history run per burst of arrivals, not per file. S
-- [ ] An on-arrival rule with a minimum age never fires on arrival (waits for
-      the 6 h catch-up; from the code, not phone-tested). S
-- [ ] Preview lists more than 60 files (`ui/SorterUi.kt:372`). S
+- [x] An on-arrival rule with a minimum age never fires on arrival (waits for
+      the 6 h catch-up; from the code, not phone-tested). S — 2026-12-16: the
+      watcher runs a young file when it comes of age
+- [x] Preview lists more than 60 files (`ui/SorterUi.kt:372`). S — 2026-12-16
 - [ ] Sorting on SMB/SFTP places (local paths only,
       `rust-jni/src/sorter.rs:90`). M-L
-- [ ] Folder pickers in the editor instead of typed paths. S
+- [x] Folder pickers in the editor instead of typed paths. S — 2026-12-16
 
 ## 3. Provider / picker contract
 

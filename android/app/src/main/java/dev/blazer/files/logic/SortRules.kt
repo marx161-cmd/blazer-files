@@ -438,3 +438,67 @@ data class SortRuleSpec(
         }
     }
 }
+
+/**
+ * The stored rule list's read-modify-write, one change at a time for the
+ * whole process: the import adds rules on a background thread while the
+ * owner may toggle or save one on the main thread, and two unserialized
+ * read-modify-writes of the one preferences string would lose one change
+ * (a rule turned off coming back on, an imported rule vanishing).  Every
+ * change goes through [update]; ids and unique names are taken inside it.
+ * [read] / [write] are the backing string (the app's preferences).
+ */
+class RuleStore(private val read: () -> String, private val write: (String) -> Unit) {
+
+    fun rules(): List<SortRuleSpec> = parse(read())
+
+    /** Applies [change] to the current list and stores the result, atomically. */
+    fun <T> update(change: (List<SortRuleSpec>) -> Pair<List<SortRuleSpec>, T>): T = synchronized(LOCK) {
+        val (list, out) = change(rules())
+        write(list.sortedBy { it.id }.joinToString("\n") { it.encode() })
+        out
+    }
+
+    /** Replaces the rule with [rule]'s id (or adds it). */
+    fun save(rule: SortRuleSpec) = update { l -> (l.filter { it.id != rule.id } + rule) to Unit }
+
+    fun remove(id: Long) = update { l -> l.filter { it.id != id } to Unit }
+
+    /** Turns the STORED rule [id] on or off; null when it is gone. */
+    fun setEnabled(id: Long, on: Boolean): SortRuleSpec? = update { l ->
+        val r = l.firstOrNull { it.id == id }?.copy(enabled = on)
+        (if (r == null) l else l.map { if (it.id == id) r else it }) to r
+    }
+
+    /**
+     * Adds [rule] under a new id (or its own when [keepId] and free) and,
+     * with [uniqueName], `name (2)`… when its name is taken; returns what was
+     * stored.
+     */
+    fun add(rule: SortRuleSpec, keepId: Boolean = false, uniqueName: Boolean = true): SortRuleSpec = update { l ->
+        val id = if (keepId && l.none { it.id == rule.id }) rule.id else nextIdOf(l)
+        val name = if (uniqueName) freeName(rule.name, l.map { it.name }) else rule.name
+        val stored = rule.copy(id = id, name = name)
+        (l + stored) to stored
+    }
+
+    fun nextId(): Long = nextIdOf(rules())
+
+    companion object {
+        /** One lock for every instance: they all front the same preferences string. */
+        private val LOCK = Any()
+
+        fun parse(text: String): List<SortRuleSpec> =
+            text.lines().filter { it.isNotBlank() }.mapNotNull { SortRuleSpec.decode(it) }
+
+        private fun nextIdOf(l: List<SortRuleSpec>) = (l.maxOfOrNull { it.id } ?: 0L) + 1
+
+        /** [name], or `name (2)`, `name (3)`… — the first not in [taken]. */
+        fun freeName(name: String, taken: Collection<String>): String {
+            if (name !in taken) return name
+            var n = 2
+            while ("$name ($n)" in taken) n++
+            return "$name ($n)"
+        }
+    }
+}

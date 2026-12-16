@@ -24,6 +24,7 @@ import dev.blazer.files.NativeBridge
 import dev.blazer.files.R
 import dev.blazer.files.logic.MiniJson
 import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.RuleStore
 import dev.blazer.files.logic.SortPatterns
 import dev.blazer.files.logic.SortRuleSpec
 import dev.blazer.files.wire.JobSnapshot
@@ -41,20 +42,30 @@ object SorterStore {
     private const val PREFS = "blazer_sorter"
     private const val KEY = "rules"
 
-    fun rules(context: Context): List<SortRuleSpec> =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY, "").orEmpty()
-            .lines().filter { it.isNotBlank() }
-            .mapNotNull { SortRuleSpec.decode(it) }
-
-    fun save(context: Context, rule: SortRuleSpec) {
-        val list = rules(context).filter { it.id != rule.id } + rule
-        write(context, list.sortedBy { it.id })
+    /**
+     * Every change to the list goes through one [RuleStore] (serialized for
+     * the process), so an import on the background thread cannot race a
+     * toggle or a save on the main thread.
+     */
+    private fun store(context: Context): RuleStore {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return RuleStore({ prefs.getString(KEY, "").orEmpty() }, { prefs.edit().putString(KEY, it).apply() })
     }
 
-    fun remove(context: Context, id: Long) = write(context, rules(context).filter { it.id != id })
+    fun rules(context: Context): List<SortRuleSpec> = store(context).rules()
 
-    fun nextId(context: Context): Long = (rules(context).maxOfOrNull { it.id } ?: 0L) + 1
+    fun save(context: Context, rule: SortRuleSpec) = store(context).save(rule)
+
+    fun remove(context: Context, id: Long) = store(context).remove(id)
+
+    /** Turns the stored rule [id] on/off (not a possibly stale copy); null when it is gone. */
+    fun setEnabled(context: Context, id: Long, on: Boolean): SortRuleSpec? = store(context).setEnabled(id, on)
+
+    /** Adds [rule] under a new id (or its own when [keepId] and still free); see [RuleStore.add]. */
+    fun add(context: Context, rule: SortRuleSpec, keepId: Boolean = false, uniqueName: Boolean = true): SortRuleSpec =
+        store(context).add(rule, keepId, uniqueName)
+
+    fun nextId(context: Context): Long = store(context).nextId()
 
     fun journal(context: Context): File = File(File(context.filesDir, "sorter"), "journal.jsonl")
 
@@ -106,21 +117,10 @@ object SorterStore {
     }
 
     /** [name], or `name (2)`, `name (3)`… — the first not in [taken]. */
-    fun freeName(name: String, taken: Collection<String>): String {
-        if (name !in taken) return name
-        var n = 2
-        while ("$name ($n)" in taken) n++
-        return "$name ($n)"
-    }
+    fun freeName(name: String, taken: Collection<String>): String = RuleStore.freeName(name, taken)
 
     const val EXPORT_FORMAT = "blazer-sorter-rules"
     const val EXPORT_VERSION = 1
-
-    private fun write(context: Context, list: List<SortRuleSpec>) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY, list.joinToString("\n") { it.encode() })
-            .apply()
-    }
 }
 
 /**
@@ -216,13 +216,7 @@ class SorterUi(
 
     /** A copy of [rule], saved OFF under a new id and name, opened in the editor. */
     private fun duplicate(rule: SortRuleSpec) {
-        val names = SorterStore.rules(ctx).map { it.name }
-        val copy = rule.copy(
-            id = SorterStore.nextId(ctx),
-            name = SorterStore.freeName(ctx.getString(R.string.sorter_copy_suffix, rule.name), names),
-            enabled = false,
-        )
-        SorterStore.save(ctx, copy)
+        val copy = SorterStore.add(ctx, rule.copy(name = ctx.getString(R.string.sorter_copy_suffix, rule.name), enabled = false))
         toast(ctx.getString(R.string.sorter_duplicated))
         showEditor(copy)
     }
@@ -232,10 +226,8 @@ class SorterUi(
      * comes back OFF; its id is kept unless another rule took it meanwhile.
      */
     private fun restoreDeleted(rule: SortRuleSpec) {
-        val existing = SorterStore.rules(ctx)
-        val id = if (existing.any { it.id == rule.id }) SorterStore.nextId(ctx) else rule.id
         val off = rule.isDelete || rule.onArrival
-        SorterStore.save(ctx, rule.copy(id = id, enabled = rule.enabled && !off))
+        SorterStore.add(ctx, rule.copy(enabled = rule.enabled && !off), keepId = true, uniqueName = false)
         lastDeleted = null
         SorterService.sync(ctx)
         toast(ctx.getString(if (off && rule.enabled) R.string.sorter_restored_off else R.string.sorter_restored))
@@ -282,8 +274,8 @@ class SorterUi(
                             refused.add(r.name + ": " + (errors?.firstOrNull()?.let { MiniJson.str(it) } ?: Core.lastError()))
                             continue
                         }
-                        val taken = SorterStore.rules(ctx).map { it.name }
-                        SorterStore.save(ctx, r.copy(id = SorterStore.nextId(ctx), name = SorterStore.freeName(r.name, taken), enabled = false))
+                        // the one serialized path: id and free name taken atomically
+                        SorterStore.add(ctx, r.copy(enabled = false))
                         added++
                     }
                 }
@@ -310,7 +302,8 @@ class SorterUi(
     /** On/off.  Turning a Delete rule on always asks first. */
     private fun toggle(rule: SortRuleSpec) {
         fun apply(on: Boolean) {
-            SorterStore.save(ctx, rule.copy(enabled = on))
+            // the stored rule, not this dialog's copy (an edit or import may have changed it)
+            SorterStore.setEnabled(ctx, rule.id, on)
             SorterService.sync(ctx)
             showRules()
         }
@@ -642,7 +635,9 @@ class SorterUi(
                         } else if (!errors.isNullOrEmpty()) {
                             name.error = errors.joinToString("\n") { MiniJson.str(it) }
                         } else {
-                            SorterStore.save(ctx, rule)
+                            // a new rule takes its id inside the serialized store (an
+                            // import running meanwhile may have used the one shown)
+                            if (existing == null) SorterStore.add(ctx, rule, uniqueName = false) else SorterStore.save(ctx, rule)
                             SorterService.sync(ctx)
                             if (rule.isDelete && !rule.enabled && existing?.isDelete != true) {
                                 toast(ctx.getString(R.string.sorter_delete_starts_off))

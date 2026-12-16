@@ -1,6 +1,7 @@
 package dev.blazer.files
 
 import dev.blazer.files.logic.MiniJson
+import dev.blazer.files.logic.RuleStore
 import dev.blazer.files.logic.SortRuleSpec
 import dev.blazer.files.ui.SorterStore
 import org.junit.Assert.assertEquals
@@ -119,5 +120,53 @@ class SorterImportTest {
         assertEquals(listOf("ok"), ok.map { it.name })
         assertEquals(1, why.size)
         assertTrue(why[0], why[0].startsWith("imp: "))
+    }
+
+    /**
+     * An import on one thread and toggles on another, through two stores over
+     * the same backing string (as the app's background and main thread do):
+     * no change is lost, ids stay unique, names get "(2)".
+     */
+    @Test
+    fun importAndTogglesThroughTheStoreNeverLoseAChange() {
+        val backing = java.util.concurrent.atomic.AtomicReference("")
+        fun store() = RuleStore({ backing.get() }, { text ->
+            // a slow writer widens any race
+            Thread.yield()
+            backing.set(text)
+        })
+        val first = store().add(
+            SortRuleSpec(
+                id = 0, name = "one", source = "/sd/a", recursive = false, action = SortRuleSpec.Act.MOVE,
+                dest = "/sd/b", template = "", extensions = emptyList(), kinds = emptyList(),
+                conflict = SortRuleSpec.Conflict.SKIP, minAgeDays = null,
+            )
+        )
+        val n = 300
+        val importer = Thread {
+            val s = store()
+            repeat(n) { s.add(first.copy(id = 0, name = "imp", enabled = false)) }
+        }
+        var last = true
+        val toggler = Thread {
+            val s = store()
+            repeat(n) { i ->
+                last = i % 2 == 0
+                s.setEnabled(first.id, last)
+            }
+        }
+        importer.start(); toggler.start(); importer.join(); toggler.join()
+        val rules = store().rules()
+        assertEquals(n + 1, rules.size)
+        assertEquals(rules.size, rules.map { it.id }.toSet().size)
+        assertEquals(rules.size, rules.map { it.name }.toSet().size)
+        assertEquals(last, rules.first { it.id == first.id }.enabled)
+        assertNull(store().setEnabled(9999, true))
+        // restoring a deleted rule keeps its id while free, and its name
+        val s = store()
+        s.remove(first.id)
+        assertEquals(first.id, s.add(first, keepId = true, uniqueName = false).id)
+        assertEquals("one", s.add(first, keepId = true, uniqueName = false).name)
+        assertTrue(s.rules().count { it.name == "one" } == 2)
     }
 }

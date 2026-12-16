@@ -20,16 +20,28 @@
 //! (an SFTP server on case-insensitive storage refuses `rename(a, A)` outright:
 //! OpenSSH's plain rename is `link` + `unlink`, and the link finds `a`).
 
-/// Whether two names differ only by letter case: Unicode lowercase when both
-/// are UTF-8, ASCII otherwise.  Equal names are not a case variant.
+/// Whether two names differ only by letter case.  Equal names are not a
+/// case variant.
+///
+/// UTF-8 names compare by `to_uppercase().to_lowercase()`, which follows
+/// Unicode's *full* case folding where `to_lowercase` alone does not: the
+/// one-to-many folds (`ß` ~ `SS`, `ﬁ` ~ `FI`) and the final sigma (`ς` ~
+/// `σ` ~ `Σ`).  No folding crate is in the dependency tree; this is close to
+/// `CaseFolding.txt` C+F, and a false positive is harmless because every
+/// caller then proves the two names are the same entry (same inode locally,
+/// attributes + listing on SFTP).  Non-UTF-8 names: ASCII case only.
 pub fn is_case_variant(a: &[u8], b: &[u8]) -> bool {
     if a == b {
         return false;
     }
     match (std::str::from_utf8(a), std::str::from_utf8(b)) {
-        (Ok(x), Ok(y)) => x.to_lowercase() == y.to_lowercase(),
+        (Ok(x), Ok(y)) => fold(x) == fold(y),
         _ => a.eq_ignore_ascii_case(b),
     }
+}
+
+fn fold(s: &str) -> String {
+    s.to_uppercase().to_lowercase()
 }
 
 /// The directory operations the algorithm needs, all inside one folder.
@@ -191,6 +203,13 @@ mod tests {
     fn case_variants() {
         assert!(is_case_variant(b"a.txt", b"A.TXT"));
         assert!(is_case_variant("straße".as_bytes(), "STRAßE".as_bytes()));
+        // Full case folding (review nit): one-to-many folds and final sigma
+        // took the old silent path with `to_lowercase` alone.
+        assert!(is_case_variant("straße".as_bytes(), "STRASSE".as_bytes()));
+        assert!(is_case_variant("ﬁle".as_bytes(), "FILE".as_bytes()));
+        assert!(is_case_variant("ΟΔΟΣ".as_bytes(), "οδος".as_bytes()));
+        assert!(is_case_variant("οδοσ".as_bytes(), "ΟΔΟΣ".as_bytes()));
+        assert!(!is_case_variant("straße".as_bytes(), "strase".as_bytes()));
         assert!(is_case_variant("Ärger".as_bytes(), "ärger".as_bytes()));
         assert!(!is_case_variant(b"a", b"a"));
         assert!(!is_case_variant(b"a", b"b"));

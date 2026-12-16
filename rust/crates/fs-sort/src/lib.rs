@@ -1520,61 +1520,14 @@ pub fn execute_keep(
     run_id: u64,
     keep_root: Option<&Path>,
 ) -> Result<u64, FsError> {
-    execute_with(engine, rule, p, journal, run_id, &ExecOpts { keep_root: keep_root.map(Path::to_path_buf), unattended: false })
+    execute_with(engine, rule, p, journal, run_id, keep_root)
 }
 
-/// How a run executes beyond its plan.
-#[derive(Clone, Debug, Default)]
-pub struct ExecOpts {
-    /// Where a Replace run keeps the files it replaces (default: the
-    /// destination volume's trash).
-    pub keep_root: Option<PathBuf>,
-    /// Nobody is watching (on arrival, catch-up, schedule): see
-    /// [`held_for_engine_fix`].
-    pub unattended: bool,
-}
-
-/// [`execute`] for a run nobody watches (on arrival, catch-up, schedule).
-pub fn execute_unattended(engine: &JobEngine, rule: &SortRule, p: &Plan, journal: &Path, run_id: u64) -> Result<u64, FsError> {
-    execute_with(engine, rule, p, journal, run_id, &ExecOpts { keep_root: None, unattended: true })
-}
-
-/// The `error` of a Done line [`held_for_engine_fix`] skipped.
+/// The `error` of a Done line the interim gate of round 4 (removed by G1,
+/// 2026-12-16) wrote for an unattended replace it held back; still counted
+/// as `held` when an older journal is read.
 pub const HELD_FOR_ENGINE_FIX: &str =
     "not replaced: an unattended run replaces only by a same-volume move until the engine fix (Copy and cross-volume replaces wait)";
-
-/// INTERIM GATE — TODO(round4-engine): remove once fs-jobs has a no-replace
-/// conflict mode (M2: after the keep-aside the engine still writes with
-/// replace=true, so a file newly arrived at that name during a copy is
-/// overwritten) and re-checks the source before a cross-volume move deletes
-/// it (S1).  Until then a run NOBODY watches does not replace with a Copy
-/// rule or across volumes: such an item is a conflict, skipped and reported
-/// (`RunSummary::held`).  Manual runs are unchanged.
-pub fn held_for_engine_fix(rule: &SortRule, item: &PlanItem, unattended: bool) -> bool {
-    if !unattended || !matches!(item.conflict, ConflictOutcome::Overwrite(_)) {
-        return false;
-    }
-    match rule.action {
-        Action::Copy { .. } => true,
-        Action::Move { .. } => !same_volume(Path::new(&item.src), Path::new(&item.dst)),
-        Action::Delete => false,
-    }
-}
-
-/// True when `dst` (or its nearest existing folder) is on `src`'s device.
-fn same_volume(src: &Path, dst: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(a) = std::fs::symlink_metadata(src) else { return false };
-    let mut cur = dst.to_path_buf();
-    loop {
-        if let Ok(m) = std::fs::metadata(&cur) {
-            return m.dev() == a.dev();
-        }
-        if !cur.pop() {
-            return false;
-        }
-    }
-}
 
 fn execute_with(
     engine: &JobEngine,
@@ -1582,11 +1535,8 @@ fn execute_with(
     p: &Plan,
     journal: &Path,
     run_id: u64,
-    opts: &ExecOpts,
+    keep_root: Option<&Path>,
 ) -> Result<u64, FsError> {
-    let keep_root = opts.keep_root.as_deref();
-    let held: HashSet<usize> =
-        p.items.iter().enumerate().filter(|(_, i)| held_for_engine_fix(rule, i, opts.unattended)).map(|(n, _)| n).collect();
     // W5: never execute an invalid rule, even if the caller skipped plan().
     let errors = validate(rule);
     if !errors.is_empty() {
@@ -1614,7 +1564,7 @@ fn execute_with(
     }
     let keep_run: Option<PathBuf> = match (&rule.action, rule.conflict) {
         (Action::Move { dest } | Action::Copy { dest }, ConflictPolicy::Overwrite)
-            if p.items.iter().enumerate().any(|(n, i)| matches!(i.conflict, ConflictOutcome::Overwrite(_)) && !held.contains(&n)) =>
+            if p.items.iter().any(|i| matches!(i.conflict, ConflictOutcome::Overwrite(_))) =>
         {
             keep_root
                 .map(Path::to_path_buf)
@@ -1660,29 +1610,7 @@ fn execute_with(
         Action::Delete => (RunOp::Delete, rule.conflict),
     };
     let mut items = Vec::new();
-    for (n, item) in p.items.iter().enumerate() {
-        if held.contains(&n) {
-            write_line(
-                &writer,
-                &JournalLine::Done {
-                    run_id,
-                    op: match rule.action {
-                        Action::Copy { .. } => "copy",
-                        _ => "move",
-                    }
-                    .into(),
-                    kept: None,
-                    src: item.src.clone(),
-                    dst: Some(item.dst.clone()),
-                    outcome: "skipped".into(),
-                    error: Some(HELD_FOR_ENGINE_FIX.into()),
-                    size: None,
-                    mtime_ns: None,
-                    key: None,
-                },
-            )?;
-            continue;
-        }
+    for item in p.items.iter() {
         let dst = match item.conflict {
             ConflictOutcome::Proceed(ref path) | ConflictOutcome::Overwrite(ref path) => {
                 path.clone()
@@ -1954,13 +1882,29 @@ pub const KEPT_NOT_MOVED: &str = "not-moved";
 pub const KEPT_REPLACED: &str = "replaced";
 
 /// Renames `from` to `to` only while `to` is free (RENAME_NOREPLACE; on a
-/// filesystem without it, a check right before a plain rename).
+/// filesystem without it, link + unlink, and without hard links a check
+/// right before a plain rename).
 fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
     use rustix::io::Errno;
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(()),
         Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+            // FUSE without rename flags: a hard link claims the name
+            // atomically (EEXIST when taken), then the old name goes.
+            if std::fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_file()) {
+                match std::fs::hard_link(from, to) {
+                    Ok(()) => {
+                        return std::fs::remove_file(from).inspect_err(|_| {
+                            let _ = std::fs::remove_file(to);
+                        })
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            // No hard links either (FAT/exFAT): check, then a plain rename
+            // (not atomic).
             if std::fs::symlink_metadata(to).is_ok() {
                 return Err(std::io::Error::from_raw_os_error(Errno::EXIST.raw_os_error()));
             }
@@ -2701,8 +2645,8 @@ pub struct RunSummary {
     /// Replaced files whose kept copy is gone (trash expired or emptied):
     /// undo cannot put those back.
     pub kept_gone: usize,
-    /// Items an unattended run did not replace ([`held_for_engine_fix`]);
-    /// also counted in `skipped`.
+    /// Items an unattended run of the round-4 interim gate did not replace
+    /// ([`HELD_FOR_ENGINE_FIX`], older journals only); also in `skipped`.
     pub held: usize,
 }
 
@@ -3741,7 +3685,7 @@ pub fn watch_rule_with(
                 if !p.items.iter().any(|i| !matches!(i.conflict, ConflictOutcome::Skip(_))) {
                     return Ok(None);
                 }
-                let job = match execute_unattended(&engine, &rule, &p, &journal, run_id) {
+                let job = match execute(&engine, &rule, &p, &journal, run_id) {
                     Ok(job) => job,
                     Err(e) if is_busy(&e) => {
                         let other = active_run(&engine, &journal, rule.id).unwrap_or(0);

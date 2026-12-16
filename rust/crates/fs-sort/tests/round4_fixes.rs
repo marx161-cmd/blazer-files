@@ -361,70 +361,74 @@ fn s2_an_arrival_burst_waits_for_the_running_manual_run() {
 }
 
 // ---------------------------------------------------------------------------
-// Interim gate (M2 / S1 wait for the engine): no unattended Copy or
-// cross-volume replace
+// G1 (2026-12-16): the interim gate is gone — every run (nobody watching or
+// by hand) replaces with Copy and across volumes again, through the engine's
+// no-replace publish (M2) and the source re-check (S1).
 
-/// An unattended Copy + Replace run leaves the destination file alone and
-/// reports the item as held; the same plan run by hand still replaces.
+/// Copy + Replace: replaced, the old file kept in the trash; a plain copy
+/// beside it still runs.  Nothing is "held".
 #[test]
-fn gate_an_unattended_copy_does_not_replace() {
+fn g1_a_copy_replaces_again() {
     let f = fx();
     std::fs::write(f.src.join("a.pdf"), b"new").unwrap();
     std::fs::write(f.src.join("b.pdf"), b"plain").unwrap();
     std::fs::write(f.dest.join("a.pdf"), b"old").unwrap();
     let r = rule(8, &s(&f.src), &s(&f.dest), true, ConflictPolicy::Overwrite);
-    let p = preview(&r);
     let e = engine();
-    let id = execute_unattended(&e, &r, &p, &f.journal, 60).unwrap();
+    let id = execute_keep(&e, &r, &preview(&r), &f.journal, 60, Some(&f.keep)).unwrap();
     assert_eq!(wait(&e, id), STATE_DONE);
-    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"old", "not replaced");
-    assert_eq!(std::fs::read(f.dest.join("b.pdf")).unwrap(), b"plain", "a plain copy still runs");
+    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"new", "replaced");
+    assert_eq!(std::fs::read(f.keep.join("60").join("a.pdf")).unwrap(), b"old", "old file kept");
+    assert_eq!(std::fs::read(f.dest.join("b.pdf")).unwrap(), b"plain");
+    assert_eq!(std::fs::read(f.src.join("a.pdf")).unwrap(), b"new", "a copy keeps its source");
     let runs = journal_runs(&f.journal).unwrap();
-    assert_eq!((runs[0].done, runs[0].skipped, runs[0].held, runs[0].replaced), (1, 1, 1, 0), "{runs:?}");
-    // by hand: replaced (kept in the trash)
-    let id = execute_keep(&e, &r, &preview(&r), &f.journal, 61, Some(&f.keep)).unwrap();
-    assert_eq!(wait(&e, id), STATE_DONE);
-    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"new");
+    assert_eq!((runs[0].done, runs[0].replaced, runs[0].held), (2, 1, 0), "{runs:?}");
 }
 
-/// Unattended Move + Replace: a same-volume move still replaces (a rename);
-/// a move to another volume (tmpfs -> the build disk) is held.
+/// Move + Replace to another volume (tmpfs -> the build disk): replaced,
+/// the old file kept in that volume's trash, the source gone.
 #[test]
-fn gate_an_unattended_cross_volume_move_does_not_replace() {
+fn g1_a_cross_volume_move_replaces_again() {
     let f = fx();
     let far = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     use std::os::unix::fs::MetadataExt;
-    let cross = std::fs::metadata(far.path()).unwrap().dev() != std::fs::metadata(f.t.path()).unwrap().dev();
-    std::fs::write(f.src.join("a.pdf"), b"new").unwrap();
-    std::fs::write(f.dest.join("a.pdf"), b"old").unwrap();
-    let near = rule(9, &s(&f.src), &s(&f.dest), false, ConflictPolicy::Overwrite);
-    let e = engine();
-    let id = execute_with_keep_unattended(&e, &near, &f);
-    assert_eq!(wait(&e, id), STATE_DONE);
-    assert_eq!(std::fs::read(f.dest.join("a.pdf")).unwrap(), b"new", "same volume: replaced");
-    if !cross {
-        eprintln!("no second volume here; the cross-volume half is skipped");
+    if std::fs::metadata(far.path()).unwrap().dev() == std::fs::metadata(f.t.path()).unwrap().dev() {
+        eprintln!("no second volume here; skipped");
         return;
     }
+    let out = far.path().join("out");
+    let keep = far.path().join("trash");
+    std::fs::create_dir_all(&out).unwrap();
     std::fs::write(f.src.join("c.pdf"), b"new c").unwrap();
-    std::fs::write(far.path().join("c.pdf"), b"old c").unwrap();
-    let r = rule(10, &s(&f.src), &s(far.path()), false, ConflictPolicy::Overwrite);
-    let mut r2 = r.clone();
-    r2.matcher.name = Some(NamePattern::Globs(vec!["c.pdf".into()]));
-    let p = preview(&r2);
-    let id = execute_unattended(&e, &r2, &p, &f.journal, 71).unwrap();
+    std::fs::write(out.join("c.pdf"), b"old c").unwrap();
+    let r = rule(10, &s(&f.src), &s(&out), false, ConflictPolicy::Overwrite);
+    let e = engine();
+    let id = execute_keep(&e, &r, &preview(&r), &f.journal, 71, Some(&keep)).unwrap();
     assert_eq!(wait(&e, id), STATE_DONE);
-    assert_eq!(std::fs::read(far.path().join("c.pdf")).unwrap(), b"old c", "held");
-    assert_eq!(std::fs::read(f.src.join("c.pdf")).unwrap(), b"new c");
+    assert_eq!(std::fs::read(out.join("c.pdf")).unwrap(), b"new c", "replaced");
+    assert_eq!(std::fs::read(keep.join("71").join("c.pdf")).unwrap(), b"old c");
+    assert!(!f.src.join("c.pdf").exists());
     let runs = journal_runs(&f.journal).unwrap();
-    assert_eq!(runs.iter().find(|x| x.run_id == 71).unwrap().held, 1);
+    assert_eq!((runs[0].done, runs[0].replaced, runs[0].held), (1, 1, 0), "{runs:?}");
 }
 
-/// Unattended, with the replaced file kept in the fixture's trash.
-fn execute_with_keep_unattended(e: &JobEngine, r: &SortRule, f: &Fx) -> u64 {
-    let p = preview(r);
-    assert!(held_for_engine_fix(r, &p.items[0], true) == false);
-    execute_keep(e, r, &p, &f.journal, 70, Some(&f.keep)).unwrap()
+/// A journal an older build wrote with the gate's "held" lines still counts
+/// them (history shows what those runs did).
+#[test]
+fn g1_old_held_lines_are_still_counted() {
+    let f = fx();
+    let mut text = serde_json::json!({"Start": {"run_id": 5, "rule_id": 1, "rule_name": "r",
+        "dest_roots": [s(&f.dest)], "created_dirs": []}})
+    .to_string();
+    text += "\n";
+    text += &serde_json::json!({"Done": {"run_id": 5, "op": "copy", "kept": null, "src": s(&f.src.join("a")),
+        "dst": s(&f.dest.join("a")), "outcome": "skipped", "error": HELD_FOR_ENGINE_FIX,
+        "size": null, "mtime_ns": null, "key": null}})
+    .to_string();
+    text += "\n";
+    std::fs::write(&f.journal, text).unwrap();
+    let runs = journal_runs(&f.journal).unwrap();
+    assert_eq!((runs[0].skipped, runs[0].held), (1, 1), "{runs:?}");
 }
 
 // ---------------------------------------------------------------------------

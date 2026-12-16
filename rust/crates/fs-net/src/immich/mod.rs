@@ -367,7 +367,7 @@ impl Inner {
                         }
                         for (y, c) in years {
                             out.push(Row {
-                                mtime_ns: Some(vfs::days_from_civil(y as i64, 1, 1) * 86_400_000_000_000),
+                                mtime_ns: Some(vfs::folder_time_ns(y, 1, 1)),
                                 count: Some(c),
                                 ..Row::folder(format!("{y:04}"))
                             });
@@ -376,7 +376,7 @@ impl Inner {
                     Node::Year(year) | Node::ArchiveYear(year) => {
                         for (y, m, c) in months.into_iter().filter(|(y, _, _)| y == year) {
                             out.push(Row {
-                                mtime_ns: Some(vfs::days_from_civil(y as i64, m, 1) * 86_400_000_000_000),
+                                mtime_ns: Some(vfs::folder_time_ns(y, m, 1)),
                                 count: Some(c),
                                 ..Row::folder(format!("{m:02}"))
                             });

@@ -21,6 +21,8 @@ data-encoding = "2"
 # Immich: plain HTTP/1.1 inside the tailnet (no TLS, no gzip).
 ureq = { version = "3.5", default-features = false }
 serde_json.workspace = true
+# Immich: Year/Month folders carry local midnight (the device zone).
+chrono.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

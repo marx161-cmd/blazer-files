@@ -227,6 +227,37 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// The instant a synthetic Year/Month folder carries: midnight at the start
+/// of that day **in `tz`** (the phone's zone in production, see
+/// [`folder_time_ns`]).
+///
+/// UTC midnight showed as 01:00 in CET (round-3 item 8).  These folders are
+/// not files and have no time of their own; local midnight shows as 00:00 and
+/// keeps the date order.  A zone whose clocks skip midnight (a DST gap) gets
+/// the first instant of that day that exists; an ambiguous midnight the
+/// earlier one.
+pub fn local_midnight_ns<Tz: chrono::TimeZone>(tz: &Tz, y: i32, m: u32, d: u32) -> i64 {
+    use chrono::{NaiveDate, NaiveTime};
+    let utc = days_from_civil(y as i64, m, d) * 86_400_000_000_000;
+    let Some(date) = NaiveDate::from_ymd_opt(y, m, d) else {
+        return utc;
+    };
+    // Midnight, or the first whole hour of the day that exists (DST gap).
+    for h in 0..3u32 {
+        let naive = date.and_time(NaiveTime::from_hms_opt(h, 0, 0).unwrap_or_default());
+        if let Some(t) = tz.from_local_datetime(&naive).earliest() {
+            return t.timestamp_nanos_opt().unwrap_or(utc);
+        }
+    }
+    utc
+}
+
+/// [`local_midnight_ns`] in the device's own zone (Android: the system time
+/// zone setting, read by chrono).
+pub fn folder_time_ns(y: i32, m: u32, d: u32) -> i64 {
+    local_midnight_ns(&chrono::Local, y, m, d)
+}
+
 /// The civil date of a day count (inverse of [`days_from_civil`]).
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -458,6 +489,32 @@ mod tests {
 
     fn p(s: &str) -> BPath {
         BPath::parse(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn folder_times_are_local_midnight() {
+        use chrono::{FixedOffset, Utc};
+        // Round-3 item 8: the folder for January 2026 used UTC midnight,
+        // which a CET phone shows as 01:00.  In CET it must be 23:00 UTC of
+        // the day before, i.e. 00:00 on the phone.
+        let cet = FixedOffset::east_opt(3600).unwrap();
+        let jan = local_midnight_ns(&cet, 2026, 1, 1);
+        assert_eq!(jan, (days_from_civil(2026, 1, 1) * 86_400 - 3600) * 1_000_000_000);
+        let cest = FixedOffset::east_opt(7200).unwrap();
+        assert_eq!(
+            local_midnight_ns(&cest, 2026, 7, 1),
+            (days_from_civil(2026, 7, 1) * 86_400 - 7200) * 1_000_000_000
+        );
+        let west = FixedOffset::west_opt(5 * 3600).unwrap();
+        assert_eq!(
+            local_midnight_ns(&west, 2026, 7, 1),
+            (days_from_civil(2026, 7, 1) * 86_400 + 5 * 3600) * 1_000_000_000
+        );
+        // UTC is unchanged, and the order of months survives the shift.
+        assert_eq!(local_midnight_ns(&Utc, 2026, 1, 1), days_from_civil(2026, 1, 1) * 86_400_000_000_000);
+        assert!(local_midnight_ns(&cet, 2026, 2, 1) > jan);
+        // The device-zone wrapper gives the same instant as its own zone.
+        assert_eq!(folder_time_ns(2026, 3, 1), local_midnight_ns(&chrono::Local, 2026, 3, 1));
     }
 
     #[test]

@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
+Last updated: 2026-12-16 17:45 by Claude Code (MISSING.md). Before: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -24,7 +24,17 @@ that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
 
-## ROM promotion (2026-12-04 evening) — in the built OTA, not yet installed
+## 2026-12-16 — picked up again (Claude Code)
+
+- **Open items now live in `MISSING.md`** (one list: browser gaps, sorter vs FilePipe 3.13/3.14, twig 1.19 news,
+  provider gaps, defects, untested, housekeeping, owner questions). Read it before planning work.
+- Phone checked 17:30: Blazer runs from `/system/priv-app/BlazerFiles` (vc 3700, OTA installed 12-04);
+  PICK_IMAGES -> our `PhotoPickActivity` (110); APatch module `blazer_documentsui` gone; sorter has zero rules.
+- Biggest gap found: the browser cannot open a non-Immich file (tap only ticks it) and has no Share.
+- `main` fast-forwarded to `step6-immich` (vc 3700 line), local only, not pushed.
+- Upstream clones in `~/builds/android/filemanagers/` are fetched, checkouts unchanged (study commits).
+
+## ROM promotion (2026-12-04 evening) — INSTALLED with the 12-04 OTA (checks passed, see above)
 
 - `2a5bb5b` = main `008fb5e` + system versionCode 3600 -> **3700**. ROM-ready `app-system-release.apk` sha `1f51c82a…`
   is the prebuilt `device/google/blazer-secur/prebuilts-apk/com.android.documentsui.apk` (module `BlazerFiles`,

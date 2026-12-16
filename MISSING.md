@@ -1,0 +1,157 @@
+# Blazer Files — what is still missing
+
+The one living list of open items. Made 2026-12-16 by Claude Code from three
+sweeps (FilePipe v3.13.0 / v3.14.0-Preview-92, twig v1.19.0 + commits to
+2026-12-16, and every open item in STATE.md, SPEC.md, the studies, ledgers and
+the code). Update this file when an item is done or dropped; STATE.md keeps the
+history. Size: S = small, M = medium, L = large.
+
+Checked on the phone 2026-12-16: runs from `/system/priv-app/BlazerFiles`
+(vc 3700); `PICK_IMAGES` resolves to our photo grid (110); the APatch module
+`blazer_documentsui` is gone; no crash entries; **the sorter has zero rules**;
+FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
+
+## 1. Browser basics (biggest gaps)
+
+- [ ] **Open a file.** Tapping a file only ticks it; Open exists only for
+      Immich files (`ui/PaneFragment.kt:1063`, row menu `:1200-1266`). S-M
+- [ ] Share (`ACTION_SEND`) selected files. S
+- [ ] Name dialogs close before the core answers "exists", the typed name is
+      lost (`ui/PaneActivity.kt:507` New, `:547` Rename). S
+- [ ] Back goes up a folder / back action setting. S
+- [ ] Recent locations. S
+- [ ] "Show in other pane". S
+- [ ] Long-press range tick, folder tick cycle, tap the count to review the
+      selection. S
+- [ ] Select by pattern / invert selection (new in twig). S
+- [ ] Scrollbar drag-to-scroll (new in twig; ours is display-only,
+      `res/layout/fragment_pane.xml:82`). S
+- [ ] APK opens as an archive (new in twig; add `.apk` to
+      `logic/ArchiveFormats.kt:27-31`). S
+- [ ] "Retry unfinished items" after a failed transfer. S
+- [ ] Copy confirm shows planned size. S
+- [ ] Favourites (with reorder). M
+- [ ] Grid view for media in the pane. M
+- [ ] Row extras: folder counts, permissions column. M
+- [ ] Properties: tabbed card, hash (core `fs-query/src/checksum.rs` exists,
+      not bridged), EXIF, tap-to-copy. M
+- [ ] Edit permissions / owner (new in twig; core has `Backend::set_attrs`). M
+- [ ] Sort per folder, folder order. S-M
+- [ ] Duplicate, batch / regex rename. M
+- [ ] Settings page (date format, hidden files default, bar positions). M
+- [ ] "Save here" target for shares coming from other apps. M
+- [ ] Root-row and strip-item visibility / order dialogs. M
+- [ ] Media rescan after changes; Keystore-encrypted place secrets (plain
+      prefs today, `logic/PlaceStore.kt:26`). M
+- [ ] SPEC §4.2 extras: BLAKE3 check after copy, tabs, drag between panes,
+      launcher shortcuts. L
+- [ ] File index / instant search (twig's `tools/twig-index` writes
+      `.twigindex.db` on a server; a nightly run on comrade + a reader in our
+      core would give offline browse/search of SMB/SFTP). L — owner decides
+- [ ] RAR reading (twig: unrar5j, Java). M — owner decides
+
+Skipped on purpose (twig-only): Markdown/PDF/text viewers, Wi-Fi sharing,
+customizable menus, SQLite editor, NFS.
+
+## 2. Sorter (vs FilePipe)
+
+The core (`fs-sort`) already has name patterns, excludes, size, max age,
+several source folders and mirrored subfolders; the editor hard-codes them to
+empty (`logic/SortRules.kt:63-86`).
+
+- [ ] Editor exposes what the core has (patterns, size, max age, hidden,
+      several sources, mirror subfolders, `{rel_dir}`). M
+- [ ] Patterns one per line, wildcard <-> regex conversion. S-M
+- [ ] Exclude whole folders. S
+- [ ] Run acts on exactly the previewed files (Run plans again,
+      `rust-jni/src/sorter.rs:155-179`). S
+- [ ] Per-file history + undo of only some files. M
+- [ ] Duplicate rule, undo a rule delete. S
+- [ ] Rule groups. S-M
+- [ ] Import / export of rules. S-M
+- [ ] Schedules (daily / weekly / every N hours). M — needed next to on-arrival?
+- [ ] Sidecar files travel with their media (xmp, aae, srt; FilePipe 3.14
+      preview). M
+- [ ] Overlap warning between rules. S
+- [ ] Per-run notification that opens History; home-screen shortcut for a
+      rule. S each
+- [ ] Journal pruning (history grows without limit). S
+- [ ] Photo orientation filter. M — worth it?
+- [ ] Primary action setting (Preview or Run). trivial
+- [ ] Arrival watcher sees subfolders (`fs-sort/src/lib.rs:2154`). M
+- [ ] One history run per burst of arrivals, not per file. S
+- [ ] An on-arrival rule with a minimum age never fires on arrival (waits for
+      the 6 h catch-up; from the code, not phone-tested). S
+- [ ] Preview lists more than 60 files (`ui/SorterUi.kt:372`). S
+- [ ] Sorting on SMB/SFTP places (local paths only,
+      `rust-jni/src/sorter.rs:90`). M-L
+- [ ] Folder pickers in the editor instead of typed paths. S
+
+## 3. Provider / picker contract
+
+- [ ] Append (`wa`) on network places (`rust-jni/src/doc.rs:176-181`). M
+- [ ] Move between two roots (`BlazerDocumentsProvider.kt:723-726`). M
+- [ ] Recents, search outside Immich, change notifications. M
+- [ ] `EXTRA_LOCAL_ONLY`, `EXTRA_EXCLUDE_SELF`, "other apps" list for
+      GET_CONTENT, last-visited folder per calling app. M
+- [ ] Other apps' DocumentsProviders: copy / move / properties (browse only
+      today). L
+- [ ] Time limit for provider network calls (unverified). S
+
+## 4. Known defects
+
+- [ ] Immich root row shares pane path `/` with Device root / Root: chevrons
+      open together (`ui/PaneFragment.kt:587-589`). S
+- [ ] Case-only rename over SFTP fails on case-insensitive servers
+      (`fs-net/src/sftp.rs:1241-1246`); local case-only rename is not checked
+      afterwards (`fs-local/src/local.rs:734-756`). S
+- [ ] SMB hidden flag never set (`fs-net/src/smb.rs:542,600,1108`). S
+- [ ] Idle network sessions never closed (`evict_idle` has no caller,
+      `fs-backend/src/registry.rs:132`). S
+- [ ] `.blazer-bak-*` leftover after a dropped SFTP fallback rename
+      (`fs-net/src/sftp.rs:864`). S
+- [ ] fsync per extracted file (slow, on purpose so far). S
+- [ ] Share discovery reads one 64 KiB reply. S
+- [ ] A cut can survive a paste finished while the pane was stopped; alias
+      paths compare bytes (`logic/FileClipboard.kt:129`). S
+- [ ] Network-places minors: `provider/ProviderIo.kt:191`,
+      `ui/NetSession.kt:271-287`. S
+- [ ] Immich: folder times show 01:00; stalled stream fails after 30 s. S
+- Accepted risks (no plan): lost truncate reply (R1), narrow local rename
+  replace window.
+
+## 5. Built, never tested on the phone
+
+- [ ] Photo grid: video tiles, long-press preview, "Files…" hand-over, away
+      from the tailnet; PICK_IMAGES end to end from Cromite.
+- [ ] Immich: provider create+write upload (not write-gated until proven),
+      search through a real picker, thumbnails for another app, Add to album
+      dialog, People / Timeline months.
+- [ ] Trash: 30-day expiry, Empty trash on the volume trash.
+- [ ] Sorter: start after reboot with an active rule, 6 h catch-up, Copy rules
+      on arrival, arrivals in subfolders.
+- [ ] Find shares with a typed password on a new place.
+- [ ] Archives: Extract to other pane, Compress (zip / tar.zst / password zip),
+      password flows (`locked.zip`, `hidden.7z`), 7z and tar.gz browse.
+
+## 6. Housekeeping
+
+- [x] `main` fast-forwarded to the ROM commit line (2026-12-16, local only).
+- [ ] Push `main`; delete merged branches `step4-ui`, `step5`, `step6-immich`
+      (owner's word).
+- [ ] Stale docs: `android/README.md` (:105, :137, :176-178, :187),
+      `~/homelab/docs-consolidated/80-pixel-apps.md` "Blazer Files",
+      `70-crdroid-rom.md` (:185, :203), manifest comment
+      `android/app/src/system/AndroidManifest.xml:76-81`.
+- [ ] Test leftovers: `dev.blazer.probe` on the phone (unverified),
+      `/sdcard/blazer-test/`, Immich album `blazer-test`, 10 APK copies in
+      `~/tmp_flash/blazer-files` (209 MB).
+
+## 7. Open questions for the owner
+
+1. ACTION_PICK image/video: tap "Always -> Files" once in the chooser?
+2. Immich smart search: `immich-ml-baremetal.service` on comrade is inactive
+   since 2026-12-08 01:15, so search gives file-name hits only. Keep it running?
+3. Retire MiXplorer from the ROM (SPEC milestone 4)?
+4. Prove Immich provider uploads (needs a small probe app)?
+5. twig index and RAR: wanted?

@@ -148,6 +148,13 @@ impl NdrWriter {
 /// The stub of `NetrShareEnum(\\server, level 1, empty container,
 /// prefmaxlen = MAX, resume handle 0)`.
 pub fn share_enum_stub(server: &str) -> Vec<u8> {
+    share_enum_stub_page(server, 0xFFFF_FFFF, 0)
+}
+
+/// One page of `NetrShareEnum`: at most about `pref_max` bytes of entries
+/// (the server's own measure), starting at `resume` (0 = the start, else the
+/// handle the previous reply returned).
+pub fn share_enum_stub_page(server: &str, pref_max: u32, resume: u32) -> Vec<u8> {
     let mut w = NdrWriter { buf: Vec::new() };
     // [in, string, unique] SRVSVC_HANDLE ServerName
     w.u32(0x0002_0000);
@@ -160,10 +167,10 @@ pub fn share_enum_stub(server: &str) -> Vec<u8> {
     w.u32(0); // EntriesRead
     w.u32(0); // Buffer = NULL
     // [in] DWORD PreferedMaximumLength
-    w.u32(0xFFFF_FFFF);
+    w.u32(pref_max);
     // [in, out, unique] DWORD* ResumeHandle
     w.u32(0x0002_0008);
-    w.u32(0);
+    w.u32(resume);
     w.buf
 }
 
@@ -325,6 +332,8 @@ impl NdrReader<'_> {
 pub struct ShareEnumReply {
     pub shares: Vec<ShareInfo>,
     pub total: u32,
+    /// The resume handle for the next page, when the server returned one.
+    pub resume: Option<u32>,
     /// The WERROR the call returned (0 = success, 234 = more data).
     pub status: u32,
 }
@@ -360,11 +369,9 @@ pub fn parse_share_enum_stub(stub: &[u8]) -> Result<ShareEnumReply, FsError> {
         }
     }
     let total = r.u32()?;
-    if r.u32()? != 0 {
-        let _resume = r.u32()?;
-    }
+    let resume = if r.u32()? != 0 { Some(r.u32()?) } else { None };
     let status = r.u32()?;
-    Ok(ShareEnumReply { shares, total, status })
+    Ok(ShareEnumReply { shares, total, resume, status })
 }
 
 // ---------------------------------------------------------------------------
@@ -376,6 +383,108 @@ const WERR_ACCESS_DENIED: u32 = 5;
 const WERR_MORE_DATA: u32 = 234;
 /// Output buffer for one transceive: several fragments fit.
 const TRANSCEIVE_MAX_OUT: u32 = 64 * 1024;
+/// The second try when a reply did not fit (Samba ignores the page size and
+/// answers every share at once).  1 MiB is within every SMB 2.1+ server's
+/// MaxTransactSize; smb-rs charges the credits for it.
+const TRANSCEIVE_BIG_OUT: u32 = 1024 * 1024;
+/// The page size asked for: a page of level-1 entries this size fits one
+/// 4280-byte response fragment, which matters for a server that hands out one
+/// fragment per transceive (Windows).  Samba ignores it.
+const PAGE_PREF_MAX: u32 = 2048;
+/// Pages followed at most (a server that never stops must not loop us).
+const MAX_PAGES: usize = 256;
+/// `STATUS_BUFFER_OVERFLOW`: the reply was longer than the output buffer.
+const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+
+/// Why one transceive did not return a reply.
+#[derive(Debug)]
+pub enum PipeError {
+    /// The reply was longer than `max_out` (`STATUS_BUFFER_OVERFLOW`).  smb-rs
+    /// drops the partial data with the status, and the rest is still queued
+    /// in the pipe, so the pipe must be reopened before it is used again.
+    Overflow,
+    Other(FsError),
+}
+
+/// The srvsvc pipe as [`enumerate_shares`] uses it.
+pub trait PipeIo {
+    /// One `FSCTL_PIPE_TRANSCEIVE`: write `pdu`, read at most `max_out` bytes.
+    fn transceive(&mut self, pdu: Vec<u8>, max_out: u32) -> Result<Vec<u8>, PipeError>;
+    /// Close the pipe and open a fresh one (the old one may hold unread data).
+    fn reopen(&mut self) -> Result<(), FsError>;
+}
+
+/// The whole share list over one srvsvc pipe (round-3 item 6: it used to be
+/// one 64 KiB transceive, and a longer list failed).
+///
+/// - Paging: `NetrShareEnum` is asked for pages of [`PAGE_PREF_MAX`] and
+///   followed through `ERROR_MORE_DATA` + resume handle, the protocol's own
+///   continuation (MS-SRVS 3.1.4.8).  Names already seen are skipped.
+/// - A reply that does not fit the output buffer (`STATUS_BUFFER_OVERFLOW`,
+///   or fragments that end before the last one) is asked again once on a
+///   fresh pipe with a 1 MiB buffer.  smb-rs exposes neither the partial
+///   overflow data nor a pipe READ, so "read the rest" is not possible; a
+///   larger single read is.
+pub fn enumerate_shares(io: &mut dyn PipeIo, host: &str) -> Result<Vec<ShareInfo>, FsError> {
+    let mut max_out = TRANSCEIVE_MAX_OUT;
+    'pipe: loop {
+        let other = |e: PipeError| match e {
+            PipeError::Other(e) => e,
+            PipeError::Overflow => proto("DCE/RPC: the bind reply did not fit"),
+        };
+        let ack = io.transceive(bind_pdu(1), max_out).map_err(other)?;
+        parse_bind_ack(&ack)?;
+        let mut shares: Vec<ShareInfo> = Vec::new();
+        let mut resume = 0u32;
+        let mut call_id = 2u32;
+        for _ in 0..MAX_PAGES {
+            let pdu = request_pdu(call_id, OPNUM_NETR_SHARE_ENUM, &share_enum_stub_page(host, PAGE_PREF_MAX, resume));
+            let reply = match io.transceive(pdu, max_out) {
+                Ok(r) => Some(r),
+                Err(PipeError::Overflow) => None,
+                Err(PipeError::Other(e)) => return Err(e),
+            };
+            let stub = match reply.as_deref().map(|r| response_stub(r, call_id)).transpose()?.flatten() {
+                Some(stub) => stub,
+                None if max_out < TRANSCEIVE_BIG_OUT => {
+                    max_out = TRANSCEIVE_BIG_OUT;
+                    io.reopen()?;
+                    continue 'pipe;
+                }
+                None => return Err(proto("the share list is longer than 1 MiB; type the share name")),
+            };
+            let page = parse_share_enum_stub(&stub)?;
+            let got = page.shares.len();
+            for sh in page.shares {
+                if !shares.iter().any(|s| s.name == sh.name) {
+                    shares.push(sh);
+                }
+            }
+            match page.status {
+                0 => return Ok(shares),
+                WERR_MORE_DATA => match page.resume {
+                    // A server that says "more" but gives no way on (no
+                    // handle, the same handle, an empty page): what we have
+                    // is all we can get.
+                    Some(r) if r != resume && got > 0 => {
+                        resume = r;
+                        call_id += 1;
+                    }
+                    _ if !shares.is_empty() => return Ok(shares),
+                    _ => return Err(proto("NetrShareEnum: more data announced without a way to read it")),
+                },
+                WERR_ACCESS_DENIED => {
+                    return Err(FsError::with_message(
+                        FsErrorKind::AccessDenied,
+                        "the server refused to list shares",
+                    ))
+                }
+                s => return Err(proto(format!("NetrShareEnum failed: WERROR {s}"))),
+            }
+        }
+        return Ok(shares);
+    }
+}
 
 /// List the shares of `host:port` as `username` (already `domain\user` if a
 /// domain is set) through IPC$ and the srvsvc pipe.  Every share is returned;
@@ -401,34 +510,44 @@ pub fn list_shares(
         },
         ..Default::default()
     });
+    struct SmbPipe<'a> {
+        client: &'a Client,
+        host: &'a str,
+        pipe: Option<smb::Pipe>,
+    }
+    impl PipeIo for SmbPipe<'_> {
+        fn transceive(&mut self, pdu: Vec<u8>, max_out: u32) -> Result<Vec<u8>, PipeError> {
+            let pipe = self.pipe.as_ref().ok_or_else(|| PipeError::Other(proto("srvsvc pipe is closed")))?;
+            match pipe.fsctl_with_options(PipeTransceiveRequest::from(IoctlBuffer::from(pdu)), max_out) {
+                Ok(res) => {
+                    let bytes: &Vec<u8> = &res;
+                    Ok(bytes.clone())
+                }
+                Err(smb::Error::UnexpectedMessageStatus(STATUS_BUFFER_OVERFLOW))
+                | Err(smb::Error::ReceivedErrorMessage(STATUS_BUFFER_OVERFLOW, _)) => Err(PipeError::Overflow),
+                Err(e) => Err(PipeError::Other(crate::smb::map_err(e))),
+            }
+        }
+        fn reopen(&mut self) -> Result<(), FsError> {
+            if let Some(p) = self.pipe.take() {
+                let _ = p.close();
+            }
+            self.pipe = Some(self.client.open_pipe(self.host, "srvsvc").map_err(crate::smb::map_err)?);
+            Ok(())
+        }
+    }
+
     let result = (|| {
         client
             .ipc_connect(host, username, password.to_string())
             .map_err(crate::smb::map_err)?;
-        let pipe = client.open_pipe(host, "srvsvc").map_err(crate::smb::map_err)?;
-        let transceive = |pdu: Vec<u8>| -> Result<Vec<u8>, FsError> {
-            let res = pipe
-                .fsctl_with_options(PipeTransceiveRequest::from(IoctlBuffer::from(pdu)), TRANSCEIVE_MAX_OUT)
-                .map_err(crate::smb::map_err)?;
-            let bytes: &Vec<u8> = &res;
-            Ok(bytes.clone())
-        };
-        let ack = transceive(bind_pdu(1))?;
-        parse_bind_ack(&ack)?;
-        let reply = transceive(request_pdu(2, OPNUM_NETR_SHARE_ENUM, &share_enum_stub(host)))?;
-        let stub = response_stub(&reply, 2)?.ok_or_else(|| {
-            proto("the share list is longer than one reply; type the share name")
-        })?;
-        let parsed = parse_share_enum_stub(&stub)?;
-        let _ = pipe.close();
-        match parsed.status {
-            0 | WERR_MORE_DATA => Ok(parsed.shares),
-            WERR_ACCESS_DENIED => Err(FsError::with_message(
-                FsErrorKind::AccessDenied,
-                "the server refused to list shares",
-            )),
-            s => Err(proto(format!("NetrShareEnum failed: WERROR {s}"))),
+        let mut io = SmbPipe { client: &client, host, pipe: None };
+        io.reopen()?;
+        let shares = enumerate_shares(&mut io, host);
+        if let Some(p) = io.pipe.take() {
+            let _ = p.close();
         }
+        shares
     })();
     let _ = client.close();
     result
@@ -602,6 +721,203 @@ mod tests {
         fault.extend_from_slice(&[0; 4]);
         let e = response_stub(&fault, 2).unwrap_err();
         assert!(format!("{e:?}").contains("1c010002"), "{e:?}");
+    }
+
+    #[test]
+    fn a_page_request_carries_its_size_and_resume_handle() {
+        let stub = share_enum_stub_page("ab", 2048, 7);
+        let n = stub.len();
+        assert_eq!(&stub[n - 12..n - 8], &2048u32.to_le_bytes());
+        assert_eq!(&stub[n - 8..n - 4], &0x0002_0008u32.to_le_bytes());
+        assert_eq!(&stub[n - 4..], &7u32.to_le_bytes());
+        // The first page is the old request with another size.
+        let first = share_enum_stub("ab");
+        assert_eq!(&first[..n - 12], &stub[..n - 12]);
+    }
+
+    /// A reply stub with an explicit status and resume handle.
+    fn page_stub(shares: &[(&str, u32, &str)], total: u32, resume: Option<u32>, status: u32) -> Vec<u8> {
+        let mut v = reply_stub(shares);
+        // reply_stub ends with: total, 0x00021000, resume 0, WERR_OK.
+        v.truncate(v.len() - 16);
+        let mut w = NdrWriter { buf: v };
+        w.u32(total);
+        match resume {
+            Some(r) => {
+                w.u32(0x0002_1000);
+                w.u32(r);
+            }
+            None => w.u32(0),
+        }
+        w.u32(status);
+        w.buf
+    }
+
+    #[test]
+    fn the_resume_handle_is_read() {
+        let got = parse_share_enum_stub(&page_stub(&[("a", 0, "")], 3, Some(1), WERR_MORE_DATA)).unwrap();
+        assert_eq!(got.resume, Some(1));
+        assert_eq!(got.status, WERR_MORE_DATA);
+        let got = parse_share_enum_stub(&page_stub(&[("a", 0, "")], 1, None, 0)).unwrap();
+        assert_eq!(got.resume, None);
+    }
+
+    /// A scripted srvsvc pipe: answers the bind, then serves `NetrShareEnum`
+    /// from `pages(resume, max_out)`.
+    struct FakePipe<F: FnMut(u32, u32) -> Result<Vec<u8>, PipeError>> {
+        pages: F,
+        reopens: u32,
+        resumes: Vec<u32>,
+        max_outs: Vec<u32>,
+    }
+
+    impl<F: FnMut(u32, u32) -> Result<Vec<u8>, PipeError>> PipeIo for FakePipe<F> {
+        fn transceive(&mut self, pdu: Vec<u8>, max_out: u32) -> Result<Vec<u8>, PipeError> {
+            self.max_outs.push(max_out);
+            if pdu[2] == PTYPE_BIND {
+                return Ok(bind_ack(0, NDR32_UUID));
+            }
+            let n = pdu.len();
+            let resume = u32::from_le_bytes(pdu[n - 4..].try_into().unwrap());
+            let pref = u32::from_le_bytes(pdu[n - 12..n - 8].try_into().unwrap());
+            assert_eq!(pref, PAGE_PREF_MAX);
+            let call_id = u32::from_le_bytes(pdu[12..16].try_into().unwrap());
+            self.resumes.push(resume);
+            let stub = (self.pages)(resume, max_out)?;
+            Ok(fragmented(call_id, &stub))
+        }
+        fn reopen(&mut self) -> Result<(), FsError> {
+            self.reopens += 1;
+            Ok(())
+        }
+    }
+
+    /// A response split the way a server sends it: fragments of at most
+    /// `MAX_FRAG` bytes.
+    fn fragmented(call_id: u32, stub: &[u8]) -> Vec<u8> {
+        let chunk = MAX_FRAG as usize - HEADER_LEN - 8;
+        let parts: Vec<&[u8]> = if stub.is_empty() { vec![stub] } else { stub.chunks(chunk).collect() };
+        let mut out = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            let mut flags = 0;
+            if i == 0 {
+                flags |= PFC_FIRST_FRAG;
+            }
+            if i + 1 == parts.len() {
+                flags |= PFC_LAST_FRAG;
+            }
+            out.extend(response(call_id, flags, part));
+        }
+        out
+    }
+
+    fn fake<F: FnMut(u32, u32) -> Result<Vec<u8>, PipeError>>(pages: F) -> FakePipe<F> {
+        FakePipe { pages, reopens: 0, resumes: Vec::new(), max_outs: Vec::new() }
+    }
+
+    fn names(v: &[ShareInfo]) -> Vec<&str> {
+        v.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn pages_are_followed_through_the_resume_handle() {
+        // Round-3 item 6: a server that pages (Windows honours the page size)
+        // used to give only the first page, the rest silently dropped.
+        let mut io = fake(|resume, _| {
+            Ok(match resume {
+                0 => page_stub(&[("a", 0, ""), ("b", 0, "")], 5, Some(2), WERR_MORE_DATA),
+                2 => page_stub(&[("c", 0, ""), ("d", 0, "")], 5, Some(4), WERR_MORE_DATA),
+                4 => page_stub(&[("e", 0, "")], 5, None, 0),
+                r => panic!("unexpected resume {r}"),
+            })
+        });
+        let got = enumerate_shares(&mut io, "srv").unwrap();
+        assert_eq!(names(&got), ["a", "b", "c", "d", "e"]);
+        assert_eq!(io.resumes, [0, 2, 4]);
+        assert_eq!(io.reopens, 0);
+    }
+
+    #[test]
+    fn an_overflowing_reply_is_asked_again_with_a_big_buffer() {
+        // Samba ignores the page size: with many shares the single reply is
+        // longer than 64 KiB and the transceive ends in BUFFER_OVERFLOW.
+        let all: Vec<(String, u32, String)> =
+            (0..900).map(|i| (format!("share{i:04}"), 0, format!("remark number {i}"))).collect();
+        let refs: Vec<(&str, u32, &str)> = all.iter().map(|(n, t, r)| (n.as_str(), *t, r.as_str())).collect();
+        let big = page_stub(&refs, 900, Some(0), 0);
+        assert!(big.len() > TRANSCEIVE_MAX_OUT as usize, "the fixture must not fit 64 KiB");
+        let wire_len = fragmented(2, &big).len() as u32;
+        let mut io = fake(move |_, max_out| {
+            if wire_len > max_out {
+                Err(PipeError::Overflow)
+            } else {
+                Ok(big.clone())
+            }
+        });
+        let got = enumerate_shares(&mut io, "srv").unwrap();
+        assert_eq!(got.len(), 900);
+        assert_eq!(got[899].name, "share0899");
+        assert_eq!(io.reopens, 1, "the pipe with unread data is not reused");
+        assert_eq!(io.max_outs, [TRANSCEIVE_MAX_OUT, TRANSCEIVE_MAX_OUT, TRANSCEIVE_BIG_OUT, TRANSCEIVE_BIG_OUT]);
+    }
+
+    #[test]
+    fn a_reply_cut_before_its_last_fragment_is_asked_again() {
+        // The other face of the same limit: fragments that stop before the
+        // last one (no overflow status) also retry with the big buffer.
+        let stub = reply_stub(&[("a", 0, "x"), ("bb", 0, "yy")]);
+        struct Cut {
+            stub: Vec<u8>,
+            reopens: u32,
+        }
+        impl PipeIo for Cut {
+            fn transceive(&mut self, pdu: Vec<u8>, max_out: u32) -> Result<Vec<u8>, PipeError> {
+                if pdu[2] == PTYPE_BIND {
+                    return Ok(bind_ack(0, NDR32_UUID));
+                }
+                let call_id = u32::from_le_bytes(pdu[12..16].try_into().unwrap());
+                let (s1, s2) = self.stub.split_at(13);
+                let mut out = response(call_id, PFC_FIRST_FRAG, s1);
+                if max_out >= TRANSCEIVE_BIG_OUT {
+                    out.extend(response(call_id, PFC_LAST_FRAG, s2));
+                }
+                Ok(out)
+            }
+            fn reopen(&mut self) -> Result<(), FsError> {
+                self.reopens += 1;
+                Ok(())
+            }
+        }
+        let mut io = Cut { stub, reopens: 0 };
+        let got = enumerate_shares(&mut io, "srv").unwrap();
+        assert_eq!(names(&got), ["a", "bb"]);
+        assert_eq!(io.reopens, 1);
+    }
+
+    #[test]
+    fn a_server_that_never_moves_on_cannot_loop_us() {
+        // MORE_DATA with the same handle forever: stop, keep what we have,
+        // no duplicates.
+        let mut io = fake(|_, _| Ok(page_stub(&[("a", 0, "")], 9, Some(0), WERR_MORE_DATA)));
+        let got = enumerate_shares(&mut io, "srv").unwrap();
+        assert_eq!(names(&got), ["a"]);
+        assert_eq!(io.resumes.len(), 1);
+        // MORE_DATA with an empty page and nothing gathered is an error.
+        let mut io = fake(|_, _| Ok(page_stub(&[], 9, Some(5), WERR_MORE_DATA)));
+        assert!(enumerate_shares(&mut io, "srv").is_err());
+        // Still too long with the big buffer: a typed error, not a hang.
+        let mut io = fake(|_, _| Err(PipeError::Overflow));
+        let e = enumerate_shares(&mut io, "srv").unwrap_err();
+        assert!(format!("{e:?}").contains("longer than 1 MiB"), "{e:?}");
+        assert_eq!(io.reopens, 1);
+    }
+
+    #[test]
+    fn access_denied_and_other_errors_stay_typed() {
+        let mut io = fake(|_, _| Ok(page_stub(&[], 0, None, WERR_ACCESS_DENIED)));
+        assert_eq!(enumerate_shares(&mut io, "srv").unwrap_err().kind, FsErrorKind::AccessDenied);
+        let mut io = fake(|_, _| Err(PipeError::Other(FsError::new(FsErrorKind::Timeout))));
+        assert_eq!(enumerate_shares(&mut io, "srv").unwrap_err().kind, FsErrorKind::Timeout);
     }
 
     #[test]

@@ -94,3 +94,178 @@ fn e1_the_last_handle_or_shutdown_stops_the_engine() {
     assert!(!out2.join("big.bin").exists());
     assert!(temps_in(&out2).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// S1: the source of a cross-volume move changes while it is copied
+
+/// Source backend on `Host{1}`, destination backend on `Host{2}` (two
+/// backends: a move between them is copy + delete, like two volumes).
+fn two_env() -> (tempfile::TempDir, Arc<TestBackend>, Arc<TestBackend>, JobEngine) {
+    let dir = tmp();
+    let a = Arc::new(TestBackend::new(None, None));
+    let b = Arc::new(TestBackend::new(None, None));
+    let registry = Arc::new(Registry::new());
+    registry.register(RootSpec::Local, Arc::new(LocalBackend::new()));
+    registry.register(RootSpec::Host { tree: 1 }, Arc::clone(&a) as Arc<dyn Backend>);
+    registry.register(RootSpec::Host { tree: 2 }, Arc::clone(&b) as Arc<dyn Backend>);
+    (dir, a, b, JobEngine::new(registry, 1))
+}
+
+fn on(tree: u32, p: &std::path::Path) -> Location {
+    Location::new(RootSpec::Host { tree }, bp(p))
+}
+
+fn payload(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i % 253) as u8).collect()
+}
+
+fn with(mut v: Vec<u8>, tail: &[u8]) -> Vec<u8> {
+    v.extend_from_slice(tail);
+    v
+}
+
+/// Answers every error question with Skip; returns the error texts asked.
+fn skip_errors(engine: &JobEngine, id: JobId) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut prev = None;
+    loop {
+        let start = Instant::now();
+        let mut q = None;
+        while start.elapsed() < Duration::from_secs(20) {
+            if let Some(b) = engine.question(id) {
+                let rec = QuestionRecord::decode(b.as_slice()).unwrap();
+                if Some(rec.question_id) != prev {
+                    q = Some(rec);
+                    break;
+                }
+            }
+            if matches!(engine.state(id), Some(STATE_DONE | STATE_FAILED | STATE_CANCELLED)) {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let rec = q.expect("question or end");
+        assert_eq!(rec.kind, Q_ERROR);
+        seen.push(String::from_utf8_lossy(&rec.error_message).into_owned());
+        prev = Some(rec.question_id);
+        answer_job(engine, id, rec.question_id, Answer::Skip { all: false });
+    }
+}
+
+#[test]
+fn s1_a_source_that_grew_during_the_copy_is_copied_again() {
+    let (t, a, _b, engine) = two_env();
+    let src = t.path().join("a.bin");
+    let data = payload(300 * 1024);
+    std::fs::write(&src, &data).unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    *a.append_on_eof.lock().unwrap() = Some((bp(&src), 1));
+    let id = engine.submit(JobSpec::Move { sources: vec![on(1, &src)], target_dir: on(2, &out) });
+    assert_eq!(wait_finished(&engine, id), STATE_DONE, "{:?}", engine.job_error(id));
+    assert_eq!(std::fs::read(out.join("a.bin")).unwrap(), with(data, b"+MORE"), "the whole file arrived");
+    assert!(!src.exists(), "a complete copy, then the source goes");
+    assert!(temps_in(&out).is_empty());
+}
+
+#[test]
+fn s1_a_source_that_keeps_changing_is_kept_and_nothing_is_published() {
+    let (t, a, _b, engine) = two_env();
+    let src = t.path().join("a.bin");
+    let data = payload(300 * 1024);
+    std::fs::write(&src, &data).unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    *a.append_on_eof.lock().unwrap() = Some((bp(&src), 10));
+    let id = engine.submit(JobSpec::Move { sources: vec![on(1, &src)], target_dir: on(2, &out) });
+    let asked = skip_errors(&engine, id);
+    wait_finished(&engine, id);
+    assert!(asked.iter().any(|m| m.contains("source changed during the move")), "{asked:?}");
+    assert_eq!(std::fs::read(&src).unwrap(), with(with(data, b"+MORE"), b"+MORE"), "source intact");
+    assert!(!out.join("a.bin").exists(), "a short copy is never published");
+    assert!(temps_in(&out).is_empty(), "{:?}", temps_in(&out));
+}
+
+#[test]
+fn s1_folder_move_checks_each_file() {
+    let (t, a, _b, engine) = two_env();
+    let d = t.path().join("d");
+    std::fs::create_dir(&d).unwrap();
+    let data = payload(100 * 1024);
+    std::fs::write(d.join("growing.bin"), &data).unwrap();
+    std::fs::write(d.join("ok.bin"), b"steady").unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    *a.append_on_eof.lock().unwrap() = Some((bp(&d.join("growing.bin")), 10));
+    let id = engine.submit(JobSpec::Move { sources: vec![on(1, &d)], target_dir: on(2, &out) });
+    let asked = skip_errors(&engine, id);
+    wait_finished(&engine, id);
+    assert!(asked.iter().any(|m| m.contains("source changed during the move")), "{asked:?}");
+    assert_eq!(std::fs::read(out.join("d/ok.bin")).unwrap(), b"steady");
+    assert!(!d.join("ok.bin").exists());
+    assert!(std::fs::read(d.join("growing.bin")).unwrap().starts_with(&data));
+    assert!(!out.join("d/growing.bin").exists());
+    assert!(temps_in(&out.join("d")).is_empty());
+}
+
+#[test]
+fn s1_a_change_after_the_publish_keeps_both() {
+    let (t, _a, b, engine) = two_env();
+    let src = t.path().join("late.bin");
+    let data = payload(64 * 1024);
+    std::fs::write(&src, &data).unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let src2 = src.clone();
+    *b.after_rename.lock().unwrap() = Some(Box::new(move |_from, to| {
+        if to.file_name() == Some(&b"late.bin"[..]) {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&src2).unwrap();
+            f.write_all(b"+LATE").unwrap();
+        }
+    }));
+    let id = engine.submit(JobSpec::Move { sources: vec![on(1, &src)], target_dir: on(2, &out) });
+    let asked = skip_errors(&engine, id);
+    wait_finished(&engine, id);
+    assert!(asked.iter().any(|m| m.contains("both the source and the copy were kept")), "{asked:?}");
+    assert_eq!(std::fs::read(out.join("late.bin")).unwrap(), data, "the copy is the file as it was copied");
+    assert_eq!(std::fs::read(&src).unwrap(), with(data, b"+LATE"), "the source keeps what came after");
+}
+
+#[test]
+fn s1_run_plan_item_fails_and_keeps_the_source() {
+    use crate::{RunItem, RunOp, RunOutcome, RunSink, SortConflict, RunEvent};
+    let (t, a, _b, engine) = two_env();
+    let src = t.path().join("cam.jpg");
+    let data = payload(200 * 1024);
+    std::fs::write(&src, &data).unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    *a.append_on_eof.lock().unwrap() = Some((bp(&src), 10));
+    let done: Arc<std::sync::Mutex<Vec<(RunOutcome, Option<String>)>>> = Arc::default();
+    let d2 = Arc::clone(&done);
+    let sink = RunSink(Arc::new(move |ev| {
+        if let RunEvent::Done(r) = ev {
+            d2.lock().unwrap().push((r.outcome, r.error));
+        }
+        Ok(())
+    }));
+    let id = engine.submit(JobSpec::RunPlan {
+        items: vec![RunItem {
+            src: on(1, &src),
+            dst: on(2, &out.join("cam.jpg")),
+            op: RunOp::Move,
+            expected: None,
+            conflict: SortConflict::Skip,
+        }],
+        sink: Some(sink),
+    });
+    wait_finished(&engine, id);
+    let done = done.lock().unwrap().clone();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].0, RunOutcome::Failed);
+    assert!(done[0].1.as_deref().unwrap_or("").contains("source changed during the move"), "{done:?}");
+    assert!(std::fs::read(&src).unwrap().starts_with(&data));
+    assert!(!out.join("cam.jpg").exists());
+    assert!(temps_in(&out).is_empty());
+}

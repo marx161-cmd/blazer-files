@@ -183,6 +183,11 @@ struct TestBackend {
     /// cancel token / deadline (a polite network backend), `false` = it
     /// hangs regardless (a stuck one).
     slow_stat: std::sync::Mutex<Vec<(BPath, Duration, bool)>>,
+    /// When a read of `.0` reaches EOF, append to it (`.1` more times): a
+    /// writer that appends while the file is copied (S1).
+    append_on_eof: Arc<std::sync::Mutex<Option<(BPath, usize)>>>,
+    /// Runs after every successful `rename` (M2/S1 race hooks).
+    after_rename: std::sync::Mutex<Option<Box<dyn Fn(&BPath, &BPath) + Send + Sync>>>,
     log: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -198,6 +203,8 @@ impl TestBackend {
             key_alias: std::sync::Mutex::new(None),
             endless_list: std::sync::Mutex::new(None),
             slow_stat: std::sync::Mutex::new(Vec::new()),
+            append_on_eof: Arc::new(std::sync::Mutex::new(None)),
+            after_rename: std::sync::Mutex::new(None),
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -282,6 +289,8 @@ impl Backend for TestBackend {
             delay: self.read_delay,
             fail_after: self.fail_after,
             read: 0,
+            path: p.clone(),
+            append_on_eof: Arc::clone(&self.append_on_eof),
         }))
     }
     fn open_write(
@@ -319,7 +328,11 @@ impl Backend for TestBackend {
         f: RenameFlags,
         cx: &OpCtx<'_>,
     ) -> Result<(), FsError> {
-        self.inner.rename(from, to, f, cx)
+        self.inner.rename(from, to, f, cx)?;
+        if let Some(hook) = self.after_rename.lock().unwrap().as_ref() {
+            hook(from, to);
+        }
+        Ok(())
     }
     fn copy_native(
         &self,
@@ -377,6 +390,8 @@ struct TestRead {
     delay: Option<Duration>,
     fail_after: Option<usize>,
     read: usize,
+    path: BPath,
+    append_on_eof: Arc<std::sync::Mutex<Option<(BPath, usize)>>>,
 }
 
 impl Read for TestRead {
@@ -388,6 +403,20 @@ impl Read for TestRead {
         }
         let cap = buf.len().min(64 * 1024);
         let n = self.inner.read(&mut buf[..cap])?;
+        if n == 0 {
+            let mut a = self.append_on_eof.lock().unwrap();
+            if let Some((p, left)) = a.as_mut() {
+                if *p == self.path && *left > 0 {
+                    *left -= 1;
+                    use std::io::Write;
+                    let mut f = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(std::path::Path::new(&*p.display_lossy()))
+                        .unwrap();
+                    f.write_all(b"+MORE").unwrap();
+                }
+            }
+        }
         self.read += n;
         if let Some(d) = self.delay {
             std::thread::sleep(d);

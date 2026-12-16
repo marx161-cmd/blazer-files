@@ -19,6 +19,7 @@ pub use traits::{
     RenameFlags, SetAttrs, TreeErrorAction, WatchDiff, WatchGuard, WatchSink, WriteHandle, WriteOpts,
 };
 pub use transfer::{
-    copy_metadata, copy_node, move_node, refresh_dir_metadata, resolve_path, same_backend,
-    same_dir, self_target, temp_path_for, MoveStats, SelfTarget,
+    copy_metadata, copy_node, is_source_changed, move_node, refresh_dir_metadata, resolve_path,
+    same_backend, same_dir, self_target, source_changed, temp_path_for, MoveStats, SelfTarget,
+    SOURCE_CHANGED,
 };

@@ -313,7 +313,7 @@ pub fn copy_node(
             }
         }
         FileKind::File => {
-            stats = copy_file(src, sp, dst, dp, &s, o, cx, prog)?;
+            stats = copy_file(src, sp, dst, dp, &s, o, cx, prog, None)?;
         }
         FileKind::Fifo | FileKind::Socket | FileKind::Chr | FileKind::Blk => {
             return Err(FsError::at(FsErrorKind::NotSupported, Some(sp.clone()))
@@ -379,6 +379,7 @@ fn copy_file(
     o: &CopyOpts,
     cx: &OpCtx<'_>,
     prog: &mut dyn FnMut(u64),
+    guard: Option<&Stat>,
 ) -> Result<CopyStats, FsError> {
     let mut stats = CopyStats::default();
 
@@ -430,6 +431,26 @@ fn copy_file(
             remove_partial(dst, &write_to);
         }
         return Err(e);
+    }
+
+    // S1: a move publishes its copy only while the source is still the
+    // file that was copied.  A changed source (a writer that paused, then
+    // appended) means the copy is short: it is removed unpublished and the
+    // source stays.  A source that vanished leaves this copy the only one:
+    // it is published.
+    if let Some(base) = guard {
+        match src.stat(sp, false, cx) {
+            Ok(now) if !source_changed(base, &now) => {}
+            Err(e) if e.is_not_found() => {}
+            Err(e) if e.is_interrupted() => {
+                remove_partial(dst, &write_to);
+                return Err(e);
+            }
+            Ok(_) | Err(_) => {
+                remove_partial(dst, &write_to);
+                return Err(source_changed_error(sp, dp));
+            }
+        }
     }
 
     copy_metadata(src, sp, dst, &write_to, s, o, cx, &mut stats);
@@ -693,7 +714,43 @@ pub fn move_node(
 
     let target_existed = dst.stat(dp, false, cx).is_ok();
     let move_opts = CopyOpts { fsync: true, ..o.clone() };
-    let copy = copy_node(src, sp, dst, dp, &move_opts, cx, prog)?;
+    let copy = if s.kind == FileKind::File {
+        // S1: the copy is checked against the source before it is published
+        // and the source is checked again before it is deleted.  A source
+        // that changed during the first copy is copied once more (its new
+        // state is the baseline); if it changes again the move fails, the
+        // source stays, and nothing is published.
+        let mut base = s.clone();
+        let mut attempt = 0;
+        let copy = loop {
+            match copy_file(src, sp, dst, dp, &base, &move_opts, cx, prog, Some(&base)) {
+                Err(e) if is_source_changed(&e) && attempt == 0 => {
+                    attempt += 1;
+                    base = src.stat(sp, false, cx)?;
+                    if base.kind != FileKind::File {
+                        return Err(e);
+                    }
+                }
+                r => break r?,
+            }
+        };
+        match src.stat(sp, false, cx) {
+            Ok(now) if !source_changed(&base, &now) => {}
+            Err(e) if e.is_not_found() => return Ok(MoveStats { copy, renamed: false }),
+            Err(e) if e.is_interrupted() => return Err(e),
+            // Changed between the publish and this check (or cannot be
+            // checked): the published copy is the complete file as it was
+            // copied, the source keeps what came after.  Keep both.
+            Ok(_) | Err(_) => {
+                return Err(source_changed_error(sp, dp).message(
+                    "the source changed during the move (still being written?); both the source and the copy were kept",
+                ))
+            }
+        }
+        copy
+    } else {
+        copy_node(src, sp, dst, dp, &move_opts, cx, prog)?
+    };
 
     match src.remove(sp, false, cx) {
         Ok(()) => Ok(MoveStats { copy, renamed: false }),
@@ -712,6 +769,32 @@ pub fn move_node(
             Err(e)
         }
     }
+}
+
+/// The message of the error a move returns when its source changed while
+/// it was copied (S1).
+pub const SOURCE_CHANGED: &str =
+    "the source changed during the move (still being written?); it was kept and nothing was written at the destination";
+
+/// True when `now` is not the file `before` described: size, mtime or file
+/// key (where both have one) differ, or it is no longer the same kind.
+pub fn source_changed(before: &Stat, now: &Stat) -> bool {
+    before.kind != now.kind
+        || before.size != now.size
+        || before.mtime_ns != now.mtime_ns
+        || matches!((before.key, now.key), (Some(a), Some(b)) if a != b)
+}
+
+fn source_changed_error(sp: &BPath, dp: &BPath) -> FsError {
+    FsError::at(FsErrorKind::Busy, Some(sp.clone()))
+        .other(dp.clone())
+        .message(SOURCE_CHANGED)
+}
+
+/// True for the error [`move_node`] returns when the source changed during
+/// the move (S1); the source is always kept.
+pub fn is_source_changed(e: &FsError) -> bool {
+    matches!(e.kind, FsErrorKind::Busy) && e.message.starts_with("the source changed during the move")
 }
 
 #[cfg(test)]

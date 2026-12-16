@@ -37,9 +37,18 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
 - [x] APK opens as an archive (new in twig). S (2026-12-16: row menu "Open as
       archive" for .apk/.apks/.xapk/.jar; fs-archive reads them as zip)
 - [x] "Retry unfinished items" after a failed transfer. S (2026-12-16:
-      `logic/RetryRules.kt`; move exact, copy files exact, copied folders
-      offered again unless the run was clean; conflicts asked again — the
-      engine has no submit-time policy)
+      `logic/RetryRules.kt`; move exact, copy files exact, conflicts asked
+      again — the engine has no submit-time policy. Fix round: a retry is
+      offered only for items it redoes exactly; same-name sources of one job
+      and a forgotten job's list = "cannot tell")
+- [ ] Retry cannot redo a folder exactly when it arrived under a "Keep both"
+      name or merged into a folder the destination already held (or the
+      submit-time probe could not tell): it is listed "not retried … by
+      hand". Redoing only its missing children needs a per-item result from
+      the core (the change list never names a child that failed). M, core
+- [ ] Retry: same-name sources of one copy (search hits `A/x.jpg`, `B/x.jpg`)
+      are never retried automatically, for the same reason. S once the core
+      reports per-item results
 - [ ] Copy confirm shows planned size. S
 - [x] Favourites (with reorder). M (2026-12-16: root row at the top,
       Move up/down/Remove, removed places greyed; read-only in the picker)
@@ -176,6 +185,10 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       `.apk` (installer); Share of several files; "Open as archive" on an APK; scrollbar thumb drag on a
       big folder; Select by pattern / Invert; picker single GET_CONTENT + All returns one file; a root-row
       Open sends no write grant (unit-tested; provider refusal of own data IS phone-proven).
+- [ ] Round 3 fix round (2026-12-16), not run on the phone: retry dialog (new folder retried, Keep-both
+      folder listed "not retried"), picker never adds to Recent, opening a favourite scrolls to the real
+      folder, "Select in <folder>" title + "Nothing in <folder> matches", checksum on a symlink/FIFO refused,
+      checksum stops when the screen is destroyed mid-run.
 - [ ] Round 2 (2026-12-16), not run on the phone: Advanced fields other than folder exclude (patterns,
       RegEx switch refusal, size, max age, hidden, several sources, mirror); Duplicate / Undo delete;
       Import (incl. refused rules); min-age wake-up on arrival; journal prune; two-source Delete rule with

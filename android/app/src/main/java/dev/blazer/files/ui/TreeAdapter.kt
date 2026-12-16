@@ -151,7 +151,13 @@ class TreeAdapter(
                 R.drawable.ic_chevron_down
             else R.drawable.ic_chevron_right
         )
-        if (row.isRootRow) {
+        if (row.isRootRow && row.root!!.isFavourites) {
+            val root = row.root
+            holder.icon.setImageResource(
+                IconTable.drawableOf(if (root.favourite == null) "ic_daemon_bookmark" else "ic_daemon_folder")
+            )
+            holder.icon.setColorFilter(IconTable.TEAL)
+        } else if (row.isRootRow) {
             val root = row.root!!
             holder.icon.setImageResource(IconTable.drawableForPlace(root.kind, root.path))
             holder.icon.setColorFilter(rootTint(root))
@@ -183,7 +189,7 @@ class TreeAdapter(
         holder.check.visibility = if (row.isRootRow) View.GONE else View.VISIBLE
         bindCheck(holder, row)
 
-        val enabled = rowEnabled?.invoke(row) ?: true
+        val enabled = (rowEnabled?.invoke(row) ?: true) && row.root?.dimmed != true
         holder.itemView.alpha = if (enabled) 1f else 0.45f
         if (partial && row.isRootRow) {
             holder.meta.visibility = View.VISIBLE

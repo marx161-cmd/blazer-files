@@ -53,6 +53,8 @@ import dev.blazer.files.logic.PlaceError
 import dev.blazer.files.logic.PlaceField
 import dev.blazer.files.logic.PlaceStore
 import dev.blazer.files.logic.Proto
+import dev.blazer.files.logic.SavedLocation
+import dev.blazer.files.logic.SavedLocations
 import dev.blazer.files.logic.SelectionEntry
 import dev.blazer.files.provider.DocUri
 import dev.blazer.files.ui.holo.HoloMode
@@ -1803,6 +1805,36 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     override fun onNetChanged(placeId: Int) {
         // Rows are refreshed by the panes; nothing else to do here.
+    }
+
+    // ------------------------------------------------------------------
+    // favourites (round 3)
+
+    override fun onFavouritesChanged() {
+        paneA.reloadFavourites()
+        paneB.reloadFavourites()
+    }
+
+    /**
+     * A favourite's menu: Move up / Move down / Remove; a favourite whose place
+     * was removed only offers Remove.  Never in a picker (the pane does not ask).
+     */
+    override fun onFavouriteLongPress(source: PaneFragment, favourite: SavedLocation, available: Boolean) {
+        if (isPicker()) return
+        val actions = ArrayList<Pair<String, (List<SavedLocation>) -> List<SavedLocation>>>()
+        if (available) {
+            actions.add(getString(R.string.favourite_move_up) to { l -> SavedLocations.moveUp(l, favourite) })
+            actions.add(getString(R.string.favourite_move_down) to { l -> SavedLocations.moveDown(l, favourite) })
+        }
+        actions.add(getString(R.string.favourite_remove) to { l -> SavedLocations.remove(l, favourite) })
+        AlertDialog.Builder(this)
+            .setTitle(favourite.label)
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which ->
+                val now = SavedLocations.decodeList(prefs.favourites)
+                prefs.favourites = SavedLocations.encodeList(actions[which].second(now))
+                onFavouritesChanged()
+            }
+            .show()
     }
 
     /**

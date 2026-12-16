@@ -15,6 +15,13 @@ class RootItem(
     val kind: Int = 0,
     /** Only for kind 3: which place this row opens. */
     val placeId: Int? = null,
+    /**
+     * A favourite under the "Favourites" row ([KIND_FAVOURITES]); null on the
+     * header row itself and on every other root row.
+     */
+    val favourite: dev.blazer.files.logic.SavedLocation? = null,
+    /** Drawn dimmed: a favourite whose network place was removed. */
+    val dimmed: Boolean = false,
 ) {
     val pathBytes: PathBytes = PathBytes.of(path)
     val path: String get() = pathBytes.display
@@ -32,6 +39,14 @@ class RootItem(
      * (MISSING §4).
      */
     val id: String get() = "$kind|${placeId ?: -1}|$hostTree|$path"
+
+    /** The "Favourites" header row or one favourite under it. */
+    val isFavourites: Boolean get() = kind == KIND_FAVOURITES
+
+    companion object {
+        /** Not a backend: the "Favourites" row and its entries. */
+        const val KIND_FAVOURITES = -2
+    }
 }
 
 /**
@@ -177,8 +192,8 @@ class Row private constructor(
             return Row(depth, parentPath, model, entry, null, null)
         }
 
-        fun ofRoot(root: RootItem): Row =
-            Row(0, root.pathBytes.parent ?: PathBytes.ROOT, null, -1, root, null)
+        fun ofRoot(root: RootItem, depth: Int = 0): Row =
+            Row(depth, root.pathBytes.parent ?: PathBytes.ROOT, null, -1, root, null)
 
         fun ofHit(hit: SearchHitRow, depth: Int): Row =
             Row(depth, hit.parentPath, null, -1, null, hit)

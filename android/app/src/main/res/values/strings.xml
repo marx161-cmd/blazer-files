@@ -306,4 +306,20 @@
     <string name="sorter_preview_gone">The preview is out of date: %1$s</string>
     <string name="chooser_use_folder">Use this folder</string>
     <string name="chooser_unreadable">(cannot read this folder)</string>
+    <!-- Round 3: favourites -->
+    <string name="favourites">Favourites</string>
+    <string name="favourites_empty">Long-press a folder → Add to favourites</string>
+    <plurals name="favourites_count">
+        <item quantity="one">%1$d folder</item>
+        <item quantity="other">%1$d folders</item>
+    </plurals>
+    <string name="favourite_add">Add to favourites</string>
+    <string name="favourite_remove">Remove from favourites</string>
+    <string name="favourite_added">“%1$s” is a favourite now</string>
+    <string name="favourites_full">Favourites are full (100)</string>
+    <string name="favourite_move_up">Move up</string>
+    <string name="favourite_move_down">Move down</string>
+    <string name="favourite_place_removed">removed place · %1$s</string>
+    <string name="favourite_place_gone">Its place was removed: long-press → Remove</string>
+    <string name="favourite_not_here">This folder cannot be opened here</string>
 </resources>

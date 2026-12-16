@@ -23,6 +23,12 @@ class RootItem(
     val favourite: dev.blazer.files.logic.SavedLocation? = null,
     /** Drawn dimmed: a favourite whose network place was removed. */
     val dimmed: Boolean = false,
+    /**
+     * Another app's provider root: its stable identity (`root:<authority>:<root
+     * id>` or `tree:<uri>`, HostRegistry), unlike [hostTree] which is a number
+     * of this process.  Keys the Settings root-row order (round 5).
+     */
+    val hostKey: String? = null,
 ) : RootRow {
     override val pathBytes: PathBytes = PathBytes.of(path)
     val path: String get() = pathBytes.display

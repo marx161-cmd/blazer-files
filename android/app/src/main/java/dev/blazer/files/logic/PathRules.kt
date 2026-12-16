@@ -124,10 +124,55 @@ object PathRules {
     fun isPrivateAppPath(path: String, appDataDir: String?): Boolean {
         if (appDataDir.isNullOrEmpty()) return false
         val canonical = canonicalize(path) ?: return true
+        // A process's fd / cwd / mapped-file links name whatever that process
+        // has open — our own prefs included — whatever the path text says.
+        if (isProcLink(canonical)) return true
+        val plain = withoutAliases(canonical)
         for (dir in PathDanger.appDirs(appDataDir)) {
-            if (canonical == dir || canonical.startsWith("$dir/")) return true
+            if (plain == dir || plain.startsWith("$dir/")) return true
         }
         return false
+    }
+
+    private val PROC_ROOT = Regex("^/proc/(?:self|thread-self|[0-9]+)(?:/task/[0-9]+)?/root(?=/|$)")
+    private val PROC_LINK = Regex("^/proc/(?:self|thread-self|[0-9]+)(?:/task/[0-9]+)?/(?:cwd|fd|map_files|exe)(?:/|$)")
+    private val MIRROR = Regex("^/data_mirror/(data_ce|data_de)/[^/]+/([^/]+)(?=/|$)")
+    private val EXPAND = Regex("^/mnt/expand/[^/]+/(user|user_de)/([^/]+)(?=/|$)")
+
+    /** `/proc/<pid>/{cwd,fd,map_files,exe}` and below (after any `…/root` prefix). */
+    fun isProcLink(canonical: String): Boolean {
+        var p = canonical
+        while (true) {
+            val m = PROC_ROOT.find(p) ?: break
+            p = p.substring(m.range.last + 1).ifEmpty { "/" }
+        }
+        return PROC_LINK.containsMatchIn(p)
+    }
+
+    /**
+     * [canonical] with the known alias spellings of the user data dirs folded
+     * back to `/data/user[_de]/<n>/…` (a first line of defence only; the
+     * provider also compares device + inode, see `OwnDataGuard`):
+     *
+     * - `/proc/<pid|self|thread-self>[/task/<tid>]/root/…` → `/…` (repeated);
+     * - `/data_mirror/data_ce/<volume>/<n>/…` → `/data/user/<n>/…`;
+     * - `/data_mirror/data_de/<volume>/<n>/…` → `/data/user_de/<n>/…`;
+     * - `/mnt/expand/<uuid>/user[_de]/<n>/…` → `/data/user[_de]/<n>/…`.
+     */
+    fun withoutAliases(canonical: String): String {
+        var p = canonical
+        while (true) {
+            val m = PROC_ROOT.find(p) ?: break
+            p = p.substring(m.range.last + 1).ifEmpty { "/" }
+        }
+        MIRROR.find(p)?.let { m ->
+            val user = if (m.groupValues[1] == "data_ce") "user" else "user_de"
+            return "/data/$user/${m.groupValues[2]}" + p.substring(m.range.last + 1)
+        }
+        EXPAND.find(p)?.let { m ->
+            return "/data/${m.groupValues[1]}/${m.groupValues[2]}" + p.substring(m.range.last + 1)
+        }
+        return p
     }
 }
 

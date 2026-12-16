@@ -20,6 +20,9 @@ class EntryView(private val bytes: ByteArray, val name: String) {
     val mtimeNs: Long? get() = if (bytes.size >= 48) b.getLong(40).takeIf { it != Long.MIN_VALUE } else null
     val atimeNs: Long? get() = if (bytes.size >= 56) b.getLong(48).takeIf { it != Long.MIN_VALUE } else null
     val btimeNs: Long? get() = if (bytes.size >= 64) b.getLong(56).takeIf { it != Long.MIN_VALUE } else null
+    /** The file's identity (device, inode); both 0 when the backend has none. */
+    val keyA: Long get() = if (bytes.size >= 72) b.getLong(64) else 0
+    val keyB: Long get() = if (bytes.size >= 80) b.getLong(72) else 0
     val mimeId: Int get() = if (bytes.size >= 84) b.getInt(80) else 0
     val extOff: Int get() = if (bytes.size >= 88) b.getInt(84) else 0
 

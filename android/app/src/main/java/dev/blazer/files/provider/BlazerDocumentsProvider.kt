@@ -13,6 +13,8 @@ import android.webkit.MimeTypeMap
 import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.OpenRules
+import dev.blazer.files.logic.OwnDataGuard
+import dev.blazer.files.logic.PathRules
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceStore
@@ -363,9 +365,13 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             DocIds.Kind.LOCAL -> openLocal(doc, documentId, open)
             DocIds.Kind.SYNTHETIC -> {
                 if (doc.pkg == null) throw FileNotFoundException("not a file: $documentId")
+                requireNotOwnData(doc)
                 openCore(doc, rootLocation(doc), open)
             }
-            DocIds.Kind.SYSTEM_ROOT -> openCore(doc, rootLocation(doc), open)
+            DocIds.Kind.SYSTEM_ROOT -> {
+                requireNotOwnData(doc)
+                openCore(doc, rootLocation(doc), open)
+            }
             DocIds.Kind.NETWORK -> openCore(doc, netLocation(doc, write = open.write), open)
         }
     }
@@ -547,10 +553,14 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             // even though its children (packages) are.
             DocIds.Kind.SYNTHETIC -> {
                 requireFolder(parent)
+                requireNotOwnData(parent)
                 createThrough(parent, displayName, directory) { rootLocation(it) }
             }
             DocIds.Kind.LOCAL -> createLocal(parent, displayName, directory)
-            DocIds.Kind.SYSTEM_ROOT -> createThrough(parent, displayName, directory) { rootLocation(it) }
+            DocIds.Kind.SYSTEM_ROOT -> {
+                requireNotOwnData(parent)
+                createThrough(parent, displayName, directory) { rootLocation(it) }
+            }
         }
     }
 
@@ -629,7 +639,10 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         when (kindOf(doc)) {
             DocIds.Kind.NETWORK -> deleteThrough(doc, netLocation(doc, write = true))
             DocIds.Kind.LOCAL -> deleteLocal(doc)
-            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> deleteThrough(doc, rootLocation(doc))
+            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> {
+                requireNotOwnData(doc)
+                deleteThrough(doc, rootLocation(doc))
+            }
         }
     }
 
@@ -693,8 +706,11 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             // in the same place: `withName` keeps the `net<id>` root).
             DocIds.Kind.NETWORK -> moveThrough(source, target) { netLocation(it, write = true) }
             DocIds.Kind.LOCAL -> moveLocal(source, target)
-            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC ->
+            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> {
+                requireNotOwnData(source)
+                requireNotOwnData(target)
                 moveThrough(source, target) { rootLocation(it) }
+            }
         }
     }
 
@@ -738,8 +754,11 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             // cross-root move was refused above.
             DocIds.Kind.NETWORK -> moveThrough(source, target) { netLocation(it, write = true) }
             DocIds.Kind.LOCAL -> moveLocal(source, target)
-            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC ->
+            DocIds.Kind.SYSTEM_ROOT, DocIds.Kind.SYNTHETIC -> {
+                requireNotOwnData(source)
+                requireNotOwnData(target)
                 moveThrough(source, target) { rootLocation(it) }
+            }
         }
     }
 
@@ -899,6 +918,70 @@ class BlazerDocumentsProvider : DocumentsProvider() {
     }
 
     // ------------------------------------------------------------------ paths
+
+    /**
+     * Refuses a uid-0 document (`root:`, `termux:`, `tmp:`, `apps:`) that is,
+     * or is inside, one of the app's own data dirs — whoever asks: Open,
+     * Share, a picker result or a direct `content://` call.  First the path
+     * text with every known alias folded ([PathRules.isPrivateAppPath]), then
+     * the identity of every ancestor through the daemon ([OwnDataGuard]),
+     * which also catches bind mounts no spelling list covers.  Listing is not
+     * guarded; reading, writing, creating, renaming, moving and deleting are.
+     */
+    private fun requireNotOwnData(doc: DocIds.Doc) {
+        val app = context ?: throw FileNotFoundException("the provider was not initialised")
+        val path = absPathBytes(doc)
+        val text = String(path, Charsets.UTF_8)
+        val dirs = ownDataDirs(app)
+        if (dirs.any { PathRules.isPrivateAppPath(text, it) }) {
+            throw FileNotFoundException("not a document: ${DocIds.encode(doc)}")
+        }
+        val own = ownDataKeys(app)
+        val verdict = OwnDataGuard.check(path, own) { prefix ->
+            val record = ProviderIo.stat(PathBytes.rootLocationOf(PathBytes.of(prefix))).value
+                ?: return@check null
+            val e = record.entry
+            if (e.keyA == 0L && e.keyB == 0L) null else OwnDataGuard.Key(e.keyA, e.keyB)
+        }
+        if (verdict != OwnDataGuard.Verdict.OUTSIDE) {
+            throw FileNotFoundException("not a document: ${DocIds.encode(doc)}")
+        }
+    }
+
+    /** Credential- and device-protected data dirs of this app. */
+    private fun ownDataDirs(app: android.content.Context): List<String> {
+        val out = ArrayList<String>(2)
+        app.applicationInfo.dataDir?.let { out.add(it) }
+        runCatching { app.createDeviceProtectedStorageContext().dataDir?.absolutePath }
+            .getOrNull()?.let { out.add(it) }
+        app.applicationInfo.deviceProtectedDataDir?.let { out.add(it) }
+        return out.distinct()
+    }
+
+    /**
+     * The (device, inode) keys of [ownDataDirs], stat-ed by the app itself
+     * (following the `/data/user/0` link).  Kept once found: a data dir's
+     * identity does not change while the process lives.
+     */
+    private fun ownDataKeys(app: android.content.Context): Set<OwnDataGuard.Key> {
+        ownKeys?.let { return it }
+        val keys = HashSet<OwnDataGuard.Key>()
+        for (dir in ownDataDirs(app)) {
+            // Every dir must be known, or the guard would pass the one it lacks.
+            val st = try {
+                android.system.Os.stat(dir)
+            } catch (e: android.system.ErrnoException) {
+                throw FileNotFoundException("the app's data dirs cannot be checked")
+            }
+            keys.addAll(OwnDataGuard.ownKeys(st.st_dev, st.st_ino))
+        }
+        if (keys.isEmpty()) throw FileNotFoundException("the app's data dirs cannot be checked")
+        ownKeys = keys
+        return keys
+    }
+
+    @Volatile
+    private var ownKeys: Set<OwnDataGuard.Key>? = null
 
     /** Decode a docId and refuse anything outside the published roots. */
     private fun published(documentId: String): DocIds.Doc {

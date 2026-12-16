@@ -24,7 +24,7 @@ that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
 
-## Round 3 (2026-12-16 late evening, Claude Code + Opus agents) — INSTALLED, on `main`, NOT pushed
+## Round 3 (2026-12-16 late evening, Claude Code + Opus agents) — INSTALLED, on `main`, pushed (f83afcd)
 
 Owner go 2026-12-16 ("go ahead"): phone checks, small defects batch, small browser additions.
 - **Installed build:** `6c21ef9`, vc 3700, md5 `3d6dcd3f…`, 22,829,137 B, installed 20:30:26 as `/data` update.

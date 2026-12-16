@@ -333,3 +333,37 @@ fn prune_through_the_bridge() {
     let rel = "j.jsonl";
     assert!(blazer_sort_prune(rel.as_ptr(), rel.len()) < 0);
 }
+
+/// A Delete rule with two sources through the bridge: preview, run exactly,
+/// undo.  The trash given here serves both sources; with none given (the
+/// app) each source's own volume trash is used (`fs_sort::trash_roots_for`,
+/// tested with two stand-in volumes in fs-sort; a different volume only on a
+/// phone with an SD card).
+#[test]
+fn a_two_source_delete_preview_runs_and_undoes() {
+    let root = test_root("sorter_abi_two_sources");
+    let (a, b) = (root.join("a/logs"), root.join("b/logs"));
+    for d in [&a, &b] {
+        fs::create_dir_all(d).unwrap();
+        fs::write(d.join("x.log"), b"xx").unwrap();
+    }
+    let trash = root.join("trash").to_string_lossy().into_owned();
+    let j = root.join("journal.jsonl").to_string_lossy().into_owned();
+    let ctx = blazer_ctx_new(2);
+    let one = format!(r#"{{"path":"{}","recursive":true,"max_depth":32}}"#, a.display());
+    let two = format!(r#"{}, {{"path":"{}","recursive":true,"max_depth":32}}"#, one, b.display());
+    let rule = rule_json(&a, &a, "Delete", r#"{"Set":["log"]}"#, "").replace(&one, &two);
+    assert!(rule.contains(&b.display().to_string()));
+    let p = blob_json(blazer_sort_preview(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), trash.as_ptr(), trash.len()));
+    assert_eq!(p["proceed"], 2, "{p}");
+    let r = blob_json(blazer_sort_run_preview(ctx, p["plan_id"].as_u64().unwrap(), rule.as_ptr(), rule.len(), j.as_ptr(), j.len()));
+    assert_eq!(wait_done(ctx, r["job"].as_u64().unwrap()), STATE_DONE);
+    assert!(!a.join("x.log").exists() && !b.join("x.log").exists());
+    let run_id = blob_json(blazer_sort_history(j.as_ptr(), j.len()))[0]["run_id"].as_u64().unwrap();
+    let tj = blob_json(blazer_sort_trash(j.as_ptr(), j.len(), 0));
+    assert_eq!((tj["files"].as_u64(), tj["roots"].as_u64()), (Some(2), Some(1)), "{tj}");
+    let u = blob_json(blazer_sort_undo(ctx, j.as_ptr(), j.len(), run_id));
+    assert_eq!(u["restored"], 2, "{u}");
+    assert!(a.join("x.log").exists() && b.join("x.log").exists());
+    blazer_ctx_free(ctx);
+}

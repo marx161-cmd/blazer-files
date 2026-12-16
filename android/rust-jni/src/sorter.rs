@@ -37,24 +37,40 @@ pub fn validate(rule: &SortRule) -> Vec<String> {
 }
 
 /// A Delete rule never removes anything: its files move into a trash root,
-/// `<run id>/` below it.  With no root given the root is the source's own
-/// volume (`<volume>/.blazer-trash`, `fs_sort::volume_trash`), so the move is
-/// a plain rename; the root gets a `.nomedia` file.
-fn trash_for(rule: &SortRule, trash: Option<&Path>) -> Result<Option<PathBuf>, FsError> {
+/// `<run id>/` below it — one root per source, index-aligned with
+/// `rule.sources`.  With no root given each source's root is its own volume's
+/// (`<volume>/.blazer-trash`, `fs_sort::volume_trash`), so every move is a
+/// plain rename, also for a rule with sources on internal storage and an SD
+/// card; each root gets a `.nomedia` file.  A root given (tests) serves all.
+fn trash_for(rule: &SortRule, trash: Option<&Path>) -> Result<Option<Vec<PathBuf>>, FsError> {
     if !matches!(rule.action, fs_sort::Action::Delete) {
         return Ok(None);
     }
-    let root = match trash {
-        Some(t) if t.is_absolute() => t.to_path_buf(),
+    let roots = match trash {
+        Some(t) if t.is_absolute() => {
+            fs_sort::prepare_trash(t)?;
+            vec![t.to_path_buf(); rule.sources.len().max(1)]
+        }
         Some(_) => return Err(FsError::invalid_name("the trash folder must be absolute")),
-        None => rule
-            .sources
-            .first()
-            .and_then(|s| fs_sort::volume_trash(&s.path))
-            .ok_or_else(|| FsError::with_message(FsErrorKind::NotSupported, "no trash folder for this source's volume"))?,
+        None => fs_sort::trash_roots_for(rule, &|p: &str| fs_sort::volume_trash(p))?,
     };
-    fs_sort::prepare_trash(&root)?;
-    Ok(Some(root))
+    Ok(Some(roots))
+}
+
+/// Each root's run folder (`<root>/<name>`), per source.
+fn run_dirs(roots: &[PathBuf], name: &str) -> Vec<String> {
+    roots.iter().map(|r| r.join(name).to_string_lossy().into_owned()).collect()
+}
+
+/// The distinct roots of a per-source list.
+fn distinct(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for r in roots {
+        if !out.contains(r) {
+            out.push(r.clone());
+        }
+    }
+    out
 }
 
 /// The trash of every volume the journal's Delete runs used (including an
@@ -72,9 +88,9 @@ pub fn trash_json(journal: &Path, action: i32) -> Result<Value, FsError> {
     Ok(json!({ "files": files, "bytes": bytes, "removed": removed, "roots": roots.len() }))
 }
 
-/// List and plan.  `trash_run` is the run's own trash folder for a Delete
-/// rule (`trash/<run id>`), None otherwise.
-fn listing_and_plan(ctx: &Ctx, rule: &SortRule, trash_run: Option<&Path>) -> Result<fs_sort::Plan, FsError> {
+/// List and plan.  `trash_run` is the run's own trash folder of each source
+/// for a Delete rule (`<root>/<run id>`), None otherwise.
+fn listing_and_plan(ctx: &Ctx, rule: &SortRule, trash_run: Option<&[String]>) -> Result<fs_sort::Plan, FsError> {
     listing_and_plan_for(ctx, rule, trash_run, None)
 }
 
@@ -84,7 +100,7 @@ fn listing_and_plan(ctx: &Ctx, rule: &SortRule, trash_run: Option<&Path>) -> Res
 fn listing_and_plan_for(
     ctx: &Ctx,
     rule: &SortRule,
-    trash_run: Option<&Path>,
+    trash_run: Option<&[String]>,
     journal: Option<&Path>,
 ) -> Result<fs_sort::Plan, FsError> {
     let backend = ctx.registry.require(&RootSpec::Local)?;
@@ -96,7 +112,7 @@ fn listing_and_plan_for(
         listing = fs_sort::drop_undone(listing, &fs_sort::undone_files(j));
     }
     match trash_run {
-        Some(t) => fs_sort::plan_to_trash(rule, &listing, &DiskDestView, now, &t.to_string_lossy()),
+        Some(t) => fs_sort::plan_to_trashes(rule, &listing, &DiskDestView, now, t),
         None => fs_sort::plan(rule, &listing, &DiskDestView, now),
     }
     .map_err(|e| FsError::with_message(FsErrorKind::InvalidName, e.0))
@@ -111,7 +127,7 @@ pub fn plan_json(ctx: &Ctx, rule: &SortRule, trash: Option<&Path>) -> Result<Val
     if !errors.is_empty() {
         return Ok(json!({ "errors": errors }));
     }
-    let trash_run = trash_for(rule, trash)?.map(|t| t.join("next"));
+    let trash_run = trash_for(rule, trash)?.map(|t| run_dirs(&t, "next"));
     let p = listing_and_plan(ctx, rule, trash_run.as_deref())?;
     Ok(plan_value(rule, &p, PLAN_ITEMS_SHOWN))
 }
@@ -130,7 +146,7 @@ pub fn run(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> 
         std::fs::create_dir_all(dir).map_err(|e| FsError::from_io(&e, None))?;
     }
     let run_id = fs_sort::allocate_run_id(journal);
-    let trash_run = trash.map(|t| t.join(run_id.to_string()));
+    let trash_run = trash.map(|t| run_dirs(&t, &run_id.to_string()));
     let p = listing_and_plan_for(ctx, rule, trash_run.as_deref(), Some(journal))?;
     let acts = p
         .items
@@ -156,8 +172,9 @@ const STALE_NAMED: usize = 50;
 struct Preview {
     rule: SortRule,
     plan: fs_sort::Plan,
-    /// Delete rules: the trash root; the plan points at `<root>/next`.
-    trash_root: Option<PathBuf>,
+    /// Delete rules: the trash root of each source; the plan points at
+    /// `<root>/next`.
+    trash_roots: Option<Vec<PathBuf>>,
     made: Instant,
 }
 
@@ -224,8 +241,8 @@ pub fn preview_json(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&P
     if !errors.is_empty() {
         return Ok(json!({ "errors": errors }));
     }
-    let trash_root = trash_for(rule, trash)?;
-    let next = trash_root.as_ref().map(|t| t.join("next"));
+    let trash_roots = trash_for(rule, trash)?;
+    let next = trash_roots.as_ref().map(|t| run_dirs(t, "next"));
     let p = listing_and_plan_for(ctx, rule, next.as_deref(), Some(journal))?;
     let mut v = plan_value(rule, &p, usize::MAX);
     let id = NEXT_PREVIEW.fetch_add(1, Ordering::SeqCst);
@@ -235,7 +252,7 @@ pub fn preview_json(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&P
         let Some(oldest) = map.iter().min_by_key(|(_, pv)| pv.made).map(|(k, _)| *k) else { break };
         map.remove(&oldest);
     }
-    map.insert(id, Preview { rule: rule.clone(), plan: p, trash_root, made: Instant::now() });
+    map.insert(id, Preview { rule: rule.clone(), plan: p, trash_roots, made: Instant::now() });
     v["plan_id"] = json!(id);
     Ok(v)
 }
@@ -263,13 +280,15 @@ pub fn run_preview(ctx: &Ctx, plan_id: u64, rule: &SortRule, journal: &Path) -> 
     }
     let mut p = pv.plan;
     let run_id = fs_sort::allocate_run_id(journal);
-    if let Some(root) = &pv.trash_root {
-        fs_sort::prepare_trash(root)?;
-        fs_sort::rebase_trash(
-            &mut p,
-            &root.join("next").to_string_lossy(),
-            &root.join(run_id.to_string()).to_string_lossy(),
-        );
+    if let Some(roots) = &pv.trash_roots {
+        for root in distinct(roots) {
+            fs_sort::prepare_trash(&root)?;
+            fs_sort::rebase_trash(
+                &mut p,
+                &root.join("next").to_string_lossy(),
+                &root.join(run_id.to_string()).to_string_lossy(),
+            );
+        }
     }
     let stale = fs_sort::drop_stale(&mut p);
     let acts = p.items.iter().filter(|i| !matches!(i.conflict, ConflictOutcome::Skip(_))).count();
@@ -317,7 +336,7 @@ pub fn watch_start(ctx: &Ctx, rule: SortRule, journal: &Path, trash: Option<&Pat
     if rule.triggers.on_arrival.is_none() {
         rule.triggers.on_arrival = Some(fs_sort::ArrivalCfg { quiet_ms: 2000, settle_checks: 2 });
     }
-    let w = fs_sort::watch_rule_opts(ctx.engine.clone(), rule, journal.to_path_buf(), trash)?;
+    let w = fs_sort::watch_rule_trashes(ctx.engine.clone(), rule, journal.to_path_buf(), trash)?;
     let id = NEXT_WATCH.fetch_add(1, Ordering::SeqCst);
     watchers().lock().unwrap_or_else(|e| e.into_inner()).insert(id, w);
     Ok(id)

@@ -776,20 +776,42 @@ pub fn plan_to_trash(
     now: SystemTime,
     trash: &str,
 ) -> Result<Plan, MatchError> {
-    let t = normalize_rule_path(trash);
-    if trash.trim().is_empty() || t == "/" || has_dotdot(trash) {
-        return Err(MatchError("the trash folder is not a usable path".into()));
+    let all = vec![trash.to_string(); rule.sources.len().max(1)];
+    plan_to_trashes(rule, listing, dest_view, now, &all)
+}
+
+/// [`plan_to_trash`] with one trash run folder per source (`trashes[i]` for
+/// `rule.sources[i]`): a Delete is a rename into the trash on the file's own
+/// volume, so a rule whose sources lie on different volumes (internal
+/// storage and an SD card) has one trash folder on each.
+pub fn plan_to_trashes(
+    rule: &SortRule,
+    listing: &[ListedFile],
+    dest_view: &dyn DestView,
+    now: SystemTime,
+    trashes: &[String],
+) -> Result<Plan, MatchError> {
+    if trashes.len() != rule.sources.len().max(1) {
+        return Err(MatchError("one trash folder per source is required".into()));
     }
-    // A source inside the trash is never sorted.  A trash inside a source is
-    // fine only under a `.blazer-trash` folder, which listings skip.
-    let in_trash_dir = t.split('/').any(|c| c == TRASH_DIR);
-    if rule.sources.iter().any(|s| {
-        let src = normalize_rule_path(&s.path);
-        is_under(&src, &t) || (is_under(&t, &src) && !in_trash_dir)
-    }) {
-        return Err(MatchError("the trash folder overlaps a source".into()));
+    let mut clean: Vec<String> = Vec::with_capacity(trashes.len());
+    for trash in trashes {
+        let t = normalize_rule_path(trash);
+        if trash.trim().is_empty() || t == "/" || has_dotdot(trash) {
+            return Err(MatchError("the trash folder is not a usable path".into()));
+        }
+        // A source inside a trash is never sorted.  A trash inside a source
+        // is fine only under a `.blazer-trash` folder, which listings skip.
+        let in_trash_dir = t.split('/').any(|c| c == TRASH_DIR);
+        if rule.sources.iter().any(|s| {
+            let src = normalize_rule_path(&s.path);
+            is_under(&src, &t) || (is_under(&t, &src) && !in_trash_dir)
+        }) {
+            return Err(MatchError("the trash folder overlaps a source".into()));
+        }
+        clean.push(trash.trim_end_matches('/').to_string());
     }
-    plan_inner(rule, listing, dest_view, now, Some(trash.trim_end_matches('/')))
+    plan_inner(rule, listing, dest_view, now, Some(&clean))
 }
 
 /// The hidden trash folder at the top of each volume.
@@ -847,6 +869,39 @@ pub fn prepare_trash(root: &Path) -> Result<(), FsError> {
     Ok(())
 }
 
+/// The trash root of every source of a Delete rule, index-aligned with
+/// `rule.sources`: `resolve` maps a source to its volume's trash root
+/// ([`volume_trash`] in the app); each root is prepared ([`prepare_trash`]).
+/// Two spellings of one folder (`/sdcard/.blazer-trash` and
+/// `/storage/emulated/0/.blazer-trash`) become one root (the first spelling),
+/// so usage is never counted twice.  An error when a source has no trash.
+pub fn trash_roots_for(
+    rule: &SortRule,
+    resolve: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<Vec<PathBuf>, FsError> {
+    use std::os::unix::fs::MetadataExt;
+    let mut seen: Vec<((u64, u64), PathBuf)> = Vec::new();
+    let mut out = Vec::with_capacity(rule.sources.len());
+    for src in &rule.sources {
+        let root = resolve(&src.path).ok_or_else(|| {
+            FsError::with_message(
+                fs_types::FsErrorKind::NotSupported,
+                format!("no trash folder for the volume of {}", src.path),
+            )
+        })?;
+        prepare_trash(&root)?;
+        let id = std::fs::metadata(&root).map(|m| (m.dev(), m.ino())).map_err(|e| FsError::from_io(&e, None))?;
+        match seen.iter().find(|(k, _)| *k == id) {
+            Some((_, first)) => out.push(first.clone()),
+            None => {
+                seen.push((id, root.clone()));
+                out.push(root);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Every trash root a journal's trash runs used (the parent of each run's
 /// `trash/<run id>` destination), including an old in-app trash, so usage,
 /// Empty trash and expiry reach every volume and older runs stay undoable.
@@ -881,6 +936,23 @@ pub fn trash_roots_from_journal(journal: &Path) -> Vec<PathBuf> {
             }
         }
     }
+    // One folder under two spellings (`/sdcard/…`, `/storage/emulated/0/…`)
+    // is one root, so usage is not counted twice.  A root that cannot be
+    // looked up now (volume unmounted) stays by its spelling.
+    use std::os::unix::fs::MetadataExt;
+    let mut ids: Vec<(u64, u64)> = Vec::new();
+    roots.retain(|r| match std::fs::metadata(r) {
+        Ok(m) => {
+            let id = (m.dev(), m.ino());
+            if ids.contains(&id) {
+                false
+            } else {
+                ids.push(id);
+                true
+            }
+        }
+        Err(_) => true,
+    });
     roots
 }
 
@@ -938,7 +1010,7 @@ fn plan_inner(
     listing: &[ListedFile],
     dest_view: &dyn DestView,
     now: SystemTime,
-    trash: Option<&str>,
+    trash: Option<&[String]>,
 ) -> Result<Plan, MatchError> {
     // W5: an invalid rule must not reach a plan (and therefore not run).
     let errors = validate(rule);
@@ -964,9 +1036,15 @@ fn plan_inner(
         out.dest_roots.push(d.root.clone());
     }
     let trash = if dest.is_none() { trash } else { None };
-    if let Some(t) = trash {
-        out.dest_roots.push(t.to_string());
-        out.trash = Some(t.to_string());
+    if let Some(ts) = trash {
+        // Every source's trash run folder is a destination root, so the
+        // journal names them all (undo, usage, Empty trash, expiry, prune).
+        for t in ts {
+            if !out.dest_roots.contains(t) {
+                out.dest_roots.push(t.clone());
+            }
+        }
+        out.trash = ts.first().cloned();
     }
     let mut created: HashSet<String> = HashSet::new();
     for f in sorted {
@@ -990,9 +1068,11 @@ fn plan_inner(
                 continue;
             }
         }
-        if let (None, Some(t)) = (dest, trash) {
-            // Delete into the trash: a move under trash/<source name>/<rel>,
-            // never over anything already there.
+        if let (None, Some(ts)) = (dest, trash) {
+            // Delete into the trash of the file's own source (its volume): a
+            // move under trash/<source name>/<rel>, never over anything there.
+            let si = source_index_of(rule, &f.path);
+            let t = ts.get(si).or(ts.first()).map(String::as_str).unwrap_or_default();
             let src_root = source_root_of(rule, &f.path);
             let src_name = src_root.trim_end_matches('/').rsplit('/').next().unwrap_or("source");
             let mut wanted = PathBuf::from(t);
@@ -1088,12 +1168,19 @@ fn plan_inner(
 
 /// The source root a listed file came from (the longest matching one).
 fn source_root_of(rule: &SortRule, path: &str) -> String {
+    rule.sources.get(source_index_of(rule, path)).map(|s| s.path.clone()).unwrap_or_default()
+}
+
+/// The index of the source a listed file came from (the longest matching
+/// one; the first when none matches).
+fn source_index_of(rule: &SortRule, path: &str) -> usize {
     rule.sources
         .iter()
-        .filter(|s| path.starts_with(&format!("{}/", s.path.trim_end_matches('/'))))
-        .max_by_key(|s| s.path.len())
-        .map(|s| s.path.clone())
-        .unwrap_or_else(|| rule.sources.first().map(|s| s.path.clone()).unwrap_or_default())
+        .enumerate()
+        .filter(|(_, s)| path.starts_with(&format!("{}/", s.path.trim_end_matches('/'))))
+        .max_by_key(|(_, s)| s.path.len())
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -2549,6 +2636,24 @@ pub fn watch_rule_opts(
     journal: PathBuf,
     trash: Option<PathBuf>,
 ) -> Result<RuleWatcher, FsError> {
+    let trashes = trash.map(|t| vec![t; rule.sources.len().max(1)]);
+    watch_rule_trashes(engine, rule, journal, trashes)
+}
+
+/// [`watch_rule_opts`] with one trash root per source (`trashes[i]` for
+/// `rule.sources[i]`, see [`trash_roots_for`]): each arrived file of a Delete
+/// rule goes to `<its source's trash>/<run id>/…`.
+pub fn watch_rule_trashes(
+    engine: JobEngine,
+    rule: SortRule,
+    journal: PathBuf,
+    trashes: Option<Vec<PathBuf>>,
+) -> Result<RuleWatcher, FsError> {
+    if let Some(ts) = &trashes {
+        if ts.len() != rule.sources.len().max(1) {
+            return Err(FsError::invalid_name("one trash folder per source is required"));
+        }
+    }
     let backend = fs_local::LocalBackend::new();
     let (tx, rx) = std::sync::mpsc::channel::<WatchMsg>();
     let mut guards: Vec<Box<dyn fs_backend::WatchGuard>> = Vec::new();
@@ -2630,13 +2735,13 @@ pub fn watch_rule_opts(
                 // two rules (or a manual run) sharing a journal never
                 // reuse an id and undo never crosses rules.
                 let run_id = allocate_run_id(&journal);
-                let planned = match (&rule.action, &trash) {
-                    (Action::Delete, Some(t)) => plan_to_trash(
+                let planned = match (&rule.action, &trashes) {
+                    (Action::Delete, Some(ts)) => plan_to_trashes(
                         &rule,
                         &listing,
                         &DiskDestView,
                         now,
-                        &t.join(run_id.to_string()).to_string_lossy(),
+                        &ts.iter().map(|t| t.join(run_id.to_string()).to_string_lossy().into_owned()).collect::<Vec<_>>(),
                     ),
                     _ => plan(&rule, &listing, &DiskDestView, now),
                 };

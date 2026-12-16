@@ -146,3 +146,131 @@ fn stopping_a_watcher_during_a_slow_start_up_walk_returns_promptly() {
     eprintln!("walk {walk:?}, stop {seeded:?}, stop without a walk {plain:?}");
     assert!(seeded < plain + walk / 4, "stop took {seeded:?} (without a walk {plain:?}), a whole walk {walk:?}");
 }
+
+fn wait(engine: &fs_jobs::JobEngine, id: u64) -> u8 {
+    use fs_types::wire::{STATE_CANCELLED, STATE_DONE, STATE_FAILED};
+    let t = std::time::Instant::now();
+    while t.elapsed() < std::time::Duration::from_secs(30) {
+        if let Some(st) = engine.state(id) {
+            if matches!(st, STATE_DONE | STATE_FAILED | STATE_CANCELLED) {
+                return st;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("job hung");
+}
+
+fn listing(r: &SortRule) -> Vec<ListedFile> {
+    let token = fs_backend::CancelToken::new();
+    list_rule_files(&fs_local::LocalBackend::new(), r, SystemTime::now(), &fs_backend::OpCtx::new(&token)).unwrap()
+}
+
+/// A Delete rule with sources on two volumes (two temp folders standing in
+/// for internal storage and an SD card): each file goes to ITS volume's
+/// trash; the journal names both, so usage, undo, Empty trash and prune
+/// reach both.  Only a phone with an SD card proves the rename stays on the
+/// card (different st_dev); here both are on one file system.
+#[test]
+fn a_multi_source_delete_rule_trashes_on_each_sources_own_volume() {
+    use std::sync::Arc;
+    let t = tempfile::tempdir().unwrap();
+    let (va, vb) = (t.path().join("volA"), t.path().join("volB"));
+    for (v, f) in [(&va, "a.log"), (&vb, "b.log")] {
+        std::fs::create_dir_all(v.join("logs/sub")).unwrap();
+        std::fs::write(v.join("logs").join(f), f).unwrap();
+        std::fs::write(v.join("logs/sub").join(f), f).unwrap();
+    }
+    let r = rule_with_sources(&[(&s(&va.join("logs")), true), (&s(&vb.join("logs")), true)]);
+    let (va2, vb2) = (va.clone(), vb.clone());
+    let resolve = move |p: &str| -> Option<std::path::PathBuf> {
+        if Path::new(p).starts_with(&va2) {
+            Some(va2.join(TRASH_DIR))
+        } else if Path::new(p).starts_with(&vb2) {
+            Some(vb2.join(TRASH_DIR))
+        } else {
+            None
+        }
+    };
+    let roots = trash_roots_for(&r, &resolve).unwrap();
+    assert_eq!(roots, vec![va.join(TRASH_DIR), vb.join(TRASH_DIR)]);
+    assert!(va.join(TRASH_DIR).join(".nomedia").exists() && vb.join(TRASH_DIR).join(".nomedia").exists());
+    // a source with no volume trash is an error, never a fallback
+    let r_bad = rule_with_sources(&[(&s(&va.join("logs")), true), ("/elsewhere", true)]);
+    assert!(trash_roots_for(&r_bad, &resolve).is_err());
+
+    let journal = t.path().join("app/journal.jsonl");
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    let run_id = allocate_run_id(&journal);
+    let runs: Vec<String> = roots.iter().map(|r| s(&r.join(run_id.to_string()))).collect();
+    let p = plan_to_trashes(&r, &listing(&r), &DiskDestView, SystemTime::now(), &runs).unwrap();
+    assert_eq!(p.items.len(), 4);
+    for it in &p.items {
+        let vol = if it.src.starts_with(&s(&va)) { &va } else { &vb };
+        assert!(it.dst.starts_with(&s(&vol.join(TRASH_DIR))), "{} -> {}", it.src, it.dst);
+    }
+    assert!(p.dest_roots.contains(&runs[0]) && p.dest_roots.contains(&runs[1]));
+    // the wrong number of trash folders is refused
+    assert!(plan_to_trashes(&r, &[], &DiskDestView, SystemTime::now(), &runs[..1]).is_err());
+
+    let engine = fs_jobs::JobEngine::new(Arc::new(local_registry()), 1);
+    let job = execute(&engine, &r, &p, &journal, run_id).unwrap();
+    assert_eq!(wait(&engine, job), fs_types::wire::STATE_DONE);
+    assert!(va.join(TRASH_DIR).join(run_id.to_string()).join("logs/sub/a.log").exists());
+    assert!(vb.join(TRASH_DIR).join(run_id.to_string()).join("logs/sub/b.log").exists());
+    assert!(!va.join("logs/a.log").exists() && !vb.join("logs/b.log").exists());
+
+    let found = trash_roots_from_journal(&journal);
+    assert_eq!(found, roots);
+    assert_eq!(trash_usage(&found), (4, 20));
+
+    // undo restores both volumes and removes both run folders
+    let token = fs_backend::CancelToken::new();
+    let rep = undo(&journal, &fs_local::LocalBackend::new(), &fs_backend::OpCtx::new(&token), run_id).unwrap();
+    assert_eq!(rep.restored, 4);
+    assert!(va.join("logs/sub/a.log").exists() && vb.join("logs/sub/b.log").exists());
+    assert!(!va.join(TRASH_DIR).join(run_id.to_string()).exists());
+    assert!(!vb.join(TRASH_DIR).join(run_id.to_string()).exists());
+
+    // a second run: prune keeps it while either trash folder exists; Empty
+    // trash removes both
+    let run2 = allocate_run_id(&journal);
+    let runs2: Vec<String> = roots.iter().map(|r| s(&r.join(run2.to_string()))).collect();
+    let p2 = plan_to_trashes(&r, &listing(&r), &DiskDestView, SystemTime::now(), &runs2).unwrap();
+    let job = execute(&engine, &r, &p2, &journal, run2).unwrap();
+    assert_eq!(wait(&engine, job), fs_types::wire::STATE_DONE);
+    std::fs::remove_dir_all(&runs2[0]).unwrap();
+    let later = SystemTime::now() + std::time::Duration::from_secs(200 * 86400);
+    prune_journal(&journal, later, JOURNAL_MAX_AGE).unwrap();
+    assert!(journal_runs(&journal).unwrap().iter().any(|x| x.run_id == run2), "run with trash left on volume B was pruned");
+    assert_eq!(expire_trash(&trash_roots_from_journal(&journal), SystemTime::now(), None), 1);
+    assert_eq!(trash_usage(&roots), (0, 0));
+}
+
+/// One trash folder under two spellings counts once.
+#[test]
+fn two_spellings_of_one_trash_root_are_one_root() {
+    let t = tempfile::tempdir().unwrap();
+    let vol = t.path().join("vol");
+    std::fs::create_dir_all(vol.join("a")).unwrap();
+    std::fs::create_dir_all(vol.join("b")).unwrap();
+    let alias = t.path().join("alias");
+    std::os::unix::fs::symlink(&vol, &alias).unwrap();
+    let r = rule_with_sources(&[(&s(&vol.join("a")), false), (&s(&alias.join("b")), false)]);
+    let (v2, a2) = (vol.clone(), alias.clone());
+    let resolve = move |p: &str| -> Option<std::path::PathBuf> {
+        Some(if p.starts_with(&s(&a2)) { a2.join(TRASH_DIR) } else { v2.join(TRASH_DIR) })
+    };
+    let roots = trash_roots_for(&r, &resolve).unwrap();
+    assert_eq!(roots, vec![vol.join(TRASH_DIR), vol.join(TRASH_DIR)]);
+    // a journal naming both spellings yields one root
+    let journal = t.path().join("j.jsonl");
+    let lines = [
+        start_line(5, &[s(&vol.join(TRASH_DIR).join("5"))]),
+        serde_json::json!({"Done":{"run_id":5,"op":"trash","src":"/x","dst":"/y","outcome":"done","error":null,"size":null,"mtime_ns":null,"key":null}}).to_string(),
+        start_line(6, &[s(&alias.join(TRASH_DIR).join("6"))]),
+        serde_json::json!({"Done":{"run_id":6,"op":"trash","src":"/x","dst":"/y","outcome":"done","error":null,"size":null,"mtime_ns":null,"key":null}}).to_string(),
+    ];
+    std::fs::write(&journal, lines.join("\n") + "\n").unwrap();
+    assert_eq!(trash_roots_from_journal(&journal), vec![vol.join(TRASH_DIR)]);
+}

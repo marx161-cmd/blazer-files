@@ -394,6 +394,8 @@ struct Runner {
     /// The current top-level item has an exact target and its own conflict
     /// is not resolved yet: the inherited answers stay out of it.
     exact_top: bool,
+    /// Time spent on presence stats so far ([`PRESENCE_BUDGET`]).
+    presence_spent: std::cell::Cell<Duration>,
     /// Copy/move: per-item outcomes are recorded ([`ItemReport`]).
     recording: bool,
     /// The top-level source being transferred.
@@ -418,6 +420,7 @@ impl Runner {
             flags: JobFlags::default(),
             inherited,
             exact_top: false,
+            presence_spent: std::cell::Cell::new(Duration::ZERO),
             recording: false,
             cur_top: 0,
             pre_answer: false,
@@ -654,14 +657,56 @@ impl Runner {
         }
     }
 
-    /// Looks at what exists where after an item that failed or was
-    /// cancelled (a fresh token: the job's own may be cancelled).
+    /// Looks at what exists where after an item that failed.  Never after a
+    /// cancel or a timeout (the backend may be the reason: a stat would block
+    /// the cancel) — then both stay [`Presence::Unknown`], which every reader
+    /// treats as "not safe" (no overwrite, no source deletion).
     fn with_presence(&self, mut rec: ItemRecord, src: &dyn Backend, dst: &dyn Backend) -> ItemRecord {
-        rec.src_state = presence(src, &rec.src);
+        if !self.presence_allowed(&rec.outcome) {
+            return rec;
+        }
+        rec.src_state = self.presence(src, &rec.src);
         if let Some(d) = &rec.dst {
-            rec.dst_state = presence(dst, d);
+            rec.dst_state = self.presence(dst, d);
         }
         rec
+    }
+
+    fn presence_allowed(&self, outcome: &ItemOutcome) -> bool {
+        if self.handle.cancel.is_cancelled() {
+            return false;
+        }
+        match outcome {
+            ItemOutcome::Cancelled => false,
+            ItemOutcome::Failed { code, .. } => {
+                *code != FsErrorKind::Timeout.code() && *code != FsErrorKind::Interrupted.code()
+            }
+            _ => true,
+        }
+    }
+
+    /// A no-follow stat of `p` on the job's own token (a cancel interrupts
+    /// it), each at most [`PRESENCE_EACH`], all of them together at most
+    /// [`PRESENCE_BUDGET`] per job; past that: unknown.
+    fn presence(&self, b: &dyn Backend, p: &BPath) -> Presence {
+        let spent = self.presence_spent.get();
+        if spent >= PRESENCE_BUDGET || self.handle.cancel.is_cancelled() {
+            return Presence::Unknown;
+        }
+        let start = std::time::Instant::now();
+        let deadline = start + (PRESENCE_BUDGET - spent).min(PRESENCE_EACH);
+        let token = self.token();
+        let cx = OpCtx::with_deadline(&token, deadline);
+        let r = b.stat(p, false, &cx);
+        self.presence_spent.set(spent + start.elapsed());
+        if std::time::Instant::now() >= deadline || self.handle.cancel.is_cancelled() {
+            return Presence::Unknown;
+        }
+        match r {
+            Ok(_) => Presence::Present,
+            Err(e) if e.is_not_found() => Presence::Absent,
+            Err(_) => Presence::Unknown,
+        }
     }
 
     /// Top-level records always; a descendant only when it did not finish.
@@ -734,7 +779,9 @@ impl Runner {
             if f.depth == 0 {
                 let mut rec = self.item(&f.sp, Some(&f.dp), Some(true), outcome.clone(), f.resolution);
                 rec.children_walked = true;
-                rec.src_state = presence(src, &f.sp);
+                if self.presence_allowed(&outcome) {
+                    rec.src_state = self.presence(src, &f.sp);
+                }
                 rec.dst_state = Presence::Present;
                 self.note(0, rec);
                 top_set = true;
@@ -2939,16 +2986,10 @@ fn is_same_item(src: &dyn Backend, sp: &BPath, st: &Stat, dst: &dyn Backend, tp:
     (st.key.is_some() && st.key == t.key) || sp == tp
 }
 
-/// What a fresh, no-follow stat finds at `p`.
-fn presence(b: &dyn Backend, p: &BPath) -> Presence {
-    let token = fs_backend::CancelToken::new();
-    let cx = OpCtx::new(&token);
-    match b.stat(p, false, &cx) {
-        Ok(_) => Presence::Present,
-        Err(e) if e.is_not_found() => Presence::Absent,
-        Err(_) => Presence::Unknown,
-    }
-}
+/// The longest one presence stat may take ([`Runner::presence`]).
+const PRESENCE_EACH: Duration = Duration::from_millis(500);
+/// The most time one job spends on presence stats in all.
+const PRESENCE_BUDGET: Duration = Duration::from_secs(2);
 
 fn emit(sink: &Option<RunSink>, ev: RunEvent) -> Result<(), FsError> {
     match sink {

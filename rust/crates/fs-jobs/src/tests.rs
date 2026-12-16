@@ -173,6 +173,10 @@ struct TestBackend {
     fail_remove: std::sync::Mutex<Option<BPath>>,
     /// Stats carry no file key (like SFTP).
     no_keys: std::sync::atomic::AtomicBool,
+    /// `stat` of these paths takes this long; `true` = it watches the
+    /// cancel token / deadline (a polite network backend), `false` = it
+    /// hangs regardless (a stuck one).
+    slow_stat: std::sync::Mutex<Vec<(BPath, Duration, bool)>>,
     log: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -185,6 +189,7 @@ impl TestBackend {
             panic_on: std::sync::Mutex::new(None),
             fail_remove: std::sync::Mutex::new(None),
             no_keys: std::sync::atomic::AtomicBool::new(false),
+            slow_stat: std::sync::Mutex::new(Vec::new()),
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -202,6 +207,16 @@ impl Backend for TestBackend {
     fn stat(&self, p: &BPath, follow: bool, cx: &OpCtx<'_>) -> Result<Stat, FsError> {
         if self.panic_on.lock().unwrap().as_ref() == Some(p) {
             panic!("injected panic in backend stat");
+        }
+        let slow = self.slow_stat.lock().unwrap().iter().find(|s| &s.0 == p).cloned();
+        if let Some((_, d, polite)) = slow {
+            let start = Instant::now();
+            while start.elapsed() < d {
+                if polite {
+                    cx.check()?;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         let mut st = self.inner.stat(p, follow, cx)?;
         if self.no_keys.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1689,8 +1704,11 @@ mod outcomes {
         let r = engine.item_report(id).unwrap();
         assert_eq!(r.items[0].outcome, ItemOutcome::Cancelled);
         assert_eq!(r.items[0].dst, Some(bp(&dst.join("big.bin"))));
-        assert_eq!(r.items[0].dst_state, Presence::Absent, "the partial copy is removed");
-        assert_eq!(r.items[0].src_state, Presence::Present);
+        // A cancel never stats (the backend may be why): unknown, and the
+        // partial copy is removed.
+        assert_eq!(r.items[0].dst_state, Presence::Unknown);
+        assert_eq!(r.items[0].src_state, Presence::Unknown);
+        assert!(!dst.join("big.bin").exists(), "the partial copy is removed");
         assert_eq!(r.items[1].outcome, ItemOutcome::NotStarted);
         assert_eq!(r.items[1].dst, Some(bp(&dst.join("later.txt"))));
         assert!(names(&dst).is_empty());
@@ -1734,7 +1752,8 @@ mod outcomes {
         let a = r.descendants.iter().find(|d| d.src == bp(&src.join("a.bin"))).unwrap();
         assert_eq!(a.outcome, ItemOutcome::Cancelled);
         assert_eq!(a.dst, Some(bp(&dst.join("dir/a.bin"))));
-        assert_eq!(a.dst_state, Presence::Absent);
+        assert_eq!(a.dst_state, Presence::Unknown, "no stat after a cancel");
+        assert!(!dst.join("dir/a.bin").exists());
         assert_eq!(top.unfinished_descendants as usize, r.descendants.len());
         for d in &r.descendants {
             if d.src != bp(&src.join("a.bin")) {
@@ -2320,5 +2339,81 @@ mod keyless_duplicate {
         assert_eq!(wait_finished(&engine, id2), STATE_DONE, "{:?}", engine.job_error(id2));
         assert_eq!(std::fs::read(d.join("x.txt")).unwrap(), b"ORIGINAL");
         assert_eq!(std::fs::read(d.join("x (2).txt")).unwrap(), b"ORIGINAL");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review item 3: presence stats never hold up a cancel, and are bounded
+
+mod presence_bounds {
+    use super::*;
+    use crate::outcome::{ItemOutcome, Presence};
+
+    fn host_env(read_delay: Option<Duration>, fail_after: Option<usize>) -> (tempfile::TempDir, Arc<TestBackend>, JobEngine) {
+        let dir = tmp();
+        let backend = Arc::new(TestBackend::new(read_delay, fail_after));
+        let registry = Arc::new(Registry::new());
+        registry.register(RootSpec::Local, Arc::new(LocalBackend::new()));
+        registry.register(RootSpec::Host { tree: 1 }, Arc::clone(&backend) as Arc<dyn Backend>);
+        (dir, backend, JobEngine::new(registry, 1))
+    }
+
+    #[test]
+    fn a_cancel_is_not_held_up_by_a_stuck_backend() {
+        let (t, b, engine) = host_env(Some(Duration::from_millis(2)), None);
+        let src = t.path().join("dir");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("big.bin"), vec![3u8; 4 * 1024 * 1024]).unwrap();
+        std::fs::write(src.join("later"), b"l").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        let id = engine.submit(JobSpec::Copy {
+            sources: vec![faulty_source(&src)],
+            target_dir: loc(&dst),
+            preserve: fs_backend::Preserve::Basic,
+        });
+        assert!(wait_until(
+            || engine.snapshot(id).map(|s| s.bytes_done > 0).unwrap_or(false),
+            Duration::from_secs(10)
+        ));
+        // The backend hangs now (and ignores the token), as a dead network /
+        // root backend does.
+        for p in [src.clone(), src.join("big.bin"), src.join("later")] {
+            b.slow_stat.lock().unwrap().push((bp(&p), Duration::from_millis(1500), false));
+        }
+        let start = Instant::now();
+        engine.cancel(id);
+        assert_eq!(wait_finished(&engine, id), STATE_CANCELLED);
+        assert!(start.elapsed() < Duration::from_millis(1000), "cancel took {:?}", start.elapsed());
+        let r = engine.item_report(id).unwrap();
+        assert_eq!(r.items[0].outcome, ItemOutcome::Cancelled);
+        assert_eq!(r.items[0].src_state, Presence::Unknown);
+    }
+
+    #[test]
+    fn a_slow_presence_stat_is_cut_short_and_recorded_unknown() {
+        // Reads fail after 2 bytes: the item fails, then its presence is looked at.
+        let (t, b, engine) = host_env(None, Some(2));
+        let f = t.path().join("f.bin");
+        std::fs::write(&f, b"0123456789").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        let id = engine.submit(JobSpec::Copy {
+            sources: vec![faulty_source(&f)],
+            target_dir: loc(&dst),
+            preserve: fs_backend::Preserve::Basic,
+        });
+        let (q, rec) = wait_parked(&engine, id);
+        assert_eq!(rec.kind, Q_ERROR);
+        b.slow_stat.lock().unwrap().push((bp(&f), Duration::from_secs(10), true));
+        let start = Instant::now();
+        answer_job(&engine, id, q, Answer::Skip { all: false });
+        assert_eq!(wait_finished(&engine, id), STATE_DONE);
+        assert!(start.elapsed() < Duration::from_secs(3), "presence took {:?}", start.elapsed());
+        let r = engine.item_report(id).unwrap();
+        assert!(matches!(r.items[0].outcome, ItemOutcome::Failed { .. }));
+        assert_eq!(r.items[0].src_state, Presence::Unknown);
+        assert_eq!(r.items[0].dst_state, Presence::Absent, "the fast side is still looked at");
+        assert!(f.exists());
     }
 }

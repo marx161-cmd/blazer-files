@@ -508,16 +508,20 @@ impl SftpBackend {
         if self.last_used.lock().unwrap().elapsed() < idle_for {
             return false;
         }
-        let closed = {
-            let mut slot = self.session.lock().unwrap();
-            match slot.as_ref() {
-                Some(conn) if Arc::strong_count(conn) == 1 => slot.take(),
-                _ => None,
-            }
-        };
-        // Dropped outside the lock: the SSH handle's drop only signals its
-        // task, but nothing else needs to wait for it.
-        closed.is_some()
+        // `try_lock` (skip when busy) like SMB.  The drop itself does not
+        // touch the network synchronously (checked in russh 0.52.1 /
+        // russh-sftp 2.4.0): `Handle::drop` only logs, `RawSftpSession::drop`
+        // queues an empty frame on an unbounded channel, and the channel
+        // stream (whose `ChannelCloseOnDrop` spawns its CLOSE) lives inside
+        // the runtime's session task.  It is still dropped on a detached
+        // thread so a future dependency change cannot put a network wait on
+        // the sweeping caller.
+        let closed = crate::take_unused(&self.session, || ());
+        let was = closed.is_some();
+        if let Some(c) = closed {
+            crate::drop_detached(c, "sftp");
+        }
+        was
     }
 
     fn ensure(&self, cx: &OpCtx<'_>) -> Result<(), FsError> {

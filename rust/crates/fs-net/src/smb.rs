@@ -380,26 +380,37 @@ impl SmbBackend {
         {
             return false;
         }
-        let closed = {
-            let mut guard = self.client.lock().unwrap();
-            match guard.as_ref() {
-                Some(c) if Arc::strong_count(c) == 1 => {
-                    self.shares.lock().unwrap().clear();
-                    guard.take()
-                }
-                _ => None,
-            }
-        };
-        // Dropped like `disconnect` does, without a LOGOFF round trip: this
-        // runs inside another call's `Registry::get`, and a dead link must not
-        // make that call wait for a request timeout.
-        closed.is_some()
+        // Never waits: a busy slot (a call connecting holds it across
+        // `probe_tcp`) is skipped, and the client is dropped on a detached
+        // thread, because smb 0.12's `Drop` is NOT free: with
+        // `multi_threaded` every `TreeMessageHandler` drop sends a blocking
+        // TREE DISCONNECT (smb tree.rs) and the `SessionMessageHandler` drop
+        // a blocking LOGOFF (session.rs), each waiting up to the receive
+        // timeout (op_timeout) on a dead link.  This runs inside another
+        // call's `Registry::get`; that call must not wait for it.
+        let closed = crate::take_unused(&self.client, || {
+            self.shares.lock().unwrap().clear();
+        });
+        let was = closed.is_some();
+        if let Some(c) = closed {
+            crate::drop_detached(c, "smb");
+        }
+        was
     }
 
     /// Drop the cached client and share connections; the next call reconnects.
+    ///
+    /// Called after a transport failure, i.e. usually on a dead link: the
+    /// client is dropped on a detached thread (see [`Self::close_if_idle`]
+    /// for why smb's drop blocks), so the failing call does not wait another
+    /// op_timeout per share for the TREE DISCONNECT / LOGOFF.  A call still
+    /// holding a clone drops its own clone when it finishes.
     pub fn disconnect(&self) {
-        *self.client.lock().unwrap() = None;
+        let old = self.client.lock().unwrap().take();
         self.shares.lock().unwrap().clear();
+        if let Some(c) = old {
+            crate::drop_detached(c, "smb");
+        }
     }
 
     fn touch(&self) {
@@ -1218,6 +1229,23 @@ mod tests {
         let in_flight = backend.client.lock().unwrap().clone();
         assert!(!backend.close_idle_session(Duration::ZERO));
         drop(in_flight);
+        // A call connecting holds the client lock across `probe_tcp`: the
+        // sweep skips at once instead of waiting for it.
+        std::thread::scope(|sc| {
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let b = &backend;
+            sc.spawn(move || {
+                let _g = b.client.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            held_rx.recv().unwrap();
+            let t = Instant::now();
+            assert!(!backend.close_idle_session(Duration::ZERO));
+            assert!(t.elapsed() < Duration::from_millis(200), "the sweep waited for a busy lock");
+            release_tx.send(()).unwrap();
+        });
         // Idle and unused: closed, shares forgotten so the next call
         // reconnects them.
         assert!(backend.close_idle_session(Duration::ZERO));

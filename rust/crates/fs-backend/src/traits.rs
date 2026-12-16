@@ -584,8 +584,11 @@ pub trait Backend: Send + Sync {
     /// for `idle_for` **and** nothing is using it (no call in flight, no open
     /// handle).  The backend instance stays; its next call reconnects.
     /// Returns `true` when a session was closed.  Called by
-    /// [`Registry::close_idle_sessions`](crate::Registry::close_idle_sessions);
-    /// the default has nothing to close.
+    /// [`Registry::close_idle_sessions`](crate::Registry::close_idle_sessions)
+    /// on the thread of an unrelated call, so it **must not block**: never
+    /// wait for a busy lock (skip, the next sweep retries) and never let a
+    /// session's drop talk to the network on this thread (drop it on a
+    /// detached thread).  The default has nothing to close.
     fn close_idle_session(&self, _idle_for: std::time::Duration) -> bool {
         false
     }

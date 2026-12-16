@@ -152,8 +152,9 @@ impl Registry {
     /// held the first, a lost host-key offer, and the root daemon's backend,
     /// which has its own idle stop, evicted too.)
     pub fn close_idle_sessions(&self, ttl: Duration, except: Option<&RootSpec>) -> Vec<RootSpec> {
-        // Snapshot, then call without the map lock: closing a session may
-        // wait on the backend's own lock.
+        // Snapshot, then call without the map lock.  Each backend's close
+        // must not block (see the trait): this runs on the thread of whatever
+        // call reached `get`, possibly the provider thread.
         let all: Vec<(RootSpec, Arc<dyn Backend>)> = self
             .backends
             .read()

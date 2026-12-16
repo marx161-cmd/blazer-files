@@ -828,14 +828,20 @@ impl Backend for ImmichBackend {
         if lock(&self.inner.last_used).elapsed() < idle_for {
             return false;
         }
-        let mut slot = lock(&self.inner.api);
-        match slot.as_ref() {
-            Some((_, api)) if Arc::strong_count(api) == 1 => {
-                *slot = None;
-                true
-            }
-            _ => false,
-        }
+        // Never wait for the lock (the sweep runs on another call's thread);
+        // dropping the HTTP agent only closes pooled sockets (no request), so
+        // it is dropped here, outside the lock.
+        let mut slot = match self.inner.api.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let taken = match slot.as_ref() {
+            Some((_, api)) if Arc::strong_count(api) == 1 => slot.take(),
+            _ => None,
+        };
+        drop(slot);
+        taken.is_some()
     }
 
     fn refresh(&self, dir: Option<&BPath>) {

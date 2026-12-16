@@ -174,6 +174,46 @@ pub fn probe_tcp(host: &str, port: u16, timeout: Duration) -> bool {
     false
 }
 
+/// Idle-close helper (round-3 item 4, review fix): take the cached session out
+/// of `slot` when nobody uses it, **without ever waiting** for the lock.
+///
+/// `try_lock`, not `lock`: a call that is connecting holds the slot lock
+/// across its TCP probe/handshake (SMB `client_for`), and the idle sweep runs
+/// on whatever thread called `Registry::get`.  A busy slot is simply skipped;
+/// the next sweep tries again.  "Nobody uses it" = the cache holds the only
+/// `Arc` (every call and open handle holds a clone).  `on_take` runs under
+/// the lock when the session is taken (SMB forgets its share set there).
+pub(crate) fn take_unused<T>(
+    slot: &std::sync::Mutex<Option<Arc<T>>>,
+    on_take: impl FnOnce(),
+) -> Option<Arc<T>> {
+    let mut guard = match slot.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    match guard.as_ref() {
+        Some(s) if Arc::strong_count(s) == 1 => {
+            on_take();
+            guard.take()
+        }
+        _ => None,
+    }
+}
+
+/// Drop `value` on a detached thread.  For a session whose drop talks to the
+/// server: smb 0.12 (`multi_threaded`, not `async`) sends a blocking TREE
+/// DISCONNECT per share and a blocking LOGOFF in `Drop`, each waiting up to
+/// the receive timeout (the operation timeout, 30 s) on a dead link.  That
+/// wait must never land on a caller's thread (the provider thread: ANR).
+/// If the thread cannot be spawned the value is dropped inline (the closure
+/// is dropped by the failed spawn), which is the old behaviour.
+pub(crate) fn drop_detached<T: Send + 'static>(value: T, what: &'static str) {
+    let _ = std::thread::Builder::new()
+        .name(format!("blazer-close-{what}"))
+        .spawn(move || drop(value));
+}
+
 /// Probe a SMB/SFTP/Immich root's host.  Any other root returns `false`.
 pub fn probe_root(root: &RootSpec, timeout: Duration) -> bool {
     match root {
@@ -246,6 +286,59 @@ mod tests {
         // Port 1 on localhost is almost certainly closed.
         assert!(!probe_tcp("127.0.0.1", 1, Duration::from_millis(100)));
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_idle_close_never_blocks_the_calling_thread() {
+        // Review fix (round-3 item 4): a session whose drop blocks (smb's
+        // TREE DISCONNECT / LOGOFF on a dead link wait up to op_timeout) must
+        // not stall the thread that runs the sweep.
+        struct SlowDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_secs(3));
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slot = std::sync::Mutex::new(Some(Arc::new(SlowDrop(Arc::clone(&dropped)))));
+
+        // In use (a call holds a clone): kept.
+        let in_use = slot.lock().unwrap().clone();
+        assert!(take_unused(&slot, || ()).is_none());
+        drop(in_use);
+
+        // The slot lock is busy (a call connecting): skipped at once.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|sc| {
+            let slot = &slot;
+            sc.spawn(move || {
+                let _g = slot.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            held_rx.recv().unwrap();
+            let t = Instant::now();
+            assert!(take_unused(&slot, || ()).is_none());
+            assert!(t.elapsed() < Duration::from_millis(200), "waited for a busy lock");
+            release_tx.send(()).unwrap();
+        });
+
+        // Idle and free: taken, and the slow drop happens elsewhere.
+        let mut cleared = false;
+        let t = Instant::now();
+        let taken = take_unused(&slot, || cleared = true).expect("idle session taken");
+        drop_detached(taken, "test");
+        assert!(t.elapsed() < Duration::from_millis(500), "the close blocked: {:?}", t.elapsed());
+        assert!(cleared);
+        assert!(slot.lock().unwrap().is_none());
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dropped.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst), "the detached drop ran");
     }
 
     #[test]

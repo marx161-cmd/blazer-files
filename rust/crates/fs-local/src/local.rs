@@ -172,7 +172,9 @@ struct DirOps<'a> {
     dir: &'a OwnedFd,
 }
 
-impl crate::caseren::CaseRenameOps for DirOps<'_> {
+impl fs_backend::caseren::CaseRenameOps for DirOps<'_> {
+    type Error = Errno;
+
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Errno> {
         rfs::renameat(self.dir, from, self.dir, to)
     }
@@ -764,19 +766,19 @@ impl Backend for LocalBackend {
         // Case-only rename of one entry in one folder (`a` -> `A`): on
         // case-insensitive storage both names are the same entry.  Rename,
         // then check the folder really holds the new spelling (round-3
-        // item 2); see `caseren`.  Both flags: replacing the entry with itself
+        // item 2); see `fs_backend::caseren`.  Both flags: replacing the entry with itself
         // replaces nothing.
-        if crate::caseren::is_case_variant(&fname, &tname)
+        if fs_backend::caseren::is_case_variant(&fname, &tname)
             && key_of_fd(&ffd).ok().is_some_and(|k| key_of_fd(&tfd).ok() == Some(k))
             && self.same_key_at((&ffd, fname.as_slice()), (&tfd, tname.as_slice()))
         {
             let tmp = fs_backend::transfer::temp_name();
             let mut ops = DirOps { dir: &ffd };
-            return crate::caseren::case_only_rename(&mut ops, &fname, &tname, &tmp).map_err(|e| {
-                use crate::caseren::CaseRenameError as E;
+            return fs_backend::caseren::case_only_rename(&mut ops, &fname, &tname, &tmp).map_err(|e| {
+                use fs_backend::caseren::CaseRenameError as E;
                 match e {
                     E::Failed(errno) => errno_err(errno, to),
-                    E::StrandedAs { tmp, errno } => errno_err(errno, to).message(format!(
+                    E::StrandedAs { tmp, error } => errno_err(error, to).message(format!(
                         "case-only rename failed half way; the file is kept as {}",
                         String::from_utf8_lossy(&tmp)
                     )),

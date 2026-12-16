@@ -2,6 +2,7 @@
 //! and the generic single-node copy/move layer.
 
 pub mod cancel;
+pub mod caseren;
 pub mod registry;
 pub mod traits;
 pub mod transfer;

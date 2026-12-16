@@ -757,32 +757,71 @@ impl SftpBackend {
         }
     }
 
+    /// `posix-rename@openssh.com`, when the connection has it: `None` when it
+    /// does not, else the server's answer.
+    fn posix_rename(&self, cx: &OpCtx<'_>, conn: &Conn, from: &str, to: &str) -> Option<Result<(), FsError>> {
+        if !conn.posix_rename {
+            return None;
+        }
+        let raw = conn.posix.as_ref()?;
+        let answer = self.run(cx, async {
+            raw.extended(POSIX_RENAME, extended_paths(from, to)).await.map_err(map_sftp)
+        });
+        Some(match answer {
+            Err(e) => Err(e),
+            Ok(russh_sftp::protocol::Packet::Status(s)) if s.status_code == StatusCode::Ok => Ok(()),
+            Ok(russh_sftp::protocol::Packet::Status(s)) => {
+                Err(map_sftp(russh_sftp::client::error::Error::Status(s)))
+            }
+            Ok(_) => Err(FsError::with_message(
+                FsErrorKind::Protocol("posix-rename returned an unexpected packet".into()),
+                "SFTP rename",
+            )),
+        })
+    }
+
+    /// Round-3 item 1: whether `from` -> `to` renames one entry to a case
+    /// variant of its own name that the server's storage resolves to the
+    /// **same** file (case-insensitive storage), so the existence check that
+    /// guards a no-replace rename must not refuse it.
+    ///
+    /// All of these must hold, else it is not a case-only rename and the
+    /// caller's normal rules apply (a genuinely different `to` stays refused):
+    /// same folder; names equal ignoring case; `lstat` of both names gives the
+    /// same type, size, mtime, owner and mode; and the folder's listing holds
+    /// the old spelling exactly and the new one not at all.  The listing is
+    /// what separates a second file `A` on case-sensitive storage (listed)
+    /// from the old entry seen through a case-insensitive lookup (not listed).
+    fn is_case_only_alias(&self, cx: &OpCtx<'_>, conn: &Conn, from: &str, to: &str) -> Result<bool, FsError> {
+        let (Some((da, na)), Some((db, nb))) = (from.rsplit_once('/'), to.rsplit_once('/')) else {
+            return Ok(false);
+        };
+        if da != db || !fs_backend::caseren::is_case_variant(na.as_bytes(), nb.as_bytes()) {
+            return Ok(false);
+        }
+        let sa = self.run(cx, async { conn.sftp.symlink_metadata(from.to_string()).await.map_err(map_sftp) })?;
+        let sb = match self.run(cx, async { conn.sftp.symlink_metadata(to.to_string()).await.map_err(map_sftp) }) {
+            Ok(st) => st,
+            Err(e) if e.is_not_found() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !same_entry_attrs(&sa, &sb) {
+            return Ok(false);
+        }
+        let names = self.dir_names(cx, conn, if da.is_empty() { "/" } else { da })?;
+        Ok(names.iter().any(|n| n == na) && !names.iter().any(|n| n == nb))
+    }
+
+    fn dir_names(&self, cx: &OpCtx<'_>, conn: &Conn, dir: &str) -> Result<Vec<String>, FsError> {
+        let rd = self.run(cx, async { conn.sftp.read_dir(dir.to_string()).await.map_err(map_sftp) })?;
+        Ok(rd.map(|e| e.file_name()).collect())
+    }
+
     /// Rename that may replace `to`, without a moment where the old target is
     /// gone and without ever deleting a target for an unrelated failure.
     fn replace(&self, cx: &OpCtx<'_>, conn: &Conn, from: String, to: String) -> Result<(), FsError> {
-        if conn.posix_rename {
-            if let Some(raw) = &conn.posix {
-                match self.run(cx, async {
-                    raw.extended(POSIX_RENAME, extended_paths(&from, &to))
-                        .await
-                        .map_err(map_sftp)
-                })? {
-                    russh_sftp::protocol::Packet::Status(s)
-                        if s.status_code == StatusCode::Ok =>
-                    {
-                        return Ok(())
-                    }
-                    russh_sftp::protocol::Packet::Status(s) => {
-                        return Err(map_sftp(russh_sftp::client::error::Error::Status(s)))
-                    }
-                    _ => {
-                        return Err(FsError::with_message(
-                            FsErrorKind::Protocol("posix-rename returned an unexpected packet".into()),
-                            "SFTP rename",
-                        ))
-                    }
-                }
-            }
+        if let Some(r) = self.posix_rename(cx, conn, &from, &to) {
+            return r;
         }
         // Plain SFTP v3 rename: some servers replace, some refuse.
         match self.run(cx, async {
@@ -842,6 +881,66 @@ impl SftpBackend {
         let token = CancelToken::new();
         let cx = OpCtx::new(&token);
         self.run(&cx, fut).ok()
+    }
+}
+
+/// Whether two `lstat` answers describe the same entry, as far as SFTP v3
+/// lets a client tell: same type, size, mtime, owner and mode, every one of
+/// them present (a server that leaves one out proves nothing).
+fn same_entry_attrs(a: &FileAttributes, b: &FileAttributes) -> bool {
+    fn both<T: PartialEq>(x: Option<T>, y: Option<T>) -> bool {
+        matches!((x, y), (Some(x), Some(y)) if x == y)
+    }
+    both(a.size, b.size)
+        && both(a.mtime, b.mtime)
+        && both(a.uid, b.uid)
+        && both(a.gid, b.gid)
+        && both(a.permissions, b.permissions)
+}
+
+/// `caseren`'s operations in one SFTP folder.
+struct SftpCaseOps<'a> {
+    backend: &'a SftpBackend,
+    cx: &'a OpCtx<'a>,
+    conn: &'a Conn,
+    dir: String,
+}
+
+impl SftpCaseOps<'_> {
+    fn full(&self, name: &[u8]) -> Result<String, FsError> {
+        let name = std::str::from_utf8(name).map_err(|_| FsError::new(FsErrorKind::InvalidName))?;
+        Ok(if self.dir == "/" { format!("/{name}") } else { format!("{}/{name}", self.dir) })
+    }
+}
+
+impl fs_backend::caseren::CaseRenameOps for SftpCaseOps<'_> {
+    type Error = FsError;
+
+    fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), FsError> {
+        let (a, b) = (self.full(from)?, self.full(to)?);
+        // posix-rename is rename(2) on the server, which changes the case of
+        // an entry on case-insensitive storage; plain SFTP rename is
+        // link + unlink on OpenSSH and refuses (the caller then goes through
+        // the temp name).
+        if let Some(r) = self.backend.posix_rename(self.cx, self.conn, &a, &b) {
+            return r;
+        }
+        self.backend.run(self.cx, async { self.conn.sftp.rename(a.clone(), b.clone()).await.map_err(map_sftp) })
+    }
+
+    fn rename_noreplace(&mut self, from: &[u8], to: &[u8]) -> Result<(), FsError> {
+        let (a, b) = (self.full(from)?, self.full(to)?);
+        // Some servers' plain rename replaces: check first.  The names here
+        // are a fresh temp and the old spelling, which nobody else creates.
+        if self.backend.run(self.cx, async { self.conn.sftp.try_exists(b.clone()).await.map_err(map_sftp) })? {
+            return Err(FsError::new(FsErrorKind::Exists));
+        }
+        self.backend.run(self.cx, async { self.conn.sftp.rename(a.clone(), b.clone()).await.map_err(map_sftp) })
+    }
+
+    fn has_exact(&mut self, name: &[u8]) -> Result<bool, FsError> {
+        let names = self.backend.dir_names(self.cx, self.conn, &self.dir)?;
+        Ok(names.iter().any(|n| n.as_bytes() == name))
     }
 }
 
@@ -1237,6 +1336,34 @@ impl Backend for SftpBackend {
         let a = Self::path(from)?;
         let b = Self::path(to)?;
         self.with_session(cx, false, |conn| {
+            if self.is_case_only_alias(cx, conn, &a, &b)? {
+                // Round-3 item 1: `a` -> `A` on case-insensitive storage.
+                // Replacing the entry with itself replaces nothing, so both
+                // flags take this path.
+                let (dir, na) = a.rsplit_once('/').unwrap_or(("", a.as_str()));
+                let nb = b.rsplit_once('/').map(|(_, n)| n).unwrap_or(b.as_str());
+                let mut ops = SftpCaseOps {
+                    backend: self,
+                    cx,
+                    conn,
+                    dir: if dir.is_empty() { "/".to_string() } else { dir.to_string() },
+                };
+                let tmp = fs_backend::transfer::temp_name();
+                return fs_backend::caseren::case_only_rename(&mut ops, na.as_bytes(), nb.as_bytes(), &tmp)
+                    .map_err(|e| {
+                        use fs_backend::caseren::CaseRenameError as E;
+                        match e {
+                            E::Failed(e) => e,
+                            E::StrandedAs { tmp, error } => FsError::at(error.kind, Some(to.clone()))
+                                .message(format!(
+                                    "case-only rename failed half way; the file is kept as {}",
+                                    String::from_utf8_lossy(&tmp)
+                                )),
+                            E::StorageKeptOldName => FsError::at(FsErrorKind::NotSupported, Some(to.clone()))
+                                .message("the server keeps the old letter case of the name"),
+                        }
+                    });
+            }
             if f.no_replace {
                 let exists = self.run(cx, async {
                     conn.sftp.try_exists(b.clone()).await.map_err(map_sftp)
@@ -1594,6 +1721,28 @@ impl WriteHandle for SftpWrite {
 mod tests {
     use super::*;
     use crate::StaticCredentials;
+
+    #[test]
+    fn same_entry_attrs_needs_every_field_present_and_equal() {
+        // Round-3 item 1: the attributes are one of the checks that a
+        // case-variant target is the source itself; a missing field proves
+        // nothing and must not count as "equal".
+        let full = FileAttributes {
+            size: Some(4),
+            uid: Some(1000),
+            gid: Some(1000),
+            permissions: Some(0o100644),
+            mtime: Some(1_700_000_000),
+            ..Default::default()
+        };
+        assert!(same_entry_attrs(&full, &full.clone()));
+        let other_size = FileAttributes { size: Some(5), ..full.clone() };
+        assert!(!same_entry_attrs(&full, &other_size));
+        let other_mtime = FileAttributes { mtime: Some(1), ..full.clone() };
+        assert!(!same_entry_attrs(&full, &other_mtime));
+        let no_uid = FileAttributes { uid: None, ..full.clone() };
+        assert!(!same_entry_attrs(&no_uid, &no_uid.clone()));
+    }
 
     const ED_B64: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
 

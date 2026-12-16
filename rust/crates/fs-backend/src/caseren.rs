@@ -15,10 +15,10 @@
 //! new name, and an error names the temporary one if the way back failed too.
 //!
 //! The algorithm is written against [`CaseRenameOps`] so it is tested with a
-//! simulated case-insensitive folder; the real operations are `renameat` in
-//! one directory fd.
-
-use rustix::io::Errno;
+//! simulated case-insensitive folder.  `fs-local` runs it with `renameat` in
+//! one directory fd, `fs-net`'s SFTP backend with SFTP renames and a listing
+//! (an SFTP server on case-insensitive storage refuses `rename(a, A)` outright:
+//! OpenSSH's plain rename is `link` + `unlink`, and the link finds `a`).
 
 /// Whether two names differ only by letter case: Unicode lowercase when both
 /// are UTF-8, ASCII otherwise.  Equal names are not a case variant.
@@ -34,51 +34,63 @@ pub fn is_case_variant(a: &[u8], b: &[u8]) -> bool {
 
 /// The directory operations the algorithm needs, all inside one folder.
 pub trait CaseRenameOps {
+    type Error;
     /// Plain `rename(from, to)` (may replace; here `to` is the same entry).
-    fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Errno>;
+    fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Self::Error>;
     /// Rename that never replaces an existing `to`.
-    fn rename_noreplace(&mut self, from: &[u8], to: &[u8]) -> Result<(), Errno>;
+    fn rename_noreplace(&mut self, from: &[u8], to: &[u8]) -> Result<(), Self::Error>;
     /// Whether the folder holds an entry spelled exactly `name` (byte equal,
     /// as a directory read returns it).
-    fn has_exact(&mut self, name: &[u8]) -> Result<bool, Errno>;
+    fn has_exact(&mut self, name: &[u8]) -> Result<bool, Self::Error>;
 }
 
 /// Why a case-only rename did not end under the new spelling.
 #[derive(Debug, PartialEq, Eq)]
-pub enum CaseRenameError {
+pub enum CaseRenameError<E> {
     /// A step failed; the file is back under (or still under) its old name.
-    Failed(Errno),
+    Failed(E),
     /// The second step and the way back both failed: the file is intact under
     /// the temporary name.
-    StrandedAs { tmp: Vec<u8>, errno: Errno },
+    StrandedAs { tmp: Vec<u8>, error: E },
     /// Every step succeeded and the storage still shows the old spelling.
     StorageKeptOldName,
 }
 
 /// Rename `from` to its case variant `to` in one folder, verified (see the
 /// module doc).  `tmp` is a unique name in the same folder.
-pub fn case_only_rename(
-    ops: &mut dyn CaseRenameOps,
+///
+/// A refused first rename also takes the two-step path (the refusal changed
+/// nothing); if the first step of that is refused too, the original error is
+/// returned.
+pub fn case_only_rename<O: CaseRenameOps + ?Sized>(
+    ops: &mut O,
     from: &[u8],
     to: &[u8],
     tmp: &[u8],
-) -> Result<(), CaseRenameError> {
-    ops.rename(from, to).map_err(CaseRenameError::Failed)?;
-    // A folder that cannot be read (write + search only) cannot be checked;
-    // the rename itself reported success, so that stands.
-    match (ops.has_exact(to), ops.has_exact(from)) {
-        (Ok(false), Ok(true)) => {}
-        // The new spelling is there; or neither is listed (a folder that
-        // normalises names some other way), where nothing is safe to repair.
-        _ => return Ok(()),
+) -> Result<(), CaseRenameError<O::Error>> {
+    let first = ops.rename(from, to);
+    if first.is_ok() {
+        // A folder that cannot be read (write + search only) cannot be
+        // checked; the rename itself reported success, so that stands.
+        match (ops.has_exact(to), ops.has_exact(from)) {
+            (Ok(false), Ok(true)) => {}
+            // The new spelling is there; or neither is listed (a folder that
+            // normalises names some other way): nothing is safe to repair.
+            _ => return Ok(()),
+        }
     }
-    // The storage kept the old spelling: go through a name that cannot be
-    // mistaken for either.
-    ops.rename_noreplace(from, tmp).map_err(CaseRenameError::Failed)?;
+    // The storage kept (or refused to change) the old spelling: go through a
+    // name that cannot be mistaken for either.
+    if let Err(e) = ops.rename_noreplace(from, tmp) {
+        return Err(CaseRenameError::Failed(match first {
+            Err(orig) => orig,
+            Ok(()) => e,
+        }));
+    }
     if let Err(e) = ops.rename_noreplace(tmp, to) {
         return match ops.rename_noreplace(tmp, from) {
             Ok(()) => Err(CaseRenameError::Failed(e)),
-            Err(_) => Err(CaseRenameError::StrandedAs { tmp: tmp.to_vec(), errno: e }),
+            Err(_) => Err(CaseRenameError::StrandedAs { tmp: tmp.to_vec(), error: e }),
         };
     }
     if ops.has_exact(to).map_err(CaseRenameError::Failed)? {
@@ -92,6 +104,13 @@ pub fn case_only_rename(
 mod tests {
     use super::*;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Errno {
+        NOENT,
+        EXIST,
+        IO,
+    }
+
     /// A folder with case-insensitive lookup.  `sticky` models a FUSE layer
     /// that answers a rename of an entry onto itself with success and keeps
     /// the stored spelling; `fail_into` makes a no-replace rename into that
@@ -102,6 +121,9 @@ mod tests {
         sticky: bool,
         fail_into: Option<Vec<u8>>,
         fail_back: bool,
+        /// Plain rename of an entry onto its own case variant is refused
+        /// (OpenSSH's link-based SFTP rename on case-insensitive storage).
+        refuse_self: bool,
         calls: Vec<String>,
     }
 
@@ -112,11 +134,16 @@ mod tests {
     }
 
     impl CaseRenameOps for Folder {
+        type Error = Errno;
+
         fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Errno> {
             self.calls.push(format!("rename {} {}", show(from), show(to)));
             let i = self.find(from).ok_or(Errno::NOENT)?;
             if let Some(j) = self.find(to) {
                 if i == j {
+                    if self.refuse_self {
+                        return Err(Errno::EXIST);
+                    }
                     if !self.sticky {
                         self.names[i] = to.to_vec();
                     }
@@ -202,9 +229,30 @@ mod tests {
         f.fail_into = Some(b"A".to_vec());
         f.fail_back = true;
         let e = case_only_rename(&mut f, b"a", b"A", b".tmp").unwrap_err();
-        assert_eq!(e, CaseRenameError::StrandedAs { tmp: b".tmp".to_vec(), errno: Errno::IO });
+        assert_eq!(e, CaseRenameError::StrandedAs { tmp: b".tmp".to_vec(), error: Errno::IO });
         // Nothing was deleted: the data is under the temporary name.
         assert_eq!(f.names, [b".tmp".to_vec(), b"other".to_vec()]);
+    }
+
+    #[test]
+    fn a_refused_self_rename_goes_through_the_temp_name() {
+        // An SFTP server on case-insensitive storage answers rename(a, A)
+        // with "exists"; the two-step path still gets the new spelling.
+        let mut f = folder(false);
+        f.refuse_self = true;
+        case_only_rename(&mut f, b"a", b"A", b".tmp").unwrap();
+        assert_eq!(f.names, [b"A".to_vec(), b"other".to_vec()]);
+        assert_eq!(f.calls, ["rename a A", "noreplace a .tmp", "noreplace .tmp A"]);
+    }
+
+    #[test]
+    fn a_refusal_everywhere_reports_the_first_error_and_changes_nothing() {
+        let mut f = folder(false);
+        f.refuse_self = true;
+        f.fail_into = Some(b".tmp".to_vec());
+        let e = case_only_rename(&mut f, b"a", b"A", b".tmp").unwrap_err();
+        assert_eq!(e, CaseRenameError::Failed(Errno::EXIST));
+        assert_eq!(f.names, [b"a".to_vec(), b"other".to_vec()]);
     }
 
     #[test]

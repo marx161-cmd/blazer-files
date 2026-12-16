@@ -4,7 +4,6 @@
 //! walked one component at a time, so names that are not UTF-8 and paths longer
 //! than `PATH_MAX` both work.
 
-pub mod caseren;
 pub mod copy;
 pub mod fsutil;
 pub mod local;

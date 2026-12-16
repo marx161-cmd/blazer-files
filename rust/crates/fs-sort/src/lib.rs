@@ -3073,6 +3073,12 @@ pub fn watch_rule_with(
     trashes: Option<Vec<PathBuf>>,
     opts: WatchOpts,
 ) -> Result<RuleWatcher, FsError> {
+    // A `JobEngine` clone shuts the WHOLE engine down when dropped (its
+    // `Drop` cancels every job and stops the transfer workers), so the
+    // watcher's clone is never dropped.
+    // TODO(round4-engine): drop this once `JobEngine`'s Drop lives on the
+    // shared inner state (fs-jobs).
+    let engine = std::mem::ManuallyDrop::new(engine);
     if let Some(ts) = &trashes {
         if ts.len() != rule.sources.len().max(1) {
             return Err(FsError::invalid_name("one trash folder per source is required"));

@@ -837,7 +837,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         // second); only the newest request is applied.
         var generation = 0
         var current: BatchRename.Result.Preview? = null
-        val existing: List<String> = model?.let { m -> (0 until m.entryCount).map { m.name(it) } } ?: items.map { it.name }
+        // Every name of the folder (hidden ones too), decoded once, on the
+        // preview's IO thread (a large folder is not decoded on the main thread).
+        val existing: List<String> by lazy {
+            model?.let { m -> (0 until m.entryCount).map { m.name(it) } } ?: items.map { it.name }
+        }
         fun spec() = BatchRename.Spec(
             pattern.text.toString(),
             find.text.toString(),

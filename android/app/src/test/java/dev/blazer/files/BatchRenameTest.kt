@@ -188,11 +188,65 @@ class BatchRenameTest {
             smb.lines.map { it.warning },
         )
         assertFalse(smb.blocked)
-        assertEquals(4, smb.changes.size)
+        assertEquals(3, smb.changes.size) // d.txt is unchanged
         val local = BatchRename.preview(Spec(find = "x", regex = true), items, items.map { it.name }, false, engine)
             as BatchRename.Result.Preview
         assertTrue(local.lines.all { it.warning == null })
         assertTrue(BatchRename.smbSafe("normal name.txt"))
         for (bad in listOf("a\\b", "a*", "a\"b", "<a", "a>", "a|b", "a.", "a ")) assertFalse(bad, BatchRename.smbSafe(bad))
+    }
+
+    // -- review round 4 fix: the rename-order cases -----------------------
+
+    @Test fun a_full_swap_is_blocked_because_renames_run_one_at_a_time() {
+        // a -> b and b -> a: each new name is the other's OLD name, still
+        // taken when its rename runs; never an overwrite.
+        val swap = RegexRename.Engine { names, _, _ -> RegexRename.Outcome.Names(names.map { if (it == "a") "b" else "a" }) }
+        val p = BatchRename.preview(Spec(find = "x", regex = true), files("a", "b"), listOf("a", "b"), false, swap)
+            as BatchRename.Result.Preview
+        assertEquals(listOf("b", "a"), p.lines.map { it.new })
+        assertEquals(listOf(Problem.EXISTS, Problem.EXISTS), p.lines.map { it.problem })
+        assertTrue(p.blocked)
+    }
+
+    @Test fun a_three_item_chain_blocks_every_link_onto_a_batch_name() {
+        // f1 -> f2, f2 -> f3, f3 -> f4: only the last link is free.
+        val p = preview(Spec(find = "x", regex = true), files("f1", "f2", "f3"))
+        assertTrue(p.lines.all { it.problem == Problem.UNCHANGED })
+        val chain = RegexRename.Engine { names, _, _ -> RegexRename.Outcome.Names(names.map { "f" + (it.drop(1).toInt() + 1) }) }
+        val q = BatchRename.preview(Spec(find = "x", regex = true), files("f1", "f2", "f3"), listOf("f1", "f2", "f3"), false, chain)
+            as BatchRename.Result.Preview
+        assertEquals(listOf("f2", "f3", "f4"), q.lines.map { it.new })
+        assertEquals(listOf(Problem.EXISTS, Problem.EXISTS, null), q.lines.map { it.problem })
+        assertTrue(q.blocked)
+    }
+
+    @Test fun hidden_names_are_renamed_and_collide_like_any_other() {
+        // A dot file has no {ext}: the whole name is {name}.
+        val p = preview(Spec("{name}.bak{ext}"), files(".bashrc", "notes.txt"))
+        assertEquals(listOf(".bashrc.bak", "notes.bak.txt"), p.lines.map { it.new })
+        assertFalse(p.blocked)
+        // A hidden entry of the folder (not shown, not ticked) is still taken.
+        val q = preview(Spec(".{name}{ext}"), files("cache"), listOf("cache", ".cache"))
+        assertEquals(Problem.EXISTS, q.lines[0].problem)
+        // Turning a hidden name into a visible one that exists.
+        val r = preview(Spec(find = ".", replace = ""), files(".profile"), listOf(".profile", "profile"))
+        assertEquals(Problem.EXISTS, r.lines[0].problem)
+    }
+
+    @Test fun case_insensitive_collision_with_an_existing_entry_and_inside_the_batch() {
+        // On a case-insensitive folder "README.md" exists as "readme.MD".
+        val p = preview(Spec("README{ext}"), files("notes.md"), listOf("notes.md", "readme.MD"), ci = true)
+        assertEquals("README.md", p.lines[0].new)
+        assertEquals(Problem.EXISTS, p.lines[0].problem)
+        // ... but not on a case-sensitive one.
+        assertNull(preview(Spec("README{ext}"), files("notes.md"), listOf("notes.md", "readme.MD"), ci = false).lines[0].problem)
+        // Two batch items whose new names differ only in case.
+        val q = preview(Spec(find = "\\d", replace = "", regex = true), files("x1.txt", "X2.TXT"), ci = true)
+        assertEquals(listOf("x.txt", "X.TXT"), q.lines.map { it.new })
+        assertTrue(q.lines.all { it.problem == Problem.DUPLICATE_IN_BATCH })
+        // Case-sensitive: two different names.
+        val r = preview(Spec(find = "\\d", replace = "", regex = true), files("x1.txt", "X2.TXT"), ci = false)
+        assertTrue(r.lines.all { it.problem == null })
     }
 }

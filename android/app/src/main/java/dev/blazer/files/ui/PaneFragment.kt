@@ -733,16 +733,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         return best
     }
 
-    private fun kindOf(path: PathBytes): Int {
-        if (mountOf(path) != null) return Core.KIND_ARCHIVE
-        if (netPlace != null) return Core.KIND_NET
-        var best: PathBytes? = null
-        for (key in openedRootKind.keys) {
-            if (!path.startsWith(key)) continue
-            if (best == null || key.bytes.size > best!!.bytes.size) best = key
-        }
-        return best?.let { openedRootKind[it] } ?: 0
-    }
+    private fun kindOf(path: PathBytes): Int =
+        PaneLocation.kindAt(path, mountOf(path) != null, netPlace != null, openedRootKind)
 
     /**
      * Opens one of the synthetic root rows.  Switching between the local "/"

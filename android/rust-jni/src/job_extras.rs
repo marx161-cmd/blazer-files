@@ -54,7 +54,7 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeJobResultsTrunca
 // Round 4: per-item outcomes, submit with a policy and exact targets, and the
 // planned-size pre-scan of the copy confirm dialog.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -352,6 +352,42 @@ pub struct PrescanSession {
     latest: Mutex<PrescanResult>,
 }
 
+/// The most pre-scan threads alive at once.  A backend call that hangs
+/// without looking at the cancel token cannot be interrupted, so a freed
+/// session's thread may live on; past this many the confirm dialog shows
+/// "size unknown" instead of starting more.
+pub const PRESCAN_MAX_THREADS: usize = 3;
+
+static PRESCAN_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// One live pre-scan thread; the slot is given back on drop (also on a panic).
+pub struct PrescanSlot(());
+
+impl Drop for PrescanSlot {
+    fn drop(&mut self) {
+        PRESCAN_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Takes a thread slot, or `None` when [`PRESCAN_MAX_THREADS`] are alive.
+pub fn prescan_slot() -> Option<PrescanSlot> {
+    let mut cur = PRESCAN_THREADS.load(Ordering::SeqCst);
+    loop {
+        if cur >= PRESCAN_MAX_THREADS {
+            return None;
+        }
+        match PRESCAN_THREADS.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(PrescanSlot(())),
+            Err(now) => cur = now,
+        }
+    }
+}
+
+/// Pre-scan threads alive now (tests).
+pub fn live_prescan_threads() -> usize {
+    PRESCAN_THREADS.load(Ordering::SeqCst)
+}
+
 fn prescans() -> &'static HandleTable<PrescanSession> {
     static TABLE: OnceLock<HandleTable<PrescanSession>> = OnceLock::new();
     TABLE.get_or_init(HandleTable::new)
@@ -359,7 +395,12 @@ fn prescans() -> &'static HandleTable<PrescanSession> {
 
 /// Starts counting `sources` on its own thread; returns the session id.
 /// `max_entries` / `max_ms` of 0 take the defaults (50,000 / 2,000 ms).
+/// `Busy` when [`PRESCAN_MAX_THREADS`] counts are still alive (stuck in a
+/// backend call): the caller shows "size unknown".
 pub fn prescan_start(ctx: Arc<Ctx>, sources: Vec<Location>, max_entries: u64, max_ms: u64) -> Result<u64, FsError> {
+    let Some(slot) = prescan_slot() else {
+        return Err(FsError::with_message(FsErrorKind::Busy, "too many size counts are still running"));
+    };
     let defaults = PrescanLimits::default();
     let limits = PrescanLimits {
         max_entries: if max_entries == 0 { defaults.max_entries } else { max_entries },
@@ -373,6 +414,7 @@ pub fn prescan_start(ctx: Arc<Ctx>, sources: Vec<Location>, max_entries: u64, ma
     let id = prescans().insert(Arc::clone(&session));
     let worker = Arc::clone(&session);
     let spawned = std::thread::Builder::new().name("blazer-prescan".into()).spawn(move || {
+        let _slot = slot;
         let result = catch_unwind(AssertUnwindSafe(|| {
             let mut progress = |r: &PrescanResult| {
                 *worker.latest.lock().unwrap_or_else(|e| e.into_inner()) = *r;
@@ -624,6 +666,18 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativePrescanFree(
 #[cfg(test)]
 mod tests {
     use fs_jobs::SkipWhy;
+
+    #[test]
+    fn prescan_threads_are_capped_and_slots_come_back() {
+        use super::{live_prescan_threads, prescan_slot, PRESCAN_MAX_THREADS};
+        assert_eq!(live_prescan_threads(), 0);
+        let held: Vec<_> = (0..PRESCAN_MAX_THREADS).map(|_| prescan_slot().expect("slot")).collect();
+        assert!(prescan_slot().is_none(), "no thread past the cap");
+        drop(held);
+        assert_eq!(live_prescan_threads(), 0);
+        assert!(prescan_slot().is_some());
+        assert_eq!(live_prescan_threads(), 0);
+    }
 
     #[test]
     fn skip_why_codes_are_stable() {

@@ -369,6 +369,7 @@
     <string name="planned_total_files">%1$s, %2$s</string>
     <string name="planned_more_than">More than %1$d items, at least %2$s (count stopped)</string>
     <string name="planned_unreadable">(%1$d unreadable)</string>
+    <string name="planned_unknown">Size unknown</string>
     <!-- Round 3: properties -->
     <string name="props_copied">%1$s copied</string>
     <string name="props_checksum">Checksum</string>

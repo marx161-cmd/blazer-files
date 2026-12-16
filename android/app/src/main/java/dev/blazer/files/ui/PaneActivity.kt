@@ -934,8 +934,13 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      */
     private fun showPlannedSize(dialog: AlertDialog, base: String, sources: List<ByteArray>) {
         if (isFinishing || !dialog.isShowing || sources.isEmpty()) return
+        // One count per dialog.  The core refuses a new one while too many
+        // older counts are stuck in a backend call: then "size unknown".
         val id = NativeBridge.nativePrescanStart(Core.ctx, sources.toTypedArray(), 0, 0)
-        if (id <= 0) return
+        if (id <= 0) {
+            dialog.setMessage(base + "\n" + getString(R.string.planned_unknown))
+            return
+        }
         dialog.setMessage(base + "\n" + getString(R.string.planned_counting))
         var stopped = false
         fun stop() {
@@ -952,8 +957,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     stop()
                     return
                 }
-                val line = plannedSizeText(p)
-                if (dialog.isShowing && line != null) dialog.setMessage(base + "\n" + line)
+                val line = plannedSizeText(p) ?: getString(R.string.planned_unknown)
+                if (dialog.isShowing) dialog.setMessage(base + "\n" + line)
                 if (p.running) main.postDelayed(this, 150) else stop()
             }
         }

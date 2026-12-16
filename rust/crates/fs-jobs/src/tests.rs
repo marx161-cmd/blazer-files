@@ -173,6 +173,9 @@ struct TestBackend {
     fail_remove: std::sync::Mutex<Option<BPath>>,
     /// Stats carry no file key (like SFTP).
     no_keys: std::sync::atomic::AtomicBool,
+    /// `list` of this folder never ends on its own: fake names, one per ms,
+    /// until the sink says Break (or 5 s, so a broken test cannot hang).
+    endless_list: std::sync::Mutex<Option<BPath>>,
     /// `stat` of these paths takes this long; `true` = it watches the
     /// cancel token / deadline (a polite network backend), `false` = it
     /// hangs regardless (a stuck one).
@@ -189,6 +192,7 @@ impl TestBackend {
             panic_on: std::sync::Mutex::new(None),
             fail_remove: std::sync::Mutex::new(None),
             no_keys: std::sync::atomic::AtomicBool::new(false),
+            endless_list: std::sync::Mutex::new(None),
             slow_stat: std::sync::Mutex::new(Vec::new()),
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -230,6 +234,19 @@ impl Backend for TestBackend {
         cx: &OpCtx<'_>,
         sink: &mut dyn FnMut(DirEntry) -> ControlFlow<()>,
     ) -> Result<(), FsError> {
+        if self.endless_list.lock().unwrap().as_ref() == Some(dir) {
+            let start = Instant::now();
+            let mut i = 0u64;
+            while start.elapsed() < Duration::from_secs(5) {
+                let e = DirEntry::new(format!("e{i}").into_bytes(), Stat::default());
+                if sink(e).is_break() {
+                    break;
+                }
+                i += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            return Ok(());
+        }
         // Sorted by name: tests that answer questions in order need a fixed
         // child order (the local backend gives readdir order).
         let mut all = Vec::new();
@@ -1968,6 +1985,42 @@ mod prescan_tests {
         token.cancel();
         let e = prescan(&registry(), &[loc(&d)], PrescanLimits::default(), &token, &mut |_| {}).unwrap_err();
         assert!(e.is_interrupted());
+    }
+
+    /// Review item 4: limits and cancel are checked inside a listing, so a
+    /// huge (here endless) folder cannot hold the count.
+    #[test]
+    fn limits_and_cancel_stop_a_listing_that_does_not_end() {
+        let t = tmp();
+        let d = t.path().join("endless");
+        std::fs::create_dir(&d).unwrap();
+        let backend = Arc::new(TestBackend::new(None, None));
+        *backend.endless_list.lock().unwrap() = Some(bp(&d));
+        let reg = Registry::new();
+        reg.register(RootSpec::Host { tree: 1 }, Arc::clone(&backend) as Arc<dyn Backend>);
+        let src = [faulty_source(&d)];
+        let token = fs_backend::CancelToken::new();
+
+        let start = Instant::now();
+        let r = prescan(&reg, &src, PrescanLimits { max_entries: 1_000_000, max_time: Duration::from_millis(200) }, &token, &mut |_| {}).unwrap();
+        assert!(!r.complete);
+        assert!(start.elapsed() < Duration::from_secs(2), "time limit took {:?}", start.elapsed());
+
+        let start = Instant::now();
+        let r = prescan(&reg, &src, PrescanLimits { max_entries: 10, max_time: Duration::from_secs(60) }, &token, &mut |_| {}).unwrap();
+        assert!(!r.complete);
+        assert!(start.elapsed() < Duration::from_secs(2), "entry limit took {:?}", start.elapsed());
+
+        let c = token.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            c.cancel();
+        });
+        let start = Instant::now();
+        let e = prescan(&reg, &src, PrescanLimits { max_entries: 1_000_000, max_time: Duration::from_secs(60) }, &token, &mut |_| {}).unwrap_err();
+        canceller.join().unwrap();
+        assert!(e.is_interrupted());
+        assert!(start.elapsed() < Duration::from_secs(2), "cancel took {:?}", start.elapsed());
     }
 }
 

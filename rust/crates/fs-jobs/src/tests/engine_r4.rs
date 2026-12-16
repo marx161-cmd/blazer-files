@@ -357,3 +357,41 @@ fn m2_plain_overwrite_is_unchanged() {
     assert_eq!(now, "SOURCE");
     assert_eq!(done[0].0, RunOutcome::Done);
 }
+
+// ---------------------------------------------------------------------------
+// Remount is offered only for a read-only filesystem
+
+#[test]
+fn remount_is_not_offered_for_a_special_file() {
+    let (t, engine) = local_env();
+    let src = t.path().join("s");
+    std::fs::create_dir(&src).unwrap();
+    let _sock = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let id = engine.submit(JobSpec::Copy {
+        sources: vec![loc(&src.join("sock"))],
+        target_dir: loc(&out),
+        preserve: Preserve::Basic,
+    });
+    let (qid, q) = wait_parked(&engine, id);
+    assert_eq!(q.kind, Q_ERROR);
+    assert!(String::from_utf8_lossy(&q.error_message).contains("special files are not copied"));
+    assert_eq!(q.allowed_answers & A_REMOUNT, 0, "no Remount for a special file");
+    assert_ne!(q.allowed_answers & A_RETRY, 0);
+    assert_ne!(q.allowed_answers & A_SKIP, 0);
+    answer_job(&engine, id, qid, Answer::Skip { all: false });
+    wait_finished(&engine, id);
+    assert!(!out.join("sock").exists());
+}
+
+#[test]
+fn remount_is_offered_for_a_read_only_filesystem_only() {
+    use crate::engine::error_answers;
+    use fs_types::FsErrorKind;
+    assert_ne!(error_answers(&FsError::new(FsErrorKind::ReadOnly)) & A_REMOUNT, 0);
+    assert_ne!(error_answers(&FsError::from_errno(30, None)) & A_REMOUNT, 0);
+    for k in [FsErrorKind::NotSupported, FsErrorKind::AccessDenied, FsErrorKind::NoSpace, FsErrorKind::Io { errno: 5 }] {
+        assert_eq!(error_answers(&FsError::new(k.clone())) & A_REMOUNT, 0, "{k:?}");
+    }
+}

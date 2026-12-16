@@ -2791,6 +2791,19 @@ enum DirTarget {
     Transfer { target: BPath, merged: bool },
 }
 
+/// The answers an error question offers.  "Remount" only for a read-only
+/// filesystem (EROFS): it is the one error a remount (read-write) can cure;
+/// for anything else (a special file, a permission, a full disk) it was a
+/// meaningless button.
+pub(crate) fn error_answers(err: &FsError) -> u16 {
+    let read_only = matches!(err.kind, FsErrorKind::ReadOnly | FsErrorKind::Io { errno: 30 });
+    if read_only {
+        A_ERROR_ALL
+    } else {
+        A_ERROR_ALL & !A_REMOUNT
+    }
+}
+
 /// The free-function question helper, usable from `remove_tree` callbacks.
 #[allow(clippy::too_many_arguments)]
 fn ask_error_on(
@@ -2809,7 +2822,7 @@ fn ask_error_on(
     let q = Question {
         id: 0,
         kind: Q_ERROR,
-        allowed: A_ERROR_ALL,
+        allowed: error_answers(err),
         src_name: src_name.to_vec(),
         src: src_stat.clone(),
         dst_name: dst_name.to_vec(),

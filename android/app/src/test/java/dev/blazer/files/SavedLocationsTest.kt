@@ -121,4 +121,23 @@ class SavedLocationsTest {
         assertFalse(SavedLocations.browserPane(pickerArgument = true, pickHandlerSet = true))
         assertFalse(SavedLocations.browserPane(pickerArgument = false, pickHandlerSet = true))
     }
+
+    @Test fun path_lookups_skip_favourite_rows() {
+        val fav = SavedLocation.of(SavedLocation.KIND_LOCAL, null, PathBytes.of("/storage/emulated/0/DCIM"))
+        val header = dev.blazer.files.ui.RootItem("Favourites", "//favourites", -1, null, dev.blazer.files.ui.RootItem.KIND_FAVOURITES)
+        val favRow = dev.blazer.files.ui.RootItem("DCIM", "/storage/emulated/0/DCIM", -1, null, dev.blazer.files.ui.RootItem.KIND_FAVOURITES, null, fav)
+        val real = dev.blazer.files.ui.RootItem("DCIM", "/storage/emulated/0/DCIM")
+        val rows = listOf(
+            dev.blazer.files.ui.Row.ofRoot(header),
+            dev.blazer.files.ui.Row.ofRoot(favRow, 1),
+            dev.blazer.files.ui.Row.ofRoot(real),
+        )
+        assertTrue(rows[1].isFavouriteRow)
+        assertFalse(rows[2].isFavouriteRow)
+        val dcim = PathBytes.of("/storage/emulated/0/DCIM")
+        assertEquals(2, dev.blazer.files.ui.Row.indexOfPath(rows, dcim, dirOnly = true))
+        assertEquals(2, dev.blazer.files.ui.Row.indexOfPath(rows, dcim, dirOnly = false))
+        assertEquals(-1, dev.blazer.files.ui.Row.indexOfPath(rows.take(2), dcim, dirOnly = true))
+        assertEquals(-1, dev.blazer.files.ui.Row.indexOfPath(rows, PathBytes.of("//favourites"), dirOnly = false))
+    }
 }

@@ -876,7 +876,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         // Scroll once the target's row exists (see `pendingScroll`).
         pendingScroll?.let { target ->
-            if (rows.any { it.isDir() && it.pathBytes == target }) {
+            if (Row.indexOfPath(rows, target, dirOnly = true) >= 0) {
                 pendingScroll = null
                 scrollToPath(target)
             } else if (dirs[target]?.error != null) {
@@ -1131,7 +1131,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     private fun scrollToPath(path: PathBytes) {
-        val idx = rows.indexOfFirst { it.isDir() && it.pathBytes == path }
+        val idx = Row.indexOfPath(rows, path, dirOnly = true)
         if (idx >= 0) (list.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(idx, 0)
     }
 
@@ -2408,7 +2408,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         rebuildRows()
         renderPath()
         // Keep the folder just left in view: it is where the eye is.
-        val idx = rows.indexOfFirst { it.pathBytes == leaving }
+        val idx = Row.indexOfPath(rows, leaving, dirOnly = false)
         if (idx >= 0) list.scrollToPosition(idx) else scrollToPath(parent)
     }
 

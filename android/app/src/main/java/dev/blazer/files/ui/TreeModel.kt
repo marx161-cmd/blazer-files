@@ -123,6 +123,13 @@ class Row private constructor(
     val isRootRow: Boolean get() = root != null
     val isSearchRow: Boolean get() = hit != null
 
+    /**
+     * The "Favourites" header or one favourite: a shortcut, not the folder
+     * itself.  Path lookups skip it ([indexOfPath]) — it sits on top and is a
+     * "folder", so it would otherwise be found before the real row.
+     */
+    val isFavouriteRow: Boolean get() = root?.isFavourites == true
+
     /** Display path (lossy for non-UTF-8 names; never used for an operation). */
     val path: String get() = when {
         root != null -> root.path
@@ -197,5 +204,13 @@ class Row private constructor(
 
         fun ofHit(hit: SearchHitRow, depth: Int): Row =
             Row(depth, hit.parentPath, null, -1, null, hit)
+
+        /**
+         * The first row at [path] (only folders when [dirOnly]), never a
+         * favourites row: scrolling to / collapsing up to a folder must land on
+         * the folder's own row in the tree.  -1 when there is none.
+         */
+        fun indexOfPath(rows: List<Row>, path: PathBytes, dirOnly: Boolean): Int =
+            rows.indexOfFirst { !it.isFavouriteRow && (!dirOnly || it.isDir()) && it.pathBytes == path }
     }
 }

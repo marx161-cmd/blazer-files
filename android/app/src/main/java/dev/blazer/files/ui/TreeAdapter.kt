@@ -58,6 +58,9 @@ class TreeAdapter(
     /** Rows of a server that makes thumbnails (an Immich place), or null. */
     var remoteThumb: ((Row) -> RemoteThumb?)? = null
 
+    /** One file row shown highlighted ("Show in other pane" on a file), or null. */
+    var highlight: PathBytes? = null
+
     private var rows: List<Row> = emptyList()
     private var checked: Selection = Selection()
     private var currentPath: PathBytes? = null
@@ -181,7 +184,8 @@ class TreeAdapter(
         holder.meta.text = metaText(row, dir)
         holder.meta.visibility = if (holder.meta.text.isNullOrEmpty()) View.GONE else View.VISIBLE
 
-        holder.itemView.isActivated = !row.isRootRow && row.isDir() && row.pathBytes == currentPath
+        holder.itemView.isActivated = !row.isRootRow &&
+            ((row.isDir() && row.pathBytes == currentPath) || (highlight != null && row.pathBytes == highlight))
 
         val loading = loadingPaths.contains(row.pathBytes)
         holder.progress.visibility = if (loading) View.VISIBLE else View.GONE

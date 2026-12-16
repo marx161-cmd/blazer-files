@@ -1845,6 +1845,25 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .show()
     }
 
+    /**
+     * "Show in other pane": two panes on screen (like the Pane control, the
+     * layout setting becomes "Dual pane"), the other pane opens [folder] and
+     * becomes the active one.
+     */
+    override fun onShowInOtherPane(source: PaneFragment, folder: SavedLocation, reveal: ByteArray?) {
+        if (isPicker()) return
+        val other = panes().first { it !== source }
+        if (!panes.dual) {
+            prefs.paneMode = 2
+            panes.setDual(true)
+        }
+        if (!other.openSaved(folder, reveal)) {
+            toast(getString(R.string.favourite_not_here))
+            return
+        }
+        onPaneTouched(if (other === paneA) 0 else 1)
+    }
+
     override fun onFavouritesChanged() {
         paneA.reloadFavourites()
         paneB.reloadFavourites()

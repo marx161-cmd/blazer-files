@@ -92,6 +92,11 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         fun onShareRequested(source: PaneFragment, row: Row?) {}
         /** The favourites changed (stored in the prefs): both panes show them. */
         fun onFavouritesChanged() {}
+        /**
+         * Open [folder] in the other pane (two panes on screen); [reveal] = a
+         * file name in it to scroll to and highlight.
+         */
+        fun onShowInOtherPane(source: PaneFragment, folder: SavedLocation, reveal: ByteArray?) {}
         /** A favourite's own menu: move up / down, remove ([available] = its place exists). */
         fun onFavouriteLongPress(source: PaneFragment, favourite: SavedLocation, available: Boolean) {}
     }
@@ -229,6 +234,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * scroll cannot be a `then` on one listing (review F3).
      */
     private var pendingScroll: PathBytes? = null
+
+    /**
+     * A file "Show in other pane" asked for: scrolled to once its row exists
+     * and highlighted while its folder is the current one.
+     */
+    private var pendingReveal: PathBytes? = null
+    private var revealed: PathBytes? = null
 
     val selection = Selection()
 
@@ -820,6 +832,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             selection.retainVisible(visible)
         }
         partialListing = truncated || (dirs[currentDir]?.model?.isPartial == true)
+        adapter.highlight = revealed?.takeIf { it.parent == currentDir }
         adapter.submit(
             out,
             selection,
@@ -834,6 +847,17 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         progressView.visibility = if (current?.loading == true) View.VISIBLE else View.GONE
         if (::pathText.isInitialized) renderPath()
         renderSelectionCount()
+        // A revealed file: scroll to it once its folder's rows exist.
+        pendingReveal?.let { target ->
+            val idx = rows.indexOfFirst { !it.isRootRow && !it.isSearchRow && it.pathBytes == target }
+            if (idx >= 0) {
+                pendingReveal = null
+                pendingScroll = null
+                (list.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(idx, list.height / 3)
+            } else if (dirs[target.parent ?: PathBytes.ROOT]?.error != null) {
+                pendingReveal = null
+            }
+        }
         // Scroll once the target's row exists (see `pendingScroll`).
         pendingScroll?.let { target ->
             if (rows.any { it.isDir() && it.pathBytes == target }) {
@@ -1444,6 +1468,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             }
             actions.add(getString(R.string.action_properties) to { selectOnly(row); host.onPropertiesRequested(this) })
             addFavouriteAction(row, actions)
+            addOtherPaneAction(row, actions)
             actions.add(getString(R.string.action_copy) to { selectOnly(row); host.onCopyRequested(this, false) })
             if (!row.isDir()) {
                 actions.add(getString(R.string.action_add_to_album) to {
@@ -1468,6 +1493,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         actions.add(getString(R.string.action_properties) to { selectOnly(row); host.onPropertiesRequested(this) })
         addFavouriteAction(row, actions)
+        addOtherPaneAction(row, actions)
         if (!inArchive) {
             actions.add(getString(R.string.action_rename) to { selectOnly(row); host.onRenameRequested(this) })
         }
@@ -1601,6 +1627,22 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
     }
 
+    /**
+     * "Show in other pane": a folder opens there, a file's folder opens there
+     * with the file highlighted.  Search hits too; not inside an archive or a
+     * SAF tree (the other pane could not read them), never in a picker.
+     */
+    private fun addOtherPaneAction(row: Row, actions: MutableList<Pair<String, () -> Unit>>) {
+        if (pickHandler != null || row.isRootRow) return
+        val kind = kindOfSelection(row)
+        val folder = if (row.isDir()) row.pathBytes else row.parentPath
+        val place = if (kind == Core.KIND_NET) placeFor(row.parentPath) else null
+        if (!SavedLocations.canSave(kind, place?.id, false, hostTreeOf(row.parentPath) >= 0)) return
+        val loc = SavedLocation.of(kind, place?.id, folder)
+        val reveal = if (row.isDir()) null else row.rawName
+        actions.add(getString(R.string.show_in_other_pane) to { host.onShowInOtherPane(this, loc, reveal) })
+    }
+
     private fun saveFavourites(list: List<SavedLocation>) {
         prefs.favourites = SavedLocations.encodeList(list)
         host.onFavouritesChanged()
@@ -1668,7 +1710,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * False when this pane has no row for it (a removed place, or a picker
      * that does not offer the place) — nothing changes then.
      */
-    fun openSaved(loc: SavedLocation): Boolean {
+    fun openSaved(loc: SavedLocation, reveal: ByteArray? = null): Boolean {
         if (!ready()) return false
         val place = if (loc.isNet) NetSession.place(loc.placeId) ?: return false else null
         val clean = PathRules.canonicalizeBytes(loc.path.bytes)?.let { PathBytes.of(it) } ?: return false
@@ -1698,6 +1740,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         expanded.add(clean)
         pendingScroll = clean
+        revealed = reveal?.let { clean.child(it) }
+        pendingReveal = revealed
         ensureDir(clean, force = true)
         syncWatch(clean)
         rebuildRows()

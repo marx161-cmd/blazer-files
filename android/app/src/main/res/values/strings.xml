@@ -149,6 +149,9 @@
     <string name="settings_title">Display</string>
     <string name="settings_row_height">Row height</string>
     <string name="settings_text_size">Text size</string>
+    <string name="settings_folder_counts">Folder item counts: %1$s</string>
+    <string name="settings_on">on</string>
+    <string name="settings_off">off</string>
     <string name="settings_small">Small</string>
     <string name="settings_medium">Medium</string>
     <string name="settings_large">Large</string>

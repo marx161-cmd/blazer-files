@@ -1598,11 +1598,26 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     }
 
     private fun showDisplayDialog() {
-        val items = arrayOf(getString(R.string.settings_row_height), getString(R.string.settings_text_size))
+        val items = arrayOf(
+            getString(R.string.settings_row_height),
+            getString(R.string.settings_text_size),
+            getString(
+                R.string.settings_folder_counts,
+                getString(if (prefs.folderCounts) R.string.settings_on else R.string.settings_off),
+            ),
+        )
         AlertDialog.Builder(this)
             .setTitle(R.string.settings_title)
             .setItems(items) { _, which ->
-                if (which == 0) showScaleDialog(true) else showScaleDialog(false)
+                when (which) {
+                    0 -> showScaleDialog(true)
+                    1 -> showScaleDialog(false)
+                    else -> {
+                        prefs.folderCounts = !prefs.folderCounts
+                        paneA.folderCountsChanged()
+                        paneB.folderCountsChanged()
+                    }
+                }
             }
             .show()
     }

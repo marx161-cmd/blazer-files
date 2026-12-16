@@ -343,6 +343,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         adapter = TreeAdapter(prefs, this)
         adapter.rowEnabled = { row -> pickHandler?.enabled(row) ?: true }
         adapter.rootSubtitle = { root -> rootSubtitle(root) }
+        // "12 items" under folder rows: bound rows only, counted off the main
+        // thread, a row that scrolls away cancels its count (FolderCounts).
+        adapter.folderCount = { row -> folderCountOf(row) }
+        adapter.folderCountCancel = { path -> folderCounts.cancel(path) }
         // Thumbnails for files this app reads itself (not places, archives or
         // root-daemon folders); a name that is not UTF-8 has no java.io path.
         adapter.thumbFile = { row ->
@@ -493,6 +497,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     override fun onDestroyView() {
         destroyed = true
+        folderCounts.clear()
         NetSession.removeListener(this)
         handler.removeCallbacksAndMessages(null)
         cancelSearch()
@@ -795,6 +800,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         relistDue.clear()
         selection.clear()
         forgetArchives()
+        folderCounts.clear()
     }
 
     private fun forgetArchives() {
@@ -1042,6 +1048,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     /** Common tail of a load: rebuild, run the caller's callback, honour a pending reload. */
     private fun finishLoad(node: DirNode, then: (() -> Unit)?) {
         if (destroyed) return
+        // A new listing of this folder: its own count is known now.  Its
+        // children's counts stay with it until a refresh (a watch event in a
+        // busy folder must not recount every visible subfolder).
+        node.model?.let { folderCounts.put(node.path, it.positions) } ?: folderCounts.forget(node.path)
         rebuildRows()
         then?.invoke()
         if (node.reloadPending) {
@@ -2122,6 +2132,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     fun setShowHidden(show: Boolean) {
         prefs.showHidden = show
+        folderCounts.clear()
         restartSort()
     }
 
@@ -2219,6 +2230,56 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         val now = folderSortList()
         val next = if (order == null) FolderSorts.clear(now, loc) else FolderSorts.set(now, loc, order)
         prefs.folderSorts = FolderSorts.encode(next)
+    }
+
+    // ------------------------------------------------------------------
+    // folder item counts (row extra)
+
+    private val folderCounts = FolderCounts { path -> onFolderCounted(path) }
+
+    /**
+     * The "N items" of a folder row, or null (off, not countable here, or not
+     * counted yet — then it is asked for).  Phone storage and the root daemon
+     * only: never one network round trip per row; not in archives, SAF trees
+     * or search hits.
+     */
+    private fun folderCountOf(row: Row): Int? {
+        if (!prefs.folderCounts || row.isRootRow || row.isSearchRow || !row.isDir()) return null
+        val path = row.pathBytes
+        folderCounts.get(path)?.let { return it }
+        if (folderCounts.known(path)) return null
+        // Its own listing is loaded (it is expanded): no extra work.
+        dirs[path]?.model?.let {
+            folderCounts.put(path, it.positions)
+            return it.positions
+        }
+        val kind = kindOfSelection(row)
+        if (kind != Core.KIND_LOCAL && kind != Core.KIND_ROOT) return null
+        if (hostTreeOf(row.parentPath) >= 0) return null
+        // The daemon is only used when it is already up (never a su prompt for a count).
+        if (kind == Core.KIND_ROOT && !RootSupport.isConfigured()) return null
+        folderCounts.request(path, Core.at(kind, path), prefs.showHidden)
+        return null
+    }
+
+    private fun onFolderCounted(path: PathBytes) {
+        if (destroyed || !ready()) return
+        val lm = list.layoutManager as? LinearLayoutManager ?: return
+        val first = lm.findFirstVisibleItemPosition()
+        val last = lm.findLastVisibleItemPosition()
+        if (first < 0 || last < first) return
+        for (i in first..minOf(last, rows.size - 1)) {
+            val r = rows[i]
+            if (!r.isRootRow && !r.isSearchRow && r.isDir() && r.pathBytes == path) {
+                adapter.notifyItemChanged(i, TreeAdapter.PAYLOAD_COUNT)
+            }
+        }
+    }
+
+    /** The Display dialog switched folder counts on or off. */
+    fun folderCountsChanged() {
+        folderCounts.clear()
+        if (ready()) adapter.notifyDataSetChanged()
     }
 
     /** Re-sort every listed folder (a per-folder order changed). */
@@ -2529,6 +2590,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 }
             }
         }
+        // Refresh re-takes the folder counts of what it lists again.
+        folderCounts.forgetChildrenOf(currentDir)
+        for (path in expanded) folderCounts.forgetChildrenOf(path)
         ensureDir(currentDir, force = true)
         for (path in expanded) {
             dirs[path]?.let { ensureDir(it.path, force = true) }

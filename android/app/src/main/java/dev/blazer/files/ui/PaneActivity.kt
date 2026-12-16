@@ -208,6 +208,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             // is the browser's job, so its menu item stays out here.
             menu.removeItem(R.id.menu_add_place)
             menu.removeItem(R.id.menu_sorter)
+            // A picker returns what the caller asked for: no bulk ticks that
+            // could turn a one-file request into several files of any type.
+            menu.removeItem(R.id.menu_select_pattern)
+            menu.removeItem(R.id.menu_select_invert)
         }
         return true
     }
@@ -219,8 +223,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         R.id.menu_panes -> { togglePaneLayout(); true }
         R.id.menu_holo -> { showHoloDialog(); true }
         R.id.menu_add_place -> { showPlaceDialog(); true }
-        R.id.menu_select_pattern -> { showPatternDialog(); true }
-        R.id.menu_select_invert -> { activeFragment().invertSelection(); true }
+        R.id.menu_select_pattern -> { if (!isPicker()) showPatternDialog(); true }
+        R.id.menu_select_invert -> { if (!isPicker()) activeFragment().invertSelection(); true }
         R.id.menu_sorter -> { sorter().showRules(); true }
         else -> super.onOptionsItemSelected(item)
     }
@@ -378,8 +382,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             val pane = actingFragment()
             if (pane.selectedItems().isEmpty()) pane.selectAllVisible() else pane.clearSelection()
         }
-        // Long press: the other selection actions (select by pattern, invert).
-        findViewById<View>(R.id.strip_select_all).setOnLongClickListener { showSelectionActions(); true }
+        // Long press: the other selection actions (select by pattern, invert);
+        // never in the picker.
+        if (!isPicker()) {
+            findViewById<View>(R.id.strip_select_all).setOnLongClickListener { showSelectionActions(); true }
+        }
         findViewById<View>(R.id.strip_switch).setOnClickListener { onPaneSwiped() }
         updatePasteVisibility()
     }
@@ -1324,6 +1331,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     /** Select by pattern / invert selection (long press on "All"). */
     private fun showSelectionActions() {
+        if (isPicker()) return
         val items = arrayOf(getString(R.string.select_by_pattern), getString(R.string.select_invert))
         AlertDialog.Builder(this)
             .setItems(items) { _, which ->
@@ -1338,6 +1346,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      * the dialog stays open when nothing matched.
      */
     private fun showPatternDialog() {
+        if (isPicker()) return
         val pane = activeFragment()
         val input = EditText(this)
         input.setSingleLine(true)

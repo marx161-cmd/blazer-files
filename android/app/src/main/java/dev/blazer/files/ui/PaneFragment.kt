@@ -41,6 +41,8 @@ import dev.blazer.files.logic.NativeHandle
 import dev.blazer.files.logic.PaneState
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.PathRules
+import dev.blazer.files.logic.PickSelectRules
+import dev.blazer.files.logic.RowSelection
 import dev.blazer.files.logic.Selection
 import dev.blazer.files.logic.SelectionEntry
 import dev.blazer.files.logic.TreeBuilder
@@ -95,6 +97,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         fun onSelectionChanged()
         /** True when the row may be picked (used to dim the others). */
         fun enabled(row: Row): Boolean
+
+        /** True when All / pattern / invert may tick several rows (a multi-select picker). */
+        fun allowsBulk(): Boolean
     }
 
     private class DirNode(val path: PathBytes, val hostTree: Int, val kind: Int) {
@@ -1832,12 +1837,32 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         return PaneLocation(kind, currentDir, spec)
     }
 
+    /**
+     * Null when the bulk actions may run here, else the refusal: a picker
+     * that asked for one document has none ([PickSelectRules.bulkAllowed]).
+     */
+    private fun bulkProblem(): String? {
+        val ph = pickHandler
+        if (!PickSelectRules.bulkAllowed(ph != null, ph?.allowsBulk() == true)) return "Pick one file"
+        if (partialListing) return "No: only part of this folder is listed"
+        return null
+    }
+
+    /** The row filter of every bulk action: in a picker, only types the caller accepts. */
+    private fun bulkRowAllowed(): (RowSelection) -> Boolean {
+        val ph = pickHandler ?: return { true }
+        return { r ->
+            val row = r as? Row
+            row != null && PickSelectRules.rowAllowed(row.isDir(), ph.enabled(row))
+        }
+    }
+
     fun selectAllVisible() {
-        if (partialListing) {
-            toast("No: only part of this folder is listed")
+        bulkProblem()?.let {
+            toast(it)
             return
         }
-        selection.selectAllIn(currentDir, rows, dirs[currentDir]?.visible, currentKind())
+        selection.selectAllIn(currentDir, rows, dirs[currentDir]?.visible, currentKind(), bulkRowAllowed())
         renderSelectionCount()
         adapter.setChecked(selection)
         pickHandler?.onSelectionChanged()
@@ -1849,12 +1874,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * listed (refused like Select all).
      */
     fun selectByPattern(pattern: String): Int {
-        if (partialListing) {
-            toast("No: only part of this folder is listed")
+        bulkProblem()?.let {
+            toast(it)
             return -1
         }
         val n = selection.selectMatchingIn(
             currentDir, rows, dirs[currentDir]?.visible, currentKind(), NamePattern.matcher(pattern),
+            bulkRowAllowed(),
         )
         renderSelectionCount()
         adapter.setChecked(selection)
@@ -1864,11 +1890,11 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     /** Invert the ticks among the current folder's rows. */
     fun invertSelection() {
-        if (partialListing) {
-            toast("No: only part of this folder is listed")
+        bulkProblem()?.let {
+            toast(it)
             return
         }
-        selection.invertIn(currentDir, rows, dirs[currentDir]?.visible, currentKind())
+        selection.invertIn(currentDir, rows, dirs[currentDir]?.visible, currentKind(), bulkRowAllowed())
         renderSelectionCount()
         adapter.setChecked(selection)
         pickHandler?.onSelectionChanged()

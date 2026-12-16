@@ -114,10 +114,12 @@ class Selection {
         rows: List<RowSelection>,
         visible: Set<BytesKey>? = null,
         kind: Int = 0,
+        allowed: (RowSelection) -> Boolean = { true },
     ) {
         for (row in rows) {
             if (row.parentPath != dir) continue
             if (visible != null && !visible.contains(BytesKey(row.rawName))) continue
+            if (!allowed(row)) continue
             add(SelectionEntry(row.parentPath, row.rawName, row.isDir(), row.listingModel, row.entryIndex, kind))
         }
     }
@@ -133,11 +135,13 @@ class Selection {
         visible: Set<BytesKey>?,
         kind: Int,
         matches: (String) -> Boolean,
+        allowed: (RowSelection) -> Boolean = { true },
     ): Int {
         var n = 0
         for (row in rows) {
             if (row.parentPath != dir) continue
             if (visible != null && !visible.contains(BytesKey(row.rawName))) continue
+            if (!allowed(row)) continue
             if (!matches(String(row.rawName, Charsets.UTF_8))) continue
             add(SelectionEntry(row.parentPath, row.rawName, row.isDir(), row.listingModel, row.entryIndex, kind))
             n++
@@ -147,12 +151,20 @@ class Selection {
 
     /**
      * Invert the ticks among the visible direct children of [dir]; ticks in
-     * other folders are left alone.
+     * other folders are left alone.  A row [allowed] refuses is never ticked
+     * (and an existing tick on it stays as it is).
      */
-    fun invertIn(dir: PathBytes, rows: List<RowSelection>, visible: Set<BytesKey>?, kind: Int) {
+    fun invertIn(
+        dir: PathBytes,
+        rows: List<RowSelection>,
+        visible: Set<BytesKey>?,
+        kind: Int,
+        allowed: (RowSelection) -> Boolean = { true },
+    ) {
         for (row in rows) {
             if (row.parentPath != dir) continue
             if (visible != null && !visible.contains(BytesKey(row.rawName))) continue
+            if (!allowed(row)) continue
             toggle(SelectionEntry(row.parentPath, row.rawName, row.isDir(), row.listingModel, row.entryIndex, kind))
         }
     }

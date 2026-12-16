@@ -13,6 +13,7 @@ import dev.blazer.files.Core
 import dev.blazer.files.R
 import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.host.HostSource
+import dev.blazer.files.logic.PickSelectRules
 import dev.blazer.files.logic.NetworkGate
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.PhotoPickRules
@@ -265,6 +266,8 @@ open class PickActivity : PaneActivity() {
                 val mime = mimeOf(row)
                 return MimeMatch.matchesAny(mimeFilters, mime)
             }
+
+            override fun allowsBulk(): Boolean = allowMultiple
         }
         panes().forEach { it.pickHandler = pickHandler }
         // Root rows stay: phase 2b exists so a picker can reach Termux home,
@@ -304,6 +307,17 @@ open class PickActivity : PaneActivity() {
             if (!query.isNullOrBlank()) activeFragment().startSearch(query)
         }
         updateSummary()
+    }
+
+    /** [mimeOf] for a ticked entry that has no row any more. */
+    private fun filterMimeOf(path: PathBytes, nameBytes: ByteArray): String {
+        val name = String(nameBytes, Charsets.UTF_8)
+        val display = path.display
+        if (display.startsWith(HostRegistry.PREFIX)) {
+            return HostSource.mimeFor(HostRegistry.treeOf(display), display)
+                ?: dev.blazer.files.wire.MimeGuess.of(name)
+        }
+        return dev.blazer.files.wire.MimeGuess.of(name)
     }
 
     private fun mimeOf(row: Row): String? {
@@ -383,6 +397,9 @@ open class PickActivity : PaneActivity() {
         val selected = pane.selectedItems()
         val uris = ArrayList<Uri>()
         val mimes = ArrayList<String?>()
+        // The type each returned file has in the picker's own filter (the
+        // same answer `enabled` gives its row).
+        val accepted = ArrayList<Boolean>()
         // The single-document grant mirrors the tree grant: a place gets WRITE
         // only when its transport passed the write round-trip, so a read-only
         // place never hands out permission its provider would refuse.  A mixed
@@ -400,6 +417,7 @@ open class PickActivity : PaneActivity() {
                 resolveUri(row.pathBytes, kind)?.let {
                     uris.add(it)
                     mimes.add(mimeOf(row))
+                    accepted.add(MimeMatch.matchesAny(mimeFilters, mimeOf(row)))
                     noteWrite(row.pathBytes, kind)
                 }
             }
@@ -417,6 +435,7 @@ open class PickActivity : PaneActivity() {
                 resolveUri(item.pathBytes, item.kind)?.let {
                     uris.add(it)
                     mimes.add(mimeOfItem(item.nameBytes))
+                    accepted.add(MimeMatch.matchesAny(mimeFilters, filterMimeOf(item.pathBytes, item.nameBytes)))
                     noteWrite(item.pathBytes, item.kind)
                 }
             }
@@ -426,6 +445,15 @@ open class PickActivity : PaneActivity() {
                 if (mode == MODE_TREE) getString(R.string.picker_blocked)
                 else "This file cannot be returned as a document"
             )
+            return
+        }
+        // Whatever ticked them: one file unless the caller allowed several,
+        // and every file of a type the caller asked for.
+        PickSelectRules.resultProblem(
+            allowMultiple,
+            accepted,
+        )?.let {
+            toast(it)
             return
         }
         val result = Intent()

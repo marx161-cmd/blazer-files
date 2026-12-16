@@ -58,6 +58,9 @@ object SorterStore {
 
     fun rules(context: Context): List<SortRuleSpec> = store(context).rules()
 
+    /** Stored lines of a newer app's rules: not loaded, kept as they are (S5). */
+    fun newerCount(context: Context): Int = store(context).unknownLines().size
+
     fun save(context: Context, rule: SortRuleSpec) = store(context).save(rule)
 
     fun remove(context: Context, id: Long) = store(context).remove(id)
@@ -181,6 +184,11 @@ class SorterUi(
         lastDeleted?.let { gone ->
             labels.add(ctx.getString(R.string.sorter_undo_delete, gone.name))
             actions.add { restoreDeleted(gone) }
+        }
+        val newer = SorterStore.newerCount(ctx)
+        if (newer > 0) {
+            labels.add(ctx.resources.getQuantityString(R.plurals.sorter_rules_newer, newer, newer))
+            actions.add { showRules() }
         }
         labels.add(ctx.getString(R.string.sorter_import))
         actions.add { importRules() }

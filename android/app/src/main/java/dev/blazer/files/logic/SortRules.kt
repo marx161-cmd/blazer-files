@@ -144,9 +144,10 @@ data class SortRuleSpec(
     }
 
     /**
-     * One line for the store (version 4; version 1-3 lines still decode).  A
-     * version-4 line may carry MORE fields than this app writes (a newer
-     * app's): they are ignored, the known ones still read.
+     * One line for the store (version 4; version 1-3 lines still decode).
+     * A line of an unknown version or field count (a newer app's) is never
+     * read as a rule — it could only be read as a broader one — and is kept
+     * verbatim by [RuleStore] so a downgrade does not lose it.
      */
     fun encode(): String = listOf(
         STORE_VERSION.toString(), id.toString(), name, source, flag(recursive), action.name, dest, template,
@@ -191,8 +192,11 @@ data class SortRuleSpec(
         /** The store line version [encode] writes. */
         const val STORE_VERSION = 4
 
-        /** Fields a version-4 line has at least (a newer app may write more). */
-        private const val V4_FIELDS = 25
+        /**
+         * The exact field counts of every known store version: 1 = 12,
+         * 2 = 14, 3 = 24, 4 = 25 (the first round-4 lines) or 26 (+ schedule).
+         */
+        private val KNOWN_FIELDS = mapOf("1" to setOf(12), "2" to setOf(14), "3" to setOf(24), "4" to setOf(25, 26))
 
         /** The kinds fs-sort knows (`fs_sort::Kind`). */
         val KINDS = listOf("Image", "Video", "Audio", "Document", "Archive", "Apk")
@@ -234,10 +238,15 @@ data class SortRuleSpec(
 
         fun decode(line: String): SortRuleSpec? = runCatching {
             val f = line.split('\t').map { URLDecoder.decode(it, "UTF-8") }
-            val v4 = f.size >= V4_FIELDS && f[0] == "4"
-            val v3 = v4 || (f.size == 24 && f[0] == "3")
-            val v2 = v3 || (f.size == 14 && f[0] == "2")
-            if (!v2 && (f.size != 12 || f[0] != "1")) return null
+            // S5: exactly a known version's field count, else not a rule
+            if (f.size !in KNOWN_FIELDS[f[0]].orEmpty()) return null
+            val v4 = f[0] == "4"
+            val v3 = v4 || f[0] == "3"
+            val v2 = v3 || f[0] == "2"
+            // a schedule this app cannot read is a newer app's: not loaded
+            // (it would otherwise run by hand only, or lose its schedule on save)
+            val scheduleField = if (v4) f.getOrNull(25).orEmpty() else ""
+            if (scheduleField.isNotEmpty() && SortSchedule.decode(scheduleField) == null) return null
             SortRuleSpec(
                 id = f[1].toLong(),
                 name = f[2],
@@ -265,7 +274,7 @@ data class SortRuleSpec(
                 mirror = v3 && f[23] == "1",
                 primaryRun = v4 && f[24] == "1",
                 // round 4, later field: absent in the first version-4 lines
-                schedule = if (v4) f.getOrNull(25)?.let { SortSchedule.decode(it) } else null,
+                schedule = if (scheduleField.isNotEmpty()) SortSchedule.decode(scheduleField) else null,
             )
         }.getOrNull()
 
@@ -517,10 +526,18 @@ class RuleStore(private val read: () -> String, private val write: (String) -> U
 
     fun rules(): List<SortRuleSpec> = parse(read())
 
+    /**
+     * Stored lines this app cannot read as a rule (a newer app's version or
+     * field count): never loaded, kept verbatim on every write.
+     */
+    fun unknownLines(): List<String> = unknown(read())
+
     /** Applies [change] to the current list and stores the result, atomically. */
     fun <T> update(change: (List<SortRuleSpec>) -> Pair<List<SortRuleSpec>, T>): T = synchronized(LOCK) {
-        val (list, out) = change(rules())
-        write(list.sortedBy { it.id }.joinToString("\n") { it.encode() })
+        val text = read()
+        val kept = unknown(text)
+        val (list, out) = change(parse(text))
+        write((list.sortedBy { it.id }.map { it.encode() } + kept).joinToString("\n"))
         out
     }
 
@@ -541,13 +558,14 @@ class RuleStore(private val read: () -> String, private val write: (String) -> U
      * stored.
      */
     fun add(rule: SortRuleSpec, keepId: Boolean = false, uniqueName: Boolean = true): SortRuleSpec = update { l ->
-        val id = if (keepId && l.none { it.id == rule.id }) rule.id else nextIdOf(l)
+        val taken = l.map { it.id } + unknownIds(read())
+        val id = if (keepId && rule.id !in taken) rule.id else nextIdOf(taken)
         val name = if (uniqueName) freeName(rule.name, l.map { it.name }) else rule.name
         val stored = rule.copy(id = id, name = name)
         (l + stored) to stored
     }
 
-    fun nextId(): Long = nextIdOf(rules())
+    fun nextId(): Long = read().let { nextIdOf(parse(it).map { r -> r.id } + unknownIds(it)) }
 
     companion object {
         /** One lock for every instance: they all front the same preferences string. */
@@ -556,7 +574,16 @@ class RuleStore(private val read: () -> String, private val write: (String) -> U
         fun parse(text: String): List<SortRuleSpec> =
             text.lines().filter { it.isNotBlank() }.mapNotNull { SortRuleSpec.decode(it) }
 
-        private fun nextIdOf(l: List<SortRuleSpec>) = (l.maxOfOrNull { it.id } ?: 0L) + 1
+        /** The lines of [text] that are not rules this app reads (kept as they are). */
+        fun unknown(text: String): List<String> =
+            text.lines().filter { it.isNotBlank() && SortRuleSpec.decode(it) == null }
+
+        /** The ids of the [unknown] lines, where readable: never handed out again. */
+        private fun unknownIds(text: String): List<Long> = unknown(text).mapNotNull {
+            runCatching { URLDecoder.decode(it.split('\t')[1], "UTF-8").toLong() }.getOrNull()
+        }
+
+        private fun nextIdOf(ids: List<Long>) = (ids.maxOrNull() ?: 0L) + 1
 
         /** [name], or `name (2)`, `name (3)`… — the first not in [taken]. */
         fun freeName(name: String, taken: Collection<String>): String {

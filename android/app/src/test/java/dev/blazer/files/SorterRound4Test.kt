@@ -17,7 +17,7 @@ import java.time.ZonedDateTime
 
 /**
  * Round 4 of the sorter: the main-button setting, schedules, the store line
- * version 4 (older lines still read; a newer app's extra fields are ignored)
+ * version 4 (older lines still read; a newer app's lines are kept, never read)
  * and imports that refuse what this app does not know.
  */
 class SorterRound4Test {
@@ -65,8 +65,11 @@ class SorterRound4Test {
         // the same rule as a version-3 line (24 fields): no main-button setting
         val v3 = enc(listOf("3") + f.subList(1, 24))
         assertEquals(r.copy(primaryRun = false), SortRuleSpec.decode(v3))
-        // a newer app's version-4 line with more fields: the known ones read
-        assertEquals(r, SortRuleSpec.decode(r.encode() + "\tfuture\tmore"))
+        // S5: a newer app's version-4 line with more fields is NOT a rule
+        // (the extra fields might narrow it; read without them it is broader)
+        assertNull(SortRuleSpec.decode(r.encode() + "\tfuture\tmore"))
+        // the first round-4 lines had 25 fields (no schedule): they read
+        assertEquals(r, SortRuleSpec.decode(enc(f.subList(0, 25))))
         // a short version-4 line or an unknown version: unreadable
         assertNull(SortRuleSpec.decode(enc(listOf("4") + f.subList(1, 20))))
         assertNull(SortRuleSpec.decode(enc(listOf("9") + f.drop(1))))

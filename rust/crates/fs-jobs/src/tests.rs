@@ -169,6 +169,8 @@ struct TestBackend {
     read_delay: Option<Duration>,
     fail_after: Option<usize>,
     panic_on: std::sync::Mutex<Option<BPath>>,
+    /// `remove` of exactly this path fails with AccessDenied.
+    fail_remove: std::sync::Mutex<Option<BPath>>,
     log: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -179,6 +181,7 @@ impl TestBackend {
             read_delay,
             fail_after,
             panic_on: std::sync::Mutex::new(None),
+            fail_remove: std::sync::Mutex::new(None),
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -233,6 +236,9 @@ impl Backend for TestBackend {
     }
     fn remove(&self, p: &BPath, is_dir: bool, cx: &OpCtx<'_>) -> Result<(), FsError> {
         self.log(format!("remove {}", p.display_lossy()));
+        if self.fail_remove.lock().unwrap().as_ref() == Some(p) {
+            return Err(FsError::at(fs_types::FsErrorKind::AccessDenied, Some(p.clone())));
+        }
         self.inner.remove(p, is_dir, cx)
     }
     fn remove_tree(
@@ -1414,4 +1420,509 @@ fn p9_failed_source_unlink_after_replace_keeps_the_new_target() {
         b"NEW",
         "the new target must not be undone after an atomic replace"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Round 4: per-item outcomes, submit-time policy and targets, pre-scan
+
+mod outcomes {
+    use super::*;
+    use crate::outcome::{ItemOutcome, Presence, Resolution, SkipWhy};
+    use crate::spec::{policy, JobOptions, TargetOverride};
+
+    /// Host tree 1 = the fault backend (sources), Local = destinations.
+    fn host_env(
+        read_delay: Option<Duration>,
+        fail_after: Option<usize>,
+    ) -> (tempfile::TempDir, Arc<TestBackend>, JobEngine) {
+        let dir = tmp();
+        let backend = Arc::new(TestBackend::new(read_delay, fail_after));
+        let registry = Arc::new(Registry::new());
+        registry.register(RootSpec::Local, Arc::new(LocalBackend::new()));
+        registry.register(RootSpec::Host { tree: 1 }, Arc::clone(&backend) as Arc<dyn Backend>);
+        (dir, backend, JobEngine::new(registry, 1))
+    }
+
+    fn copy(sources: Vec<Location>, dst: &std::path::Path) -> JobSpec {
+        JobSpec::Copy { sources, target_dir: loc(dst), preserve: Preserve::Basic }
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn keep_both_folder_with_a_failed_child_records_the_renamed_destination() {
+        // Reads fail after 2 bytes: "a" copies, "bbbbbb" fails.
+        let (t, _b, engine) = host_env(None, Some(2));
+        let src = t.path().join("src/dir");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a"), b"a").unwrap();
+        std::fs::write(src.join("b"), b"bbbbbb").unwrap();
+        let dst = t.path().join("dst");
+        std::fs::create_dir_all(dst.join("dir")).unwrap();
+        std::fs::write(dst.join("dir/own"), b"user's").unwrap();
+
+        let id = engine.submit(copy(vec![faulty_source(&src)], &dst));
+        let (q1, rec) = wait_parked(&engine, id);
+        assert_eq!(rec.kind, Q_CONFLICT);
+        answer_job(&engine, id, q1, Answer::KeepBoth { all: true });
+        let (q2, rec2) = wait_next_question(&engine, id, Some(q1));
+        assert_eq!(rec2.kind, Q_ERROR);
+        answer_job(&engine, id, q2, Answer::Skip { all: true });
+        assert_eq!(wait_finished(&engine, id), STATE_DONE);
+
+        let r = engine.item_report(id).unwrap();
+        assert!(r.recorded);
+        assert_eq!(r.items.len(), 1);
+        let top = &r.items[0];
+        assert!(top.top_level);
+        assert_eq!(top.outcome, ItemOutcome::Done);
+        assert!(!top.complete, "a child failed");
+        assert_eq!(top.resolution, Resolution::Renamed);
+        assert_eq!(top.dst, Some(bp(&dst.join("dir (1)"))));
+        assert_eq!(top.unfinished_descendants, 1);
+        assert!(!r.truncated);
+        assert_eq!(r.descendants.len(), 1);
+        let d = &r.descendants[0];
+        assert_eq!(d.src, bp(&src.join("b")));
+        assert_eq!(d.dst, Some(bp(&dst.join("dir (1)/b"))), "the failed child belongs in dir (1)");
+        assert!(matches!(d.outcome, ItemOutcome::Failed { .. }));
+        assert_eq!(d.src_state, Presence::Present);
+        assert_eq!(d.dst_state, Presence::Absent);
+        assert_eq!(r.policy & policy::KEEP_BOTH_ALL, policy::KEEP_BOTH_ALL);
+        assert_eq!(names(&dst.join("dir")), vec!["own"], "the user's folder is untouched");
+
+        // The retry: exactly that child, to its recorded destination.
+        let (_t2, engine2) = local_env();
+        let id2 = engine2.submit_with(
+            copy(vec![loc(&src.join("b"))], &dst),
+            JobOptions {
+                policy: r.policy,
+                targets: vec![Some(TargetOverride { path: d.dst.clone().unwrap(), replace: false })],
+            },
+        );
+        assert_eq!(wait_finished(&engine2, id2), STATE_DONE, "{:?}", engine2.job_error(id2));
+        assert_eq!(std::fs::read(dst.join("dir (1)/b")).unwrap(), b"bbbbbb");
+        assert_eq!(names(&dst.join("dir (1)")), vec!["a", "b"]);
+        assert_eq!(names(&dst.join("dir")), vec!["own"]);
+        assert_eq!(names(&dst), vec!["dir", "dir (1)"]);
+        let r2 = engine2.item_report(id2).unwrap();
+        assert_eq!(r2.items[0].outcome, ItemOutcome::Done);
+        assert_eq!(r2.items[0].resolution, Resolution::New);
+    }
+
+    #[test]
+    fn merge_into_an_existing_folder_records_existing_and_a_replace_retry_asks_nothing() {
+        let (t, _b, engine) = host_env(None, Some(2));
+        let src = t.path().join("src/dir");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("ok"), b"o").unwrap();
+        std::fs::write(src.join("bad"), b"bad bytes").unwrap();
+        let dst = t.path().join("dst");
+        std::fs::create_dir_all(dst.join("dir")).unwrap();
+
+        let id = engine.submit(copy(vec![faulty_source(&src)], &dst));
+        let (q1, _) = wait_parked(&engine, id);
+        answer_job(&engine, id, q1, Answer::Merge { all: false });
+        answer_errors_until_done(&engine, id, Some(q1));
+        let r = engine.item_report(id).unwrap();
+        let top = &r.items[0];
+        assert_eq!(top.resolution, Resolution::Existing);
+        assert_eq!(top.dst, Some(bp(&dst.join("dir"))));
+        assert!(!top.complete);
+        assert_eq!(r.descendants.len(), 1);
+        assert_eq!(r.descendants[0].dst, Some(bp(&dst.join("dir/bad"))));
+        assert_eq!(r.policy & policy::MERGE_ALL, 0, "a single Merge is not sticky");
+
+        // Re-submitting the whole folder with replace = merge: no question.
+        let (_t2, engine2) = local_env();
+        let id2 = engine2.submit_with(
+            copy(vec![loc(&src)], &dst),
+            JobOptions {
+                policy: 0,
+                targets: vec![Some(TargetOverride { path: bp(&dst.join("dir")), replace: true })],
+            },
+        );
+        // The child "ok" now conflicts (FileOntoFile) and is asked: only the
+        // folder itself was answered.  Skip it.
+        let (q, rec) = wait_parked(&engine2, id2);
+        assert_eq!(rec.kind, Q_CONFLICT);
+        assert_eq!(rec.src_name, b"ok".to_vec());
+        answer_job(&engine2, id2, q, Answer::Skip { all: false });
+        assert_eq!(wait_finished(&engine2, id2), STATE_DONE);
+        assert_eq!(std::fs::read(dst.join("dir/bad")).unwrap(), b"bad bytes");
+        let r2 = engine2.item_report(id2).unwrap();
+        assert_eq!(r2.items[0].resolution, Resolution::Existing);
+        assert_eq!(r2.descendants.len(), 1);
+        assert_eq!(r2.descendants[0].outcome, ItemOutcome::Skipped(SkipWhy::Conflict));
+    }
+
+    #[test]
+    fn replace_all_and_skip_all_policies_are_reported_and_honoured_at_submit() {
+        let (t, engine) = local_env();
+        let src = t.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for n in ["x", "y"] {
+            std::fs::write(src.join(n), b"NEW").unwrap();
+        }
+        let dst = t.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        for n in ["x", "y"] {
+            std::fs::write(dst.join(n), b"OLD").unwrap();
+        }
+        let id = engine.submit(copy(vec![loc(&src.join("x"))], &dst));
+        let (q, _) = wait_parked(&engine, id);
+        answer_job(&engine, id, q, Answer::Replace { all: true });
+        assert_eq!(wait_finished(&engine, id), STATE_DONE);
+        let r = engine.item_report(id).unwrap();
+        assert_eq!(r.items[0].outcome, ItemOutcome::Done);
+        assert_eq!(r.items[0].resolution, Resolution::Existing);
+        assert_eq!(r.policy, policy::REPLACE_ALL);
+
+        // A job submitted with that policy replaces without asking.
+        let id2 = engine.submit_with(
+            copy(vec![loc(&src.join("y"))], &dst),
+            JobOptions { policy: r.policy, targets: Vec::new() },
+        );
+        assert_eq!(wait_finished(&engine, id2), STATE_DONE);
+        assert_eq!(std::fs::read(dst.join("y")).unwrap(), b"NEW");
+
+        // Skip all: the conflict is the user's own decision.
+        std::fs::write(dst.join("y"), b"OLD").unwrap();
+        let id3 = engine.submit_with(
+            copy(vec![loc(&src.join("y"))], &dst),
+            JobOptions { policy: policy::SKIP_REPLACE_ALL, targets: Vec::new() },
+        );
+        assert_eq!(wait_finished(&engine, id3), STATE_DONE);
+        assert_eq!(std::fs::read(dst.join("y")).unwrap(), b"OLD");
+        let r3 = engine.item_report(id3).unwrap();
+        assert_eq!(r3.items[0].outcome, ItemOutcome::Skipped(SkipWhy::Conflict));
+        assert_eq!(r3.policy, policy::SKIP_REPLACE_ALL);
+    }
+
+    #[test]
+    fn a_target_list_of_the_wrong_length_fails_the_job() {
+        let (t, engine) = local_env();
+        std::fs::write(t.path().join("a"), b"a").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        let id = engine.submit_with(
+            copy(vec![loc(&t.path().join("a"))], &dst),
+            JobOptions { policy: 0, targets: vec![None, None] },
+        );
+        assert_eq!(wait_finished(&engine, id), STATE_FAILED);
+        assert!(names(&dst).is_empty());
+    }
+
+    #[test]
+    fn same_name_sources_from_two_folders_get_one_record_each() {
+        let (t, engine) = local_env();
+        for d in ["A", "B"] {
+            std::fs::create_dir_all(t.path().join(d)).unwrap();
+            std::fs::write(t.path().join(d).join("x.jpg"), d.as_bytes()).unwrap();
+        }
+        let dst = t.path().join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let id = engine.submit(copy(
+            vec![loc(&t.path().join("A/x.jpg")), loc(&t.path().join("B/x.jpg"))],
+            &dst,
+        ));
+        let (q, _) = wait_parked(&engine, id);
+        answer_job(&engine, id, q, Answer::KeepBoth { all: false });
+        assert_eq!(wait_finished(&engine, id), STATE_DONE);
+        let r = engine.item_report(id).unwrap();
+        assert_eq!(r.items[0].src, bp(&t.path().join("A/x.jpg")));
+        assert_eq!(r.items[0].dst, Some(bp(&dst.join("x.jpg"))));
+        assert_eq!(r.items[0].resolution, Resolution::New);
+        assert_eq!(r.items[1].src, bp(&t.path().join("B/x.jpg")));
+        assert_eq!(r.items[1].dst, Some(bp(&dst.join("x (1).jpg"))));
+        assert_eq!(r.items[1].resolution, Resolution::Renamed);
+        assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Done && i.complete));
+    }
+
+    #[test]
+    fn cancel_mid_file_records_cancelled_without_a_partial_destination_and_later_items_not_started() {
+        let (t, _b, engine) = host_env(Some(Duration::from_millis(2)), None);
+        let big = t.path().join("big.bin");
+        std::fs::write(&big, vec![9u8; 4 * 1024 * 1024]).unwrap();
+        let later = t.path().join("later.txt");
+        std::fs::write(&later, b"l").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        let id = engine.submit(copy(vec![faulty_source(&big), faulty_source(&later)], &dst));
+        assert!(wait_until(
+            || engine.snapshot(id).map(|s| s.bytes_done > 0).unwrap_or(false),
+            Duration::from_secs(10)
+        ));
+        engine.cancel(id);
+        assert_eq!(wait_finished(&engine, id), STATE_CANCELLED);
+        let r = engine.item_report(id).unwrap();
+        assert_eq!(r.items[0].outcome, ItemOutcome::Cancelled);
+        assert_eq!(r.items[0].dst, Some(bp(&dst.join("big.bin"))));
+        assert_eq!(r.items[0].dst_state, Presence::Absent, "the partial copy is removed");
+        assert_eq!(r.items[0].src_state, Presence::Present);
+        assert_eq!(r.items[1].outcome, ItemOutcome::NotStarted);
+        assert_eq!(r.items[1].dst, Some(bp(&dst.join("later.txt"))));
+        assert!(names(&dst).is_empty());
+    }
+
+    #[test]
+    fn cancel_mid_folder_records_the_file_in_progress_and_every_child_not_reached() {
+        let (t, _b, engine) = host_env(Some(Duration::from_millis(2)), None);
+        let src = t.path().join("dir");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.bin"), vec![1u8; 4 * 1024 * 1024]).unwrap();
+        std::fs::write(src.join("z.txt"), b"z").unwrap();
+        std::fs::write(src.join("sub/s.txt"), b"s").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        let id = engine.submit(copy(vec![faulty_source(&src)], &dst));
+        // More than the two 1-byte files: a.bin is in progress.
+        assert!(wait_until(
+            || engine.snapshot(id).map(|s| s.bytes_done > 1024).unwrap_or(false),
+            Duration::from_secs(10)
+        ));
+        engine.cancel(id);
+        assert_eq!(wait_finished(&engine, id), STATE_CANCELLED);
+        let r = engine.item_report(id).unwrap();
+        let top = &r.items[0];
+        assert_eq!(top.outcome, ItemOutcome::Cancelled);
+        assert!(!top.complete);
+        assert_eq!(top.dst, Some(bp(&dst.join("dir"))));
+        assert_eq!(top.dst_state, Presence::Present);
+        // Every child of `dir` is unfinished: the one in progress, the rest
+        // never reached (the listing order is the backend's).
+        let mut srcs: Vec<BPath> = r.descendants.iter().map(|d| d.src.clone()).collect();
+        srcs.sort();
+        let mut want = vec![bp(&src.join("a.bin")), bp(&src.join("sub")), bp(&src.join("z.txt"))];
+        want.sort();
+        // Children copied before a.bin started (small ones listed first) are
+        // done and absent from the list; a.bin itself must be there.
+        assert!(srcs.contains(&bp(&src.join("a.bin"))), "{srcs:?}");
+        assert!(srcs.iter().all(|s| want.contains(s)), "{srcs:?}");
+        let a = r.descendants.iter().find(|d| d.src == bp(&src.join("a.bin"))).unwrap();
+        assert_eq!(a.outcome, ItemOutcome::Cancelled);
+        assert_eq!(a.dst, Some(bp(&dst.join("dir/a.bin"))));
+        assert_eq!(a.dst_state, Presence::Absent);
+        assert_eq!(top.unfinished_descendants as usize, r.descendants.len());
+        for d in &r.descendants {
+            if d.src != bp(&src.join("a.bin")) {
+                assert_eq!(d.outcome, ItemOutcome::NotStarted);
+                let name = d.src.file_name().unwrap().to_vec();
+                assert_eq!(d.dst, Some(bp(&dst.join("dir")).join(&name).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn move_fallback_failing_between_copy_and_delete_says_what_exists_where() {
+        // Source on the fault backend, destination local: the move copies,
+        // then removing the source fails.
+        let (t, b, engine) = host_env(None, None);
+        let src = t.path().join("m.txt");
+        std::fs::write(&src, b"MOVE ME").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        *b.fail_remove.lock().unwrap() = Some(bp(&src));
+        let id = engine.submit(JobSpec::Move { sources: vec![faulty_source(&src)], target_dir: loc(&dst) });
+        let (q, rec) = wait_parked(&engine, id);
+        assert_eq!(rec.kind, Q_ERROR);
+        answer_job(&engine, id, q, Answer::Skip { all: false });
+        assert_eq!(wait_finished(&engine, id), STATE_DONE);
+        let r = engine.item_report(id).unwrap();
+        let top = &r.items[0];
+        assert!(matches!(top.outcome, ItemOutcome::Failed { code, .. } if code == fs_types::FsErrorKind::AccessDenied.code()));
+        assert_eq!(top.src_state, Presence::Present, "the source survived");
+        assert_eq!(top.dst_state, Presence::Absent, "a new target is undone");
+        assert!(src.exists());
+        assert!(!dst.join("m.txt").exists());
+
+        // Same after a Replace: the new copy must stay, and the record says both exist.
+        std::fs::write(dst.join("m.txt"), b"OLD").unwrap();
+        let id2 = engine.submit(JobSpec::Move { sources: vec![faulty_source(&src)], target_dir: loc(&dst) });
+        let (q1, rec1) = wait_parked(&engine, id2);
+        assert_eq!(rec1.kind, Q_CONFLICT);
+        answer_job(&engine, id2, q1, Answer::Replace { all: false });
+        let (q2, _) = wait_next_question(&engine, id2, Some(q1));
+        answer_job(&engine, id2, q2, Answer::Skip { all: false });
+        assert_eq!(wait_finished(&engine, id2), STATE_DONE);
+        let r2 = engine.item_report(id2).unwrap();
+        let top2 = &r2.items[0];
+        assert!(matches!(top2.outcome, ItemOutcome::Failed { .. }));
+        assert_eq!(top2.resolution, Resolution::Existing);
+        assert_eq!(top2.src_state, Presence::Present);
+        assert_eq!(top2.dst_state, Presence::Present);
+        assert_eq!(std::fs::read(dst.join("m.txt")).unwrap(), b"MOVE ME");
+    }
+
+    #[test]
+    fn move_folder_with_a_failed_child_keeps_the_rest_and_a_merge_retry_finishes_it() {
+        let (t, b, engine) = host_env(None, None);
+        let src = t.path().join("dir");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("ok"), b"o").unwrap();
+        std::fs::write(src.join("stuck"), b"s").unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir_all(dst.join("dir")).unwrap();
+        std::fs::write(dst.join("dir/own"), b"user").unwrap();
+        *b.fail_remove.lock().unwrap() = Some(bp(&src.join("stuck")));
+        let id = engine.submit(JobSpec::Move { sources: vec![faulty_source(&src)], target_dir: loc(&dst) });
+        let (q1, _) = wait_parked(&engine, id);
+        answer_job(&engine, id, q1, Answer::KeepBoth { all: false });
+        answer_errors_until_done(&engine, id, Some(q1));
+        let r = engine.item_report(id).unwrap();
+        let top = &r.items[0];
+        assert_eq!(top.dst, Some(bp(&dst.join("dir (1)"))));
+        assert!(!top.complete);
+        assert_eq!(r.descendants.len(), 1);
+        assert_eq!(r.descendants[0].src, bp(&src.join("stuck")));
+        assert_eq!(names(&src), vec!["stuck"], "only the failed child is left in the source");
+
+        // Retry the folder itself into its recorded destination, merging.
+        *b.fail_remove.lock().unwrap() = None;
+        let id2 = engine.submit_with(
+            JobSpec::Move { sources: vec![faulty_source(&src)], target_dir: loc(&dst) },
+            JobOptions {
+                policy: r.policy,
+                targets: vec![Some(TargetOverride { path: top.dst.clone().unwrap(), replace: true })],
+            },
+        );
+        assert_eq!(wait_finished(&engine, id2), STATE_DONE, "{:?}", engine.job_error(id2));
+        assert!(!src.exists());
+        assert_eq!(names(&dst.join("dir (1)")), vec!["ok", "stuck"]);
+        assert_eq!(names(&dst.join("dir")), vec!["own"]);
+        let r2 = engine.item_report(id2).unwrap();
+        assert_eq!(r2.items[0].outcome, ItemOutcome::Done);
+        assert!(r2.items[0].complete);
+    }
+
+    #[test]
+    fn a_cancel_at_a_conflict_leaves_the_rest_not_started() {
+        let (t, engine) = local_env();
+        for n in ["a", "b"] {
+            std::fs::write(t.path().join(n), n.as_bytes()).unwrap();
+        }
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(dst.join("a"), b"old").unwrap();
+        let id = engine.submit(copy(vec![loc(&t.path().join("a")), loc(&t.path().join("b"))], &dst));
+        let (q, _) = wait_parked(&engine, id);
+        answer_job(&engine, id, q, Answer::Cancel);
+        assert_eq!(wait_finished(&engine, id), STATE_CANCELLED);
+        let r = engine.item_report(id).unwrap();
+        assert_eq!(r.items[0].outcome, ItemOutcome::Cancelled);
+        assert_eq!(r.items[0].resolution, Resolution::Planned);
+        assert_eq!(r.items[1].outcome, ItemOutcome::NotStarted);
+    }
+
+    #[test]
+    fn move_onto_itself_and_a_missing_source() {
+        let (t, engine) = local_env();
+        let d = t.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("here"), b"h").unwrap();
+        let id = engine.submit(JobSpec::Move {
+            sources: vec![loc(&d.join("here")), loc(&t.path().join("gone"))],
+            target_dir: loc(&d),
+        });
+        assert_eq!(wait_finished(&engine, id), STATE_DONE);
+        let r = engine.item_report(id).unwrap();
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped(SkipWhy::AlreadyThere));
+        assert!(r.items[0].complete);
+        assert!(matches!(r.items[1].outcome, ItemOutcome::Failed { code, .. } if code == fs_types::FsErrorKind::NotFound.code()));
+        assert_eq!(r.items[1].src_state, Presence::Absent);
+    }
+
+    #[test]
+    fn jobs_other_than_copy_move_record_nothing() {
+        let (t, engine) = local_env();
+        let id = engine.submit(JobSpec::Mkdir { path: loc(&t.path().join("m")) });
+        assert_eq!(wait_finished(&engine, id), STATE_DONE);
+        assert!(!engine.item_report(id).unwrap().recorded);
+        assert!(engine.item_report(987_654).is_none());
+    }
+
+    #[test]
+    fn descendant_list_is_capped_with_a_flag_and_counts_stay_exact() {
+        use crate::outcome::{ItemRecord, ItemReport, DESCENDANT_CAP};
+        let mut r = ItemReport::default();
+        r.init(vec![ItemRecord::not_started(0, true, BPath::root(), None)]);
+        for _ in 0..DESCENDANT_CAP + 5 {
+            r.push_descendant(ItemRecord::not_started(0, false, BPath::root(), None));
+        }
+        assert!(r.truncated);
+        assert_eq!(r.descendants.len(), DESCENDANT_CAP);
+        assert_eq!(r.items[0].unfinished_descendants as usize, DESCENDANT_CAP + 5);
+        // Replacing the top record keeps its count.
+        r.set_top(0, ItemRecord::not_started(0, true, BPath::root(), None));
+        assert_eq!(r.items[0].unfinished_descendants as usize, DESCENDANT_CAP + 5);
+    }
+}
+
+mod prescan_tests {
+    use super::*;
+    use crate::prescan::{prescan, PrescanLimits};
+
+    fn registry() -> Registry {
+        let r = Registry::new();
+        r.register(RootSpec::Local, Arc::new(LocalBackend::new()));
+        r
+    }
+
+    #[test]
+    fn counts_files_folders_and_bytes() {
+        let t = tmp();
+        let d = t.path().join("dir");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("a"), vec![0u8; 100]).unwrap();
+        std::fs::write(d.join("sub/b"), vec![0u8; 23]).unwrap();
+        std::fs::write(t.path().join("c"), vec![0u8; 7]).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", d.join("link")).unwrap();
+        let token = fs_backend::CancelToken::new();
+        let mut calls = 0;
+        let r = prescan(
+            &registry(),
+            &[loc(&d), loc(&t.path().join("c")), loc(&t.path().join("missing"))],
+            PrescanLimits::default(),
+            &token,
+            &mut |_| calls += 1,
+        )
+        .unwrap();
+        assert!(r.complete);
+        assert_eq!(r.dirs, 2);
+        assert_eq!(r.files, 4, "a, b, c and the link (not followed)");
+        assert_eq!(r.bytes, 130);
+        assert_eq!(r.unreadable, 1);
+        assert!(calls >= 1);
+    }
+
+    #[test]
+    fn stops_at_the_entry_limit_and_on_cancel() {
+        let t = tmp();
+        let d = t.path().join("many");
+        std::fs::create_dir(&d).unwrap();
+        for i in 0..50 {
+            std::fs::write(d.join(format!("f{i}")), b"x").unwrap();
+        }
+        let token = fs_backend::CancelToken::new();
+        let limits = PrescanLimits { max_entries: 10, max_time: Duration::from_secs(10) };
+        let r = prescan(&registry(), &[loc(&d)], limits, &token, &mut |_| {}).unwrap();
+        assert!(!r.complete);
+        assert_eq!(r.entries(), 10);
+
+        let zero = PrescanLimits { max_entries: 1_000_000, max_time: Duration::ZERO };
+        let r = prescan(&registry(), &[loc(&d)], zero, &token, &mut |_| {}).unwrap();
+        assert!(!r.complete, "a zero time budget stops at once");
+
+        token.cancel();
+        let e = prescan(&registry(), &[loc(&d)], PrescanLimits::default(), &token, &mut |_| {}).unwrap_err();
+        assert!(e.is_interrupted());
+    }
 }

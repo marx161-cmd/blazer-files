@@ -25,9 +25,10 @@ use fs_types::{BPath, EntryRecord, FsError, FsErrorKind, FileKey, FileKind, Loca
 
 use crate::dupname::duplicate_name;
 use crate::handle::{ChangeKind, JobHandle, LockOk, Question, QuestionBuf};
+use crate::outcome::{ItemOutcome, ItemRecord, ItemReport, Presence, Resolution, SkipWhy};
 use crate::spec::{
-    Answer, ConflictKind, JobId, JobSpec, QuestionId, RunEvent, RunItemResult, RunOp, RunOutcome,
-    RunSink, SortConflict,
+    policy, Answer, ConflictKind, JobId, JobOptions, JobSpec, QuestionId, RunEvent, RunItemResult,
+    RunOp, RunOutcome, RunSink, SortConflict,
 };
 
 /// Soft cap on queued transfers.  `submit` never blocks: above this the job is
@@ -91,8 +92,16 @@ impl JobEngine {
     /// Never blocks the caller.  Above the soft queue cap the job is returned
     /// already failed with `Busy` (its id is still valid for snapshots).
     pub fn submit(&self, spec: JobSpec) -> JobId {
+        self.submit_with(spec, JobOptions::default())
+    }
+
+    /// [`submit`](Self::submit) with submit-time options: a starting
+    /// "apply to all" policy and, for a copy/move, exact per-source
+    /// destinations (a retry of unfinished items).  A `targets` list whose
+    /// length is not the source count fails the job (`Protocol`).
+    pub fn submit_with(&self, spec: JobSpec, options: JobOptions) -> JobId {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let handle = Arc::new(JobHandle::new(id, spec));
+        let handle = Arc::new(JobHandle::with_options(id, spec, options));
         self.inner
             .jobs
             .lock_ok()
@@ -200,6 +209,12 @@ impl JobEngine {
 
     pub fn job_error(&self, id: JobId) -> Option<FsError> {
         self.get(id).and_then(|h| h.final_error())
+    }
+
+    /// The per-item outcomes of a copy/move ([`ItemReport`]); `None` for a
+    /// job the engine does not know.  Complete once the job is finished.
+    pub fn item_report(&self, id: JobId) -> Option<ItemReport> {
+        self.get(id).map(|h| h.item_report())
     }
 
     pub fn forget(&self, id: JobId) -> bool {
@@ -320,6 +335,45 @@ struct JobFlags {
     skip_all_scan_errors: bool,
 }
 
+impl JobFlags {
+    /// The sticky conflict answers as [`policy`] bits (error answers are
+    /// never part of it).
+    fn policy_bits(&self) -> u32 {
+        let mut b = 0;
+        if self.replace_all {
+            b |= policy::REPLACE_ALL;
+        }
+        if self.skip_replace_all {
+            b |= policy::SKIP_REPLACE_ALL;
+        }
+        if self.merge_all {
+            b |= policy::MERGE_ALL;
+        }
+        if self.skip_merge_all {
+            b |= policy::SKIP_MERGE_ALL;
+        }
+        if self.keep_both_all {
+            b |= policy::KEEP_BOTH_ALL;
+        }
+        if self.skip_into_itself {
+            b |= policy::SKIP_INTO_ITSELF;
+        }
+        b
+    }
+
+    fn from_policy(bits: u32) -> Self {
+        JobFlags {
+            replace_all: bits & policy::REPLACE_ALL != 0,
+            skip_replace_all: bits & policy::SKIP_REPLACE_ALL != 0,
+            merge_all: bits & policy::MERGE_ALL != 0,
+            skip_merge_all: bits & policy::SKIP_MERGE_ALL != 0,
+            keep_both_all: bits & policy::KEEP_BOTH_ALL != 0,
+            skip_into_itself: bits & policy::SKIP_INTO_ITSELF != 0,
+            ..Default::default()
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Runner
 
@@ -327,11 +381,35 @@ struct Runner {
     inner: Arc<Inner>,
     handle: Arc<JobHandle>,
     flags: JobFlags,
+    /// Copy/move: per-item outcomes are recorded ([`ItemReport`]).
+    recording: bool,
+    /// The top-level source being transferred.
+    cur_top: usize,
+    /// The next conflict question of the current top-level item is already
+    /// answered Replace / Merge ([`crate::spec::TargetOverride::replace`]).
+    pre_answer: bool,
+    /// Why the last `stat_with_questions` returned `None`.
+    last_miss: Option<FsError>,
+    /// The destination the current leaf resolved to, and how.
+    leaf_target: Option<(BPath, Resolution)>,
+    /// The destination the current top-level item resolved to, and how.
+    top_dst: Option<(BPath, Resolution)>,
 }
 
 impl Runner {
     fn new(inner: Arc<Inner>, handle: Arc<JobHandle>) -> Self {
-        Runner { inner, handle, flags: JobFlags::default() }
+        let flags = JobFlags::from_policy(handle.options.policy);
+        Runner {
+            inner,
+            handle,
+            flags,
+            recording: false,
+            cur_top: 0,
+            pre_answer: false,
+            last_miss: None,
+            leaf_target: None,
+            top_dst: None,
+        }
     }
 
     fn backend(&self, loc: &Location) -> Result<Arc<dyn Backend>, FsError> {
@@ -345,6 +423,13 @@ impl Runner {
     // -- entry points --------------------------------------------------
 
     fn run_copy_move(&mut self, is_move: bool) -> Result<(), FsError> {
+        let r = self.run_copy_move_inner(is_move);
+        // The sticky answers the job ended with: a retry starts with them.
+        self.handle.set_policy(self.flags.policy_bits());
+        r
+    }
+
+    fn run_copy_move_inner(&mut self, is_move: bool) -> Result<(), FsError> {
         let (sources, target_dir, preserve) = match &self.handle.spec {
             JobSpec::Copy { sources, target_dir, preserve } => {
                 (sources.clone(), target_dir.clone(), *preserve)
@@ -357,6 +442,30 @@ impl Runner {
             }
             _ => return Err(FsError::new(FsErrorKind::Protocol("wrong job".into()))),
         };
+        let targets = self.handle.options.targets.clone();
+        if !targets.is_empty() && targets.len() != sources.len() {
+            return Err(FsError::with_message(
+                FsErrorKind::Protocol("one target per source".into()),
+                "the target list does not match the sources",
+            ));
+        }
+        // Where each source goes: its exact target, else target folder + name.
+        let planned: Vec<Option<BPath>> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, loc)| match targets.get(i).and_then(|t| t.as_ref()) {
+                Some(t) => Some(t.path.clone()),
+                None => target_dir.path.join(loc.path.file_name().unwrap_or_default()).ok(),
+            })
+            .collect();
+        self.handle.init_items(
+            sources
+                .iter()
+                .enumerate()
+                .map(|(i, l)| ItemRecord::not_started(i as u32, true, l.path.clone(), planned[i].clone()))
+                .collect(),
+        );
+        self.recording = true;
 
         let dst = self.backend(&target_dir)?;
         {
@@ -375,19 +484,26 @@ impl Runner {
         }
 
         // 1. Scan every source into the totals.
-        let mut scanned: Vec<(Arc<dyn Backend>, BPath, Stat)> = Vec::new();
-        for loc in &sources {
+        let mut scanned: Vec<(usize, Arc<dyn Backend>, BPath, BPath)> = Vec::new();
+        for (i, loc) in sources.iter().enumerate() {
             self.handle.check_control()?;
+            self.cur_top = i;
             let src = self.backend(loc)?;
             let sp = loc.path.clone();
+            let probe_dst = match &planned[i] {
+                Some(p) => p.clone(),
+                None => target_dir.path.join(sp.file_name().unwrap_or_default())?,
+            };
             let token = self.token();
             let cx = OpCtx::new(&token);
             let st = match self.stat_with_questions(src.as_ref(), &sp, &cx)? {
                 Some(st) => st,
-                None => continue,
+                None => {
+                    self.note_miss(src.as_ref(), dst.as_ref(), 0, &sp, &probe_dst);
+                    continue;
+                }
             };
 
-            let probe_dst = target_dir.path.join(sp.file_name().unwrap_or_default())?;
             let token = self.token();
             let cx = OpCtx::new(&token);
             match self_target(src.as_ref(), &sp, dst.as_ref(), &probe_dst, &cx)? {
@@ -396,11 +512,15 @@ impl Runner {
                 // hardlink elsewhere means "nothing to do".
                 Some(SelfTarget::OverItself) if is_move => {
                     self.skip_source(src.as_ref(), &sp, &st, &cx);
+                    let rec = self.item(&sp, Some(&probe_dst), Some(st.kind.is_dir()), ItemOutcome::Skipped(SkipWhy::AlreadyThere), Resolution::Planned);
+                    self.note(0, rec);
                     continue;
                 }
                 Some(SelfTarget::IntoItself) => {
                     if self.flags.skip_into_itself {
                         self.skip_source(src.as_ref(), &sp, &st, &cx);
+                        let rec = self.item(&sp, Some(&probe_dst), Some(st.kind.is_dir()), ItemOutcome::Skipped(SkipWhy::User), Resolution::Planned);
+                        self.note(0, rec);
                         continue;
                     }
                     let name = sp.file_name().unwrap_or_default().to_vec();
@@ -424,6 +544,8 @@ impl Runner {
                             }
                             self.handle.error();
                             self.skip_source(src.as_ref(), &sp, &st, &cx);
+                            let rec = self.item(&sp, Some(&probe_dst), Some(st.kind.is_dir()), ItemOutcome::Skipped(SkipWhy::User), Resolution::Planned);
+                            self.note(0, rec);
                             continue;
                         }
                         Answer::Cancel => {
@@ -439,19 +561,159 @@ impl Runner {
             let token = self.token();
             let cx = OpCtx::new(&token);
             self.scan_tree(src.as_ref(), &sp, &cx)?;
-            scanned.push((src, sp, st));
+            scanned.push((i, src, sp, probe_dst));
         }
 
         // 2. Transfer.
         self.handle.set_state_phase(STATE_RUNNING, PHASE_TRANSFER);
-        for (src, sp, _st) in scanned {
+        for (i, src, sp, dp) in scanned {
             self.handle.check_control()?;
+            self.cur_top = i;
+            self.pre_answer = targets
+                .get(i)
+                .and_then(|t| t.as_ref())
+                .map(|t| t.replace)
+                .unwrap_or(false);
             let token = self.token();
             let cx = OpCtx::new(&token);
-            let dp = target_dir.path.join(sp.file_name().unwrap_or_default())?;
             self.transfer_tree(src.as_ref(), &sp, dst.as_ref(), &dp, is_move, preserve, &cx)?;
         }
         Ok(())
+    }
+
+    // -- per-item outcomes ---------------------------------------------
+
+    fn item(
+        &self,
+        sp: &BPath,
+        dst: Option<&BPath>,
+        is_dir: Option<bool>,
+        outcome: ItemOutcome,
+        resolution: Resolution,
+    ) -> ItemRecord {
+        let complete = matches!(outcome, ItemOutcome::Done | ItemOutcome::Skipped(SkipWhy::AlreadyThere));
+        ItemRecord {
+            top: self.cur_top as u32,
+            top_level: false,
+            src: sp.clone(),
+            dst: dst.cloned(),
+            is_dir,
+            outcome,
+            complete,
+            resolution,
+            src_state: Presence::Unknown,
+            dst_state: Presence::Unknown,
+            unfinished_descendants: 0,
+        }
+    }
+
+    /// Looks at what exists where after an item that failed or was
+    /// cancelled (a fresh token: the job's own may be cancelled).
+    fn with_presence(&self, mut rec: ItemRecord, src: &dyn Backend, dst: &dyn Backend) -> ItemRecord {
+        rec.src_state = presence(src, &rec.src);
+        if let Some(d) = &rec.dst {
+            rec.dst_state = presence(dst, d);
+        }
+        rec
+    }
+
+    /// Top-level records always; a descendant only when it did not finish.
+    fn note(&self, depth: usize, rec: ItemRecord) {
+        if !self.recording {
+            return;
+        }
+        if depth == 0 {
+            self.handle.set_top_item(self.cur_top, rec);
+        } else if rec.outcome != ItemOutcome::Done {
+            self.handle.push_descendant(rec);
+        }
+    }
+
+    /// The source could not be stat'ed (gone, or an error the user skipped).
+    fn note_miss(&mut self, src: &dyn Backend, dst: &dyn Backend, depth: usize, sp: &BPath, dp: &BPath) {
+        if !self.recording {
+            return;
+        }
+        let e = self
+            .last_miss
+            .take()
+            .unwrap_or_else(|| FsError::at(FsErrorKind::NotFound, Some(sp.clone())));
+        let rec = self.item(sp, Some(dp), None, ItemOutcome::failed(&e), Resolution::Planned);
+        let rec = self.with_presence(rec, src, dst);
+        self.note(depth, rec);
+    }
+
+    /// The walk of one top-level item ended with an error (a cancel, a
+    /// failed job): every frame still on the stack is unfinished.  The node
+    /// in progress is recorded whole, every child a folder had not reached
+    /// yet as NotStarted, and the top-level item as Cancelled / Failed.
+    fn note_abort(&mut self, stack: &[XFrame], e: &FsError, src: &dyn Backend, dst: &dyn Backend) {
+        if !self.recording {
+            return;
+        }
+        let outcome = if e.is_interrupted() {
+            ItemOutcome::Cancelled
+        } else {
+            ItemOutcome::failed(e)
+        };
+        let mut top_set = false;
+        for f in stack.iter().rev() {
+            if f.state == X_ENTER {
+                // Not finished: the whole node (a leaf's resolved target if
+                // it got that far).
+                let (dp, res) = if !f.is_dir {
+                    self.leaf_target
+                        .clone()
+                        .unwrap_or_else(|| (f.dp.clone(), f.resolution))
+                } else {
+                    (f.dp.clone(), f.resolution)
+                };
+                let rec = self.item(&f.sp, Some(&dp), Some(f.is_dir), outcome.clone(), res);
+                let rec = self.with_presence(rec, src, dst);
+                self.note(f.depth, rec);
+                if f.depth == 0 {
+                    top_set = true;
+                }
+                continue;
+            }
+            // A folder whose children were being transferred.
+            for name in f.children.iter().skip(f.next) {
+                let (Ok(csp), Ok(cdp)) = (f.sp.join(name), f.dp.join(name)) else {
+                    continue;
+                };
+                let rec = self.item(&csp, Some(&cdp), None, ItemOutcome::NotStarted, Resolution::Planned);
+                self.note(f.depth + 1, rec);
+            }
+            if f.depth == 0 {
+                let mut rec = self.item(&f.sp, Some(&f.dp), Some(true), outcome.clone(), f.resolution);
+                rec.src_state = presence(src, &f.sp);
+                rec.dst_state = Presence::Present;
+                self.note(0, rec);
+                top_set = true;
+            }
+        }
+        if !top_set {
+            // The top frame was already popped (its post-order step failed).
+            let (dp, res) = self.top_dst.clone().unwrap_or_else(|| {
+                let cur = self.handle.item_report();
+                let dp = cur
+                    .items
+                    .get(self.cur_top)
+                    .and_then(|r| r.dst.clone())
+                    .unwrap_or_else(BPath::root);
+                (dp, Resolution::Planned)
+            });
+            let sp = self
+                .handle
+                .item_report()
+                .items
+                .get(self.cur_top)
+                .map(|r| r.src.clone())
+                .unwrap_or_else(BPath::root);
+            let rec = self.item(&sp, Some(&dp), None, outcome, res);
+            let rec = self.with_presence(rec, src, dst);
+            self.note(0, rec);
+        }
     }
 
     fn skip_source(&mut self, backend: &dyn Backend, sp: &BPath, st: &Stat, cx: &OpCtx<'_>) {
@@ -555,12 +817,14 @@ impl Runner {
         cx: &OpCtx<'_>,
     ) -> Result<Option<Stat>, FsError> {
         let mut retries = 0usize;
+        self.last_miss = None;
         loop {
             self.handle.check_control()?;
             match backend.stat(path, false, cx) {
                 Ok(st) => return Ok(Some(st)),
                 Err(e) if e.is_not_found() => {
                     self.handle.error();
+                    self.last_miss = Some(e);
                     return Ok(None);
                 }
                 Err(e) => {
@@ -577,6 +841,7 @@ impl Runner {
                         Answer::Retry | Answer::Remount if retries < 10 => continue,
                         Answer::Skip { .. } | Answer::Retry | Answer::Remount => {
                             self.handle.error();
+                            self.last_miss = Some(e);
                             return Ok(None);
                         }
                         Answer::Cancel => {
@@ -603,16 +868,61 @@ impl Runner {
         preserve: Preserve,
         cx: &OpCtx<'_>,
     ) -> Result<(), FsError> {
-        let st = match self.stat_with_questions(src, sp0, cx)? {
-            Some(st) => st,
-            None => return Ok(()),
+        self.top_dst = None;
+        self.leaf_target = None;
+        let st = match self.stat_with_questions(src, sp0, cx) {
+            Ok(Some(st)) => st,
+            Ok(None) => {
+                self.pre_answer = false;
+                self.note_miss(src, dst, 0, sp0, dp0);
+                return Ok(());
+            }
+            Err(e) => {
+                self.pre_answer = false;
+                return Err(e);
+            }
         };
         let mut stack: Vec<XFrame> = vec![XFrame::new(sp0.clone(), dp0.clone(), 0, st)];
+        let r = self.transfer_walk(&mut stack, src, dst, is_move, preserve, cx);
+        self.pre_answer = false;
+        if let Err(e) = &r {
+            self.note_abort(&stack, e, src, dst);
+        }
+        r
+    }
+
+    /// A record for frame `f` that did not finish, with what exists where.
+    fn frame_item(
+        &self,
+        f: &XFrame,
+        outcome: ItemOutcome,
+        src: &dyn Backend,
+        dst: &dyn Backend,
+    ) -> ItemRecord {
+        let rec = self.item(&f.sp, Some(&f.dp), Some(f.is_dir), outcome, f.resolution);
+        if matches!(rec.outcome, ItemOutcome::Failed { .. } | ItemOutcome::Cancelled) {
+            self.with_presence(rec, src, dst)
+        } else {
+            rec
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_walk(
+        &mut self,
+        stack: &mut Vec<XFrame>,
+        src: &dyn Backend,
+        dst: &dyn Backend,
+        is_move: bool,
+        preserve: Preserve,
+        cx: &OpCtx<'_>,
+    ) -> Result<(), FsError> {
         let mut active: HashSet<FileKey> = HashSet::new();
 
         while !stack.is_empty() {
             self.handle.check_control()?;
             let idx = stack.len() - 1;
+            let depth = stack[idx].depth;
             match stack[idx].state {
                 X_ENTER => {
                     if stack[idx].retries > MAX_ATTEMPTS {
@@ -626,9 +936,20 @@ impl Runner {
                         let sp = stack[idx].sp.clone();
                         let st = stack[idx].st.clone();
                         let mut target = stack[idx].dp.clone();
-                        let ok = self.transfer_leaf(src, &sp, dst, &mut target, &st, is_move, preserve)?;
-                        stack[idx].dp = target;
-                        stack[idx].all_ok = ok;
+                        let end = self.transfer_leaf(src, &sp, dst, &mut target, &st, is_move, preserve)?;
+                        if depth == 0 {
+                            self.pre_answer = false;
+                        }
+                        let (dp, res) = self
+                            .leaf_target
+                            .take()
+                            .unwrap_or((target.clone(), Resolution::Planned));
+                        stack[idx].dp = dp;
+                        stack[idx].resolution = res;
+                        stack[idx].all_ok = end == ItemOutcome::Done;
+                        let rec = self.frame_item(&stack[idx], end, src, dst);
+                        self.note(depth, rec);
+                        stack[idx].recorded = true;
                         stack[idx].state = X_POST;
                         continue;
                     }
@@ -643,6 +964,11 @@ impl Runner {
                             let counts = counts_for(src, &sp, &st, cx);
                             self.handle.skip(counts.0, counts.1, 0);
                             stack[idx].all_ok = false;
+                            let e = FsError::at(FsErrorKind::Loop, Some(sp.clone()))
+                                .message("this folder is already being copied (a folder loop)");
+                            let rec = self.frame_item(&stack[idx], ItemOutcome::failed(&e), src, dst);
+                            self.note(depth, rec);
+                            stack[idx].recorded = true;
                             stack[idx].state = X_POST;
                             continue;
                         }
@@ -653,20 +979,38 @@ impl Runner {
                     let sp = stack[idx].sp.clone();
                     let st = stack[idx].st.clone();
                     let dp = stack[idx].dp.clone();
-                    match self.resolve_dir_target(src, &sp, dst, &dp, &st, is_move)? {
-                        DirTarget::Skip => {
+                    let resolved = self.resolve_dir_target(src, &sp, dst, &dp, &st, is_move)?;
+                    if depth == 0 {
+                        self.pre_answer = false;
+                    }
+                    match resolved {
+                        DirTarget::Skip(outcome) => {
                             if let Some(k) = stack[idx].dir_key.take() {
                                 active.remove(&k);
                             }
                             let counts = counts_for(src, &sp, &st, cx);
                             self.handle.skip(counts.0, counts.1, 0);
                             stack[idx].all_ok = false;
+                            let rec = self.frame_item(&stack[idx], outcome, src, dst);
+                            self.note(depth, rec);
+                            stack[idx].recorded = true;
                             stack[idx].state = X_POST;
                             continue;
                         }
                         DirTarget::Transfer { target, merged } => {
+                            let res = if merged {
+                                Resolution::Existing
+                            } else if target != dp {
+                                Resolution::Renamed
+                            } else {
+                                Resolution::New
+                            };
+                            if depth == 0 {
+                                self.top_dst = Some((target.clone(), res));
+                            }
                             stack[idx].dp = target;
                             stack[idx].merged = merged;
+                            stack[idx].resolution = res;
                         }
                     }
 
@@ -693,6 +1037,9 @@ impl Runner {
                                     .record_change(ChangeKind::Created, target, None);
                                 stack[idx].renamed = true;
                                 stack[idx].all_ok = true;
+                                let rec = self.frame_item(&stack[idx], ItemOutcome::Done, src, dst);
+                                self.note(depth, rec);
+                                stack[idx].recorded = true;
                                 stack[idx].state = X_POST;
                                 continue;
                             }
@@ -717,6 +1064,9 @@ impl Runner {
                                         self.handle.error();
                                         self.handle.skip(counts.0, counts.1, 0);
                                         stack[idx].all_ok = false;
+                                        let rec = self.frame_item(&stack[idx], ItemOutcome::failed(&e), src, dst);
+                                        self.note(depth, rec);
+                                        stack[idx].recorded = true;
                                         stack[idx].state = X_POST;
                                         continue;
                                     }
@@ -775,6 +1125,9 @@ impl Runner {
                                     let counts = counts_for(src, &sp, &st, cx);
                                     self.handle.skip(counts.0, counts.1, 0);
                                     stack[idx].all_ok = false;
+                                    let rec = self.frame_item(&stack[idx], ItemOutcome::failed(&e), src, dst);
+                                    self.note(depth, rec);
+                                    stack[idx].recorded = true;
                                     stack[idx].state = X_POST;
                                     continue;
                                 }
@@ -814,6 +1167,9 @@ impl Runner {
                                 }
                                 Answer::Skip { .. } => {
                                     stack[idx].all_ok = false;
+                                    // Created (or merged into) but its
+                                    // children were never read.
+                                    stack[idx].fail = Some(ItemOutcome::failed(&e));
                                     stack[idx].state = X_POST;
                                 }
                                 Answer::Cancel => {
@@ -836,7 +1192,10 @@ impl Runner {
                             Some(cst) => {
                                 stack.push(XFrame::new(sp, dp, depth, cst));
                             }
-                            None => stack[idx].all_ok = false,
+                            None => {
+                                stack[idx].all_ok = false;
+                                self.note_miss(src, dst, depth, &sp, &dp);
+                            }
                         }
                     } else {
                         stack[idx].state = X_POST;
@@ -877,6 +1236,11 @@ impl Runner {
                                             Answer::Skip { .. } | Answer::Retry | Answer::Remount => {
                                                 self.handle.error();
                                                 frame.all_ok = false;
+                                                // Moved, but the emptied source
+                                                // folder is still there.
+                                                if frame.fail.is_none() {
+                                                    frame.fail = Some(ItemOutcome::failed(&e));
+                                                }
                                                 break;
                                             }
                                             Answer::Cancel => {
@@ -904,6 +1268,22 @@ impl Runner {
                             &mut warnings,
                         );
                         self.handle.warning_n(warnings.metadata_warnings as u64);
+                    }
+                    if frame.is_dir && !frame.recorded {
+                        match frame.fail.take() {
+                            Some(o) => {
+                                let rec = self.frame_item(&frame, o, src, dst);
+                                self.note(frame.depth, rec);
+                            }
+                            None if frame.depth == 0 => {
+                                let mut rec = self.frame_item(&frame, ItemOutcome::Done, src, dst);
+                                rec.complete = frame.all_ok;
+                                self.note(0, rec);
+                            }
+                            // A finished folder below the top: its unfinished
+                            // children carry their own records.
+                            None => {}
+                        }
                     }
                     if let Some(parent) = stack.last_mut() {
                         parent.all_ok &= frame.all_ok;
@@ -950,7 +1330,7 @@ impl Runner {
                     )?;
                     match ans {
                         Answer::Retry | Answer::Remount => continue,
-                        Answer::Skip { .. } => return Ok(DirTarget::Skip),
+                        Answer::Skip { .. } => return Ok(DirTarget::Skip(ItemOutcome::failed(&e))),
                         Answer::Cancel => {
                             self.handle.cancel();
                             return Err(FsError::interrupted());
@@ -972,7 +1352,7 @@ impl Runner {
                             target = keep_both(dst, &target)?;
                             continue;
                         }
-                        return Ok(DirTarget::Skip);
+                        return Ok(DirTarget::Skip(ItemOutcome::Skipped(SkipWhy::AlreadyThere)));
                     }
                     if t.kind.is_dir() {
                         let ans = self.ask_conflict(
@@ -986,7 +1366,7 @@ impl Runner {
                             Answer::Merge { .. } | Answer::Replace { .. } => {
                                 return Ok(DirTarget::Transfer { target, merged: true })
                             }
-                            Answer::Skip { .. } => return Ok(DirTarget::Skip),
+                            Answer::Skip { .. } => return Ok(DirTarget::Skip(ItemOutcome::Skipped(SkipWhy::Conflict))),
                             Answer::Rename { name } => target = rename_target(&target, &name)?,
                             Answer::KeepBoth { .. } => target = keep_both(dst, &target)?,
                             Answer::Cancel => {
@@ -1003,7 +1383,7 @@ impl Runner {
                             &t,
                         )?;
                         match ans {
-                            Answer::Skip { .. } => return Ok(DirTarget::Skip),
+                            Answer::Skip { .. } => return Ok(DirTarget::Skip(ItemOutcome::Skipped(SkipWhy::Conflict))),
                             Answer::Rename { name } => target = rename_target(&target, &name)?,
                             Answer::Cancel => {
                                 self.handle.cancel();
@@ -1027,9 +1407,11 @@ impl Runner {
         st: &Stat,
         is_move: bool,
         preserve: Preserve,
-    ) -> Result<bool, FsError> {
+    ) -> Result<ItemOutcome, FsError> {
         let mut target = dp.clone();
         let mut replace = false;
+        let mut renamed = false;
+        self.leaf_target = None;
         let mut attempts = 0usize;
         loop {
             attempts += 1;
@@ -1055,7 +1437,8 @@ impl Runner {
                         Answer::Skip { .. } => {
                             self.handle.error();
                             self.handle.skip(1, leaf_bytes(st), 0);
-                            return Ok(false);
+                            self.leaf_target = Some((target.clone(), Resolution::Planned));
+                            return Ok(ItemOutcome::failed(&e));
                         }
                         Answer::Cancel => {
                             self.handle.cancel();
@@ -1075,11 +1458,13 @@ impl Runner {
                         );
                         if !is_move && same_folder == Some(true) {
                             target = keep_both(dst, &target)?;
+                            renamed = true;
                             continue;
                         }
                         // Copying onto itself, or moving onto itself.
                         self.handle.skip(1, leaf_bytes(st), 0);
-                        return Ok(false);
+                        self.leaf_target = Some((target.clone(), Resolution::Planned));
+                        return Ok(ItemOutcome::Skipped(SkipWhy::AlreadyThere));
                     }
                     if t.kind.is_dir() {
                         let ans = self.ask_bad_conflict(
@@ -1092,9 +1477,13 @@ impl Runner {
                             Answer::Skip { .. } => {
                                 self.handle.error();
                                 self.handle.skip(1, leaf_bytes(st), 0);
-                                return Ok(false);
+                                self.leaf_target = Some((target.clone(), Resolution::Planned));
+                                return Ok(ItemOutcome::Skipped(SkipWhy::Conflict));
                             }
-                            Answer::Rename { name } => target = rename_target(&target, &name)?,
+                            Answer::Rename { name } => {
+                                target = rename_target(&target, &name)?;
+                                renamed = true;
+                            }
                             Answer::Cancel => {
                                 self.handle.cancel();
                                 return Err(FsError::interrupted());
@@ -1117,10 +1506,17 @@ impl Runner {
                             Answer::Skip { .. } => {
                                 self.handle.error();
                                 self.handle.skip(1, leaf_bytes(st), 0);
-                                return Ok(false);
+                                self.leaf_target = Some((target.clone(), Resolution::Planned));
+                                return Ok(ItemOutcome::Skipped(SkipWhy::Conflict));
                             }
-                            Answer::Rename { name } => target = rename_target(&target, &name)?,
-                            Answer::KeepBoth { .. } => target = keep_both(dst, &target)?,
+                            Answer::Rename { name } => {
+                                target = rename_target(&target, &name)?;
+                                renamed = true;
+                            }
+                            Answer::KeepBoth { .. } => {
+                                target = keep_both(dst, &target)?;
+                                renamed = true;
+                            }
                             Answer::Cancel => {
                                 self.handle.cancel();
                                 return Err(FsError::interrupted());
@@ -1132,6 +1528,14 @@ impl Runner {
             }
         }
         *dp = target.clone();
+        let resolution = if replace {
+            Resolution::Existing
+        } else if renamed {
+            Resolution::Renamed
+        } else {
+            Resolution::New
+        };
+        self.leaf_target = Some((target.clone(), resolution));
 
         let opts = CopyOpts {
             preserve,
@@ -1173,7 +1577,7 @@ impl Runner {
                     }
                     self.handle
                         .record_change(ChangeKind::Created, target.clone(), None);
-                    return Ok(true);
+                    return Ok(ItemOutcome::Done);
                 }
                 Err(e) if e.is_interrupted() => return Err(e),
                 Err(e) => {
@@ -1188,15 +1592,10 @@ impl Runner {
                     )?;
                     match ans {
                         Answer::Retry | Answer::Remount if retries < 10 => continue,
-                        Answer::Retry | Answer::Remount => {
+                        Answer::Retry | Answer::Remount | Answer::Skip { .. } => {
                             self.handle.error();
                             self.handle.skip(1, leaf_bytes(st), copied);
-                            return Ok(false);
-                        }
-                        Answer::Skip { .. } => {
-                            self.handle.error();
-                            self.handle.skip(1, leaf_bytes(st), copied);
-                            return Ok(false);
+                            return Ok(ItemOutcome::failed(&e));
                         }
                         Answer::Cancel => {
                             self.handle.cancel();
@@ -1989,6 +2388,13 @@ impl Runner {
         dst_name: &[u8],
         dst_stat: &Stat,
     ) -> Result<Answer, FsError> {
+        // A retry item the user already answered Replace / Merge for.
+        if std::mem::take(&mut self.pre_answer) {
+            return Ok(match kind {
+                ConflictKind::FileOntoFile => Answer::Replace { all: false },
+                ConflictKind::DirOntoDir => Answer::Merge { all: false },
+            });
+        }
         match kind {
             ConflictKind::FileOntoFile => {
                 if self.flags.replace_all {
@@ -2124,6 +2530,13 @@ struct XFrame {
     created: bool,
     merged: bool,
     retries: usize,
+    /// How `dp` was decided.
+    resolution: Resolution,
+    /// The item's record was already written.
+    recorded: bool,
+    /// The folder failed after it was created (its children unread, or the
+    /// emptied source not removed): recorded post-order.
+    fail: Option<ItemOutcome>,
 }
 
 impl XFrame {
@@ -2144,12 +2557,16 @@ impl XFrame {
             created: false,
             merged: false,
             retries: 0,
+            resolution: Resolution::Planned,
+            recorded: false,
+            fail: None,
         }
     }
 }
 
 enum DirTarget {
-    Skip,
+    /// Not transferred, and why.
+    Skip(ItemOutcome),
     Transfer { target: BPath, merged: bool },
 }
 
@@ -2402,6 +2819,17 @@ fn ask_archive_conflict(
         }
         Answer::Cancel => Ok(fs_archive::ExtractConflict::Cancel),
         _ => Err(answer_protocol_error()),
+    }
+}
+
+/// What a fresh, no-follow stat finds at `p`.
+fn presence(b: &dyn Backend, p: &BPath) -> Presence {
+    let token = fs_backend::CancelToken::new();
+    let cx = OpCtx::new(&token);
+    match b.stat(p, false, &cx) {
+        Ok(_) => Presence::Present,
+        Err(e) if e.is_not_found() => Presence::Absent,
+        Err(_) => Presence::Unknown,
     }
 }
 

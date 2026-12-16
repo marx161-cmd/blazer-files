@@ -322,4 +322,8 @@
     <string name="favourite_place_removed">removed place · %1$s</string>
     <string name="favourite_place_gone">Its place was removed: long-press → Remove</string>
     <string name="favourite_not_here">This folder cannot be opened here</string>
+    <!-- Round 3: recent locations -->
+    <string name="recent_title">Recent</string>
+    <string name="recent_empty">No recent folders yet</string>
+    <string name="recent_clear">Clear</string>
 </resources>

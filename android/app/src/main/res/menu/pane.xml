@@ -10,6 +10,10 @@
         android:title="@string/theme_title"
         app:showAsAction="never" />
     <item
+        android:id="@+id/menu_recent"
+        android:title="@string/recent_title"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/menu_select_pattern"
         android:title="@string/select_by_pattern"
         app:showAsAction="never" />

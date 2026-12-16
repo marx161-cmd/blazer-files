@@ -214,6 +214,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             // could turn a one-file request into several files of any type.
             menu.removeItem(R.id.menu_select_pattern)
             menu.removeItem(R.id.menu_select_invert)
+            // Recent locations belong to the browser (a picker never records them).
+            menu.removeItem(R.id.menu_recent)
         }
         return true
     }
@@ -228,6 +230,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         R.id.menu_select_pattern -> { if (!isPicker()) showPatternDialog(); true }
         R.id.menu_select_invert -> { if (!isPicker()) activeFragment().invertSelection(); true }
         R.id.menu_sorter -> { sorter().showRules(); true }
+        R.id.menu_recent -> { if (!isPicker()) showRecentDialog(); true }
         else -> super.onOptionsItemSelected(item)
     }
 
@@ -1809,6 +1812,38 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     // ------------------------------------------------------------------
     // favourites (round 3)
+
+    /**
+     * Recent locations (overflow menu): newest first, both panes, a tap opens
+     * the folder in the active pane.  Entries of removed places are dropped.
+     */
+    private fun showRecentDialog() {
+        val live = NetSession.places.map { it.id }.toSet()
+        val stored = SavedLocations.decodeList(prefs.recentLocations)
+        val list = SavedLocations.dropRemovedPlaces(stored, live)
+        if (list.size != stored.size) prefs.recentLocations = SavedLocations.encodeList(list)
+        if (list.isEmpty()) {
+            toast(getString(R.string.recent_empty))
+            return
+        }
+        val pane = activeFragment()
+        val labels = list.map { loc ->
+            val where = pane.describeSaved(loc)
+            android.text.SpannableStringBuilder(loc.label).append('\n').append(
+                where,
+                android.text.style.RelativeSizeSpan(0.8f),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }.toTypedArray<CharSequence>()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.recent_title)
+            .setItems(labels) { _, which ->
+                if (!pane.openSaved(list[which])) toast(getString(R.string.favourite_not_here))
+            }
+            .setNeutralButton(R.string.recent_clear) { _, _ -> prefs.recentLocations = "" }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
 
     override fun onFavouritesChanged() {
         paneA.reloadFavourites()

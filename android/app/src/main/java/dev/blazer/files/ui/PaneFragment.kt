@@ -1606,6 +1606,45 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         host.onFavouritesChanged()
     }
 
+    // ------------------------------------------------------------------
+    // recent locations
+
+    /** The folder waiting out [SavedLocations.RECENT_DWELL_MS] before it counts as visited. */
+    private var recentDue: SavedLocation? = null
+
+    private val recentCheck = Runnable {
+        val due = recentDue ?: return@Runnable
+        recentDue = null
+        if (!ready() || isSearching() || dirs[currentDir]?.error != null) return@Runnable
+        if (currentSaved() != due) return@Runnable
+        val live = NetSession.places.map { it.id }.toSet()
+        val now = SavedLocations.dropRemovedPlaces(SavedLocations.decodeList(prefs.recentLocations), live)
+        prefs.recentLocations = SavedLocations.encodeList(SavedLocations.pushRecent(now, due))
+    }
+
+    /**
+     * A folder becomes a recent location once it stayed the current one for a
+     * moment; folders only passed through on the way down do not.  The browser
+     * only: a picker never writes the list.
+     */
+    private fun scheduleRecent() {
+        if (pickHandler != null || !ready()) return
+        val loc = currentSaved() ?: return
+        if (loc == recentDue) return
+        recentDue = loc
+        handler.removeCallbacks(recentCheck)
+        handler.postDelayed(recentCheck, SavedLocations.RECENT_DWELL_MS)
+    }
+
+    /** The current folder as a [SavedLocation], or null where the pane could not come back. */
+    fun currentSaved(): SavedLocation? {
+        if (!this::currentDir.isInitialized) return null
+        val kind = currentKind()
+        val place = if (kind == Core.KIND_NET) placeFor(currentDir) else null
+        if (!SavedLocations.canSave(kind, place?.id, false, hostTreeOf(currentDir) >= 0)) return null
+        return SavedLocation.of(kind, place?.id, currentDir)
+    }
+
     /** The favourites changed elsewhere (the other pane, the menu): show them again. */
     fun reloadFavourites() {
         if (ready()) rebuildRows()
@@ -1672,6 +1711,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     // path bar
 
     private fun renderPath() {
+        scheduleRecent()
         val kind = currentKind()
         val place = if (kind == Core.KIND_NET) placeFor(currentDir) else null
         val mount = if (kind == Core.KIND_ARCHIVE) mountOf(currentDir) else null

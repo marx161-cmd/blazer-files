@@ -53,6 +53,7 @@ import dev.blazer.files.logic.PlaceError
 import dev.blazer.files.logic.PlaceField
 import dev.blazer.files.logic.PlaceStore
 import dev.blazer.files.logic.Proto
+import dev.blazer.files.logic.RetryRules
 import dev.blazer.files.logic.SavedLocation
 import dev.blazer.files.logic.SavedLocations
 import dev.blazer.files.logic.SelectionEntry
@@ -944,6 +945,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 return@jobSourcesAsync
             }
             Transfers.noteArchive(job, sources.firstOrNull { isArchiveLocation(it) })
+            Transfers.noteRetry(job, RetryRules.Spec(move, sources, targets.map { it.isDir }, dest.toBridge(), dest.path))
             source.clearSelection()
             showProgress()
         }
@@ -981,6 +983,13 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 toast(Core.lastError())
             } else {
                 Transfers.noteArchive(job, snap.sources.firstOrNull { isArchiveLocation(it) })
+                Transfers.noteRetry(
+                    job,
+                    RetryRules.Spec(
+                        snap.move, snap.sources, snap.entries.map { it.isDir }, place.toBridge(), place.path,
+                        snap.generation,
+                    ),
+                )
                 FileClipboard.markPasteSubmitted(job, snap.generation)
                 updatePasteVisibility()
                 showProgress()
@@ -2152,7 +2161,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 // out; the core hands their texts back as the "error" text.
                 JobSnapshot.STATE_DONE -> {
                     val problems = last.errorText
-                    if (problems == null || isFinishing) {
+                    if (offerRetry(last)) {
+                        // The dialog says what was left out and offers the retry.
+                    } else if (problems == null || isFinishing) {
                         toast(getString(R.string.transfer_finished))
                     } else {
                         AlertDialog.Builder(this)
@@ -2162,12 +2173,84 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     }
                 }
                 JobSnapshot.STATE_CANCELLED -> toast(getString(R.string.transfer_cancelled))
-                JobSnapshot.STATE_FAILED -> toast(last.errorText ?: getString(R.string.transfer_failed))
+                JobSnapshot.STATE_FAILED -> if (!offerRetry(last)) {
+                    toast(last.errorText ?: getString(R.string.transfer_failed))
+                }
             }
         }
         paneA.refresh()
         paneB.refresh()
         checkNameJobs()
+    }
+
+    /**
+     * A copy/move that failed or skipped failed items: list what did not
+     * complete and offer "Retry these" — the same destination, only those
+     * items ([RetryRules]).  Conflicts are answered per job in this engine
+     * (there is no submit-time policy), so the retry asks again where needed.
+     * True when a dialog was shown.
+     */
+    private fun offerRetry(job: Transfers.Job): Boolean {
+        val spec = job.retry ?: return false
+        if (isFinishing || !RetryRules.worthOffering(job.state, job.errors)) return false
+        job.retry = null
+        val finished = job.state == JobSnapshot.STATE_DONE
+        val head = if (finished) {
+            job.errorText ?: resources.getQuantityString(R.plurals.retry_errors, job.errors.toInt(), job.errors.toInt())
+        } else {
+            job.errorText ?: getString(R.string.transfer_failed)
+        }
+        val indices = RetryRules.unfinished(spec, job.changes, job.changesTruncated, finished, job.errors)
+        if (indices == null) {
+            AlertDialog.Builder(this)
+                .setTitle(job.title())
+                .setMessage(head + "\n\n" + getString(R.string.retry_cannot_tell))
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+            return true
+        }
+        if (indices.isEmpty()) return false
+        val names = indices.map { i ->
+            val name = RetryRules.pathOf(spec.sources[i])?.name ?: "?"
+            if (spec.isDir[i]) "$name/" else name
+        }
+        val message = buildString {
+            append(head).append("\n\n")
+            append(resources.getQuantityString(R.plurals.retry_not_completed, names.size, names.size)).append('\n')
+            for (n in names.take(RETRY_LIST_MAX)) append("• ").append(n).append('\n')
+            if (names.size > RETRY_LIST_MAX) append("… +").append(names.size - RETRY_LIST_MAX).append('\n')
+            append(getString(R.string.retry_to, spec.targetPath.display))
+            if (!spec.move && indices.any { spec.isDir[it] }) append("\n\n").append(getString(R.string.retry_folders_note))
+        }
+        AlertDialog.Builder(this)
+            .setTitle(job.title())
+            .setMessage(message)
+            .setPositiveButton(R.string.retry_these) { _, _ -> retryUnfinished(spec, indices) }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+        return true
+    }
+
+    /** Resubmits only [indices] of [spec]: same destination, same copy/move. */
+    private fun retryUnfinished(spec: RetryRules.Spec, indices: List<Int>) {
+        val sources = indices.map { spec.sources[it] }
+        val job = Transfers.copy(this, sources, spec.target, spec.targetPath, spec.move)
+        if (job <= 0) {
+            toast(Core.lastError())
+            return
+        }
+        Transfers.noteArchive(job, sources.firstOrNull { isArchiveLocation(it) })
+        Transfers.noteRetry(
+            job,
+            RetryRules.Spec(spec.move, sources, indices.map { spec.isDir[it] }, spec.target, spec.targetPath, spec.clipGeneration),
+        )
+        // A retried cut that completes must clear the cut like the paste would have.
+        val gen = spec.clipGeneration
+        if (spec.move && gen != null && FileClipboard.snapshot()?.generation == gen && !FileClipboard.hasPendingPaste()) {
+            FileClipboard.markPasteSubmitted(job, gen)
+        }
+        updatePasteVisibility()
+        showProgress()
     }
 
     override fun onQuestion(job: Transfers.Job, question: QuestionRecord) {
@@ -2345,5 +2428,6 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         private const val TAG_A = "paneA"
         private const val TAG_B = "paneB"
         private const val REQ_NOTIFICATIONS = 41
+        private const val RETRY_LIST_MAX = 12
     }
 }

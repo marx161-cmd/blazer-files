@@ -43,6 +43,18 @@ object Transfers {
         var destination: PathBytes? = null
         var lastErrorCode: Int = 0
         var errorText: String? = null
+
+        /** The snapshot's error count (items that failed and were skipped). */
+        var errors: Long = 0
+
+        /** The paths the job changed, collected once when it finished (in order). */
+        var changes: List<dev.blazer.files.wire.PathChange> = emptyList()
+
+        /** The core dropped changed paths beyond its cap: [changes] is incomplete. */
+        var changesTruncated: Boolean = false
+
+        /** What a copy/move was submitted with, for "Retry these" ([noteRetry]). */
+        var retry: dev.blazer.files.logic.RetryRules.Spec? = null
         var finishedAt: Long = 0
         var finalCollected: Boolean = false
 
@@ -216,6 +228,12 @@ object Transfers {
         notifyChanged()
     }
 
+    /** Keeps what copy/move [id] was submitted with, so its unfinished items can be retried. */
+    fun noteRetry(id: Long, spec: dev.blazer.files.logic.RetryRules.Spec) {
+        val job = synchronized(jobs) { jobs[id] } ?: return
+        job.retry = spec
+    }
+
     /** Marks [id] as reading from the archive at [location] (see [Job.archiveLocation]). */
     fun noteArchive(id: Long, location: ByteArray?, retry: ((String) -> Long)? = null) {
         val job = synchronized(jobs) { jobs[id] } ?: return
@@ -365,6 +383,7 @@ object Transfers {
         val snapshots: List<Pair<JobSnapshot, String>>,
         val questions: Map<Long, QuestionRecord>,
         val finals: Map<Long, Pair<String?, Long>>,
+        val changes: Map<Long, Pair<List<dev.blazer.files.wire.PathChange>, Boolean>> = emptyMap(),
     )
 
     private fun pollBlocking(): PollResult {
@@ -372,6 +391,7 @@ object Transfers {
         val snapshots = JobSnapshot.decodeAllWithNames(bytes)
         val pending = LinkedHashMap<Long, QuestionRecord>()
         val finals = LinkedHashMap<Long, Pair<String?, Long>>()
+        val changeLists = LinkedHashMap<Long, Pair<List<dev.blazer.files.wire.PathChange>, Boolean>>()
         for ((snap, _) in snapshots) {
             if (snap.jobId <= 0) continue
             if (snap.hasQuestion && snap.questionId != 0) {
@@ -387,14 +407,17 @@ object Transfers {
                         ?.let { String(it, Charsets.UTF_8) }
                         ?.ifEmpty { null }
                     val res = NativeBridge.nativeJobResults(Core.ctx, snap.jobId)
-                    val changed = if (res != null && res.isNotEmpty()) {
-                        ChangedPaths.decode(res).size.toLong()
-                    } else 0L
-                    finals[snap.jobId] = err to changed
+                    val list = if (res != null && res.isNotEmpty()) ChangedPaths.decode(res) else emptyList()
+                    finals[snap.jobId] = err to list.size.toLong()
+                    // Kept for "Retry these" (copy/move only; the list is read once).
+                    if (snap.kind == JobSnapshot.JOB_COPY || snap.kind == JobSnapshot.JOB_MOVE) {
+                        val truncated = NativeBridge.nativeJobResultsTruncated(Core.ctx, snap.jobId) != 0
+                        changeLists[snap.jobId] = list to truncated
+                    }
                 }
             }
         }
-        return PollResult(snapshots, pending, finals)
+        return PollResult(snapshots, pending, finals, changeLists)
     }
 
     private fun apply(result: PollResult) {
@@ -423,12 +446,17 @@ object Transfers {
             job.bytesDone = snap.bytesDone
             job.rate = snap.rateBps
             job.lastErrorCode = snap.lastErrorCode
+            job.errors = snap.errors
             job.name = currentName.ifEmpty { job.name }
             if (!wasActive && job.isActive) job.finishedAt = 0
             if (wasActive && !job.isActive) job.finishedAt = now
             result.finals[job.id]?.let { (err, changedCount) ->
                 job.errorText = err
                 job.finalCollected = true
+                result.changes[job.id]?.let { (list, truncated) ->
+                    job.changes = list
+                    job.changesTruncated = truncated
+                }
                 if (changedCount > 0) Log.i(TAG, "job ${job.id} changed $changedCount paths")
             }
         }

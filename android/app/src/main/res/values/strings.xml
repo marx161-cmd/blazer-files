@@ -329,6 +329,19 @@
     <string name="selection_review_title">Ticked: %1$d</string>
     <string name="selection_review_clear">Clear all</string>
     <string name="selection_review_remove">Untick</string>
+    <!-- Round 3: retry unfinished -->
+    <string name="retry_these">Retry these</string>
+    <plurals name="retry_errors">
+        <item quantity="one">%1$d item failed and was skipped.</item>
+        <item quantity="other">%1$d items failed and were skipped.</item>
+    </plurals>
+    <plurals name="retry_not_completed">
+        <item quantity="one">Not completed (%1$d):</item>
+        <item quantity="other">Not completed (%1$d):</item>
+    </plurals>
+    <string name="retry_to">to %1$s</string>
+    <string name="retry_folders_note">Folders are copied again into the same place (the core cannot tell which of their files arrived): answer “already exists” with Skip + Apply to all to keep what is there.</string>
+    <string name="retry_cannot_tell">More changes than the core keeps: it cannot tell which items are missing. Copy them again.</string>
     <!-- Round 3: recent locations -->
     <string name="recent_title">Recent</string>
     <string name="recent_empty">No recent folders yet</string>

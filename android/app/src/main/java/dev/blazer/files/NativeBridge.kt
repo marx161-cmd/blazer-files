@@ -174,6 +174,12 @@ object NativeBridge {
     external fun nativeJobCancel(ctx: Long, job: Long): Int
     external fun nativeJobResults(ctx: Long, job: Long): ByteArray?
     external fun nativeJobError(ctx: Long, job: Long): ByteArray?
+
+    /**
+     * 1 when the job's changed-path list ([nativeJobResults]) was cut at the
+     * core's cap, 0 when complete, -1 for a closed context (`job_extras.rs`).
+     */
+    external fun nativeJobResultsTruncated(ctx: Long, job: Long): Int
     external fun nativeJobForget(ctx: Long, job: Long): Int
 
     // archives as folders (location tag 4)

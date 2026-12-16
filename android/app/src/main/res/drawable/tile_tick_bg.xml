@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Round 5 grid tile: the corner tick sits on the row scrim (a theme role,
+     no new colour) so it stays visible on top of a bright photo. -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="@color/info_button_ripple">
+    <item>
+        <shape android:shape="oval">
+            <solid android:color="?attr/blazerRowScrim" />
+        </shape>
+    </item>
+</ripple>

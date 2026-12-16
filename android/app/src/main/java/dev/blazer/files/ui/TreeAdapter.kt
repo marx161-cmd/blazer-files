@@ -23,7 +23,7 @@ import dev.blazer.files.logic.Selection
 class TreeAdapter(
     private val prefs: Prefs,
     private val callbacks: Callbacks,
-) : RecyclerView.Adapter<TreeAdapter.VH>() {
+) : RecyclerView.Adapter<TreeAdapter.VH>(), PaneRows {
 
     interface Callbacks {
         fun onClick(row: Row)
@@ -71,7 +71,7 @@ class TreeAdapter(
     var folderCountCancel: ((PathBytes) -> Unit)? = null
 
     /** One file row shown highlighted ("Show in other pane" on a file), or null. */
-    var highlight: PathBytes? = null
+    override var highlight: PathBytes? = null
 
     private var rows: List<Row> = emptyList()
     private var checked: Selection = Selection()
@@ -80,7 +80,7 @@ class TreeAdapter(
     private var query: String = ""
     private var partial: Boolean = false
 
-    fun submit(
+    override fun submit(
         newRows: List<Row>,
         checkedRows: Selection,
         current: PathBytes?,
@@ -101,7 +101,7 @@ class TreeAdapter(
      * Repaint only the rows whose checked state changed.  Membership is a
      * hashed (parent, name) lookup, so no row path is built (review F12).
      */
-    fun setChecked(checkedRows: Selection) {
+    override fun setChecked(checkedRows: Selection) {
         val before = checked
         checked = checkedRows
         for (i in rows.indices) {
@@ -263,23 +263,6 @@ class TreeAdapter(
         )
     }
 
-    /**
-     * The icon tint of a place row: teal normally, red when the place is
-     * unreachable or its host key changed, dimmed while connecting.
-     */
-    private fun rootTint(root: RootItem): Int = when (root.kind) {
-        3 -> {
-            val status = NetSession.status(root.placeId ?: -1)
-            when (status.state) {
-                dev.blazer.files.logic.NetStates.State.UNREACHABLE -> IconTable.RED
-                dev.blazer.files.logic.NetStates.State.HOST_KEY_CHANGED -> IconTable.RED
-                dev.blazer.files.logic.NetStates.State.CONNECTING -> 0x9966FFE8.toInt()
-                else -> IconTable.TEAL
-            }
-        }
-        else -> IconTable.TEAL
-    }
-
     private fun metaText(row: Row, dir: Boolean): String {
         val parts = ArrayList<String>(2)
         if (!row.isRootRow) {
@@ -339,6 +322,23 @@ class TreeAdapter(
     companion object {
         const val PAYLOAD_SELECTION = "sel"
         const val PAYLOAD_COUNT = "count"
+
+        /**
+         * The icon tint of a place row: teal normally, red when the place is
+         * unreachable or its host key changed, dimmed while connecting.
+         */
+        fun rootTint(root: RootItem): Int = when (root.kind) {
+            3 -> {
+                val status = NetSession.status(root.placeId ?: -1)
+                when (status.state) {
+                    dev.blazer.files.logic.NetStates.State.UNREACHABLE -> IconTable.RED
+                    dev.blazer.files.logic.NetStates.State.HOST_KEY_CHANGED -> IconTable.RED
+                    dev.blazer.files.logic.NetStates.State.CONNECTING -> 0x9966FFE8.toInt()
+                    else -> IconTable.TEAL
+                }
+            }
+            else -> IconTable.TEAL
+        }
 
         fun itemsText(n: Int): String = dev.blazer.files.logic.FolderCountRules.itemsText(n)
     }

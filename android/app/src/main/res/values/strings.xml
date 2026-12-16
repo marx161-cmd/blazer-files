@@ -186,6 +186,12 @@
     <string name="settings_small">Small</string>
     <string name="settings_medium">Medium</string>
     <string name="settings_large">Large</string>
+    <!-- Round 5: grid view -->
+    <string name="action_view_grid">Grid</string>
+    <string name="action_view_list">List</string>
+    <string name="settings_grid_size">Grid tile size: %1$s</string>
+    <string name="settings_grid_size_title">Grid tile size</string>
+    <string name="grid_video">Video</string>
     <string name="theme_title">Theme</string>
     <string name="theme_glass">Glass (see-through)</string>
     <string name="theme_system">Follow system</string>

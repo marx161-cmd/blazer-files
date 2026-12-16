@@ -1685,6 +1685,14 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     /** The place that owns [path] in this pane's context, or `null`. */
     fun placeAt(path: PathBytes): Place? = placeFor(path)
 
+    /**
+     * True when the folder [dir]'s current listing has an entry named [name]
+     * (exact bytes, hidden entries included).  False when the folder is not
+     * listed here: the job's own answer is then the check.
+     */
+    fun nameExists(dir: PathBytes, name: ByteArray): Boolean =
+        dirs[dir]?.model?.nameIndex()?.containsKey(BytesKey(name)) == true
+
     /** The listing error of the current folder, if its last listing failed. */
     fun currentError(): String? = dirs[currentDir]?.error
 

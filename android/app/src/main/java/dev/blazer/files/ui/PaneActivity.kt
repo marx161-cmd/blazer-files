@@ -44,6 +44,7 @@ import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.PaneLocation
 import dev.blazer.files.logic.NetStates
+import dev.blazer.files.logic.NameDialogRules
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.OpenRules
 import dev.blazer.files.logic.PathBytes
@@ -488,7 +489,13 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         return true
     }
 
-    /** Asks for one name and starts the mkdir / create-file job for it. */
+    /**
+     * Asks for one name and starts the mkdir / create-file job for it.  The
+     * dialog closes only once the job succeeded: a name the folder already has
+     * (its listing, then the core's own answer) or an invalid one keeps the
+     * dialog with the typed text and an inline error, and cancelling the
+     * system-path warning leaves it open too ([NameDialogRules]).
+     */
     private fun promptNewEntry(source: PaneFragment, directory: Boolean) {
         val titleRes = if (directory) R.string.action_new_folder else R.string.action_new_file
         val input = EditText(this)
@@ -501,35 +508,89 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .setNegativeButton(R.string.action_cancel, null)
             .create()
         dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ok.setOnClickListener {
                 val name = input.text.toString().trim()
                 if (!EntryNames.isValid(name)) {
-                    input.error = getString(R.string.error_generic)
-                } else if (refuseNewEntryInPlace(source)) {
+                    input.error = getString(R.string.name_invalid)
+                    return@setOnClickListener
+                }
+                if (refuseNewEntryInPlace(source)) {
                     // A picker in a place whose root advertises no create: nothing
                     // is submitted (the browser never reaches this).
                     dialog.dismiss()
-                } else {
-                    val location = source.currentLocation()
-                    val path = location.child(name.toByteArray(Charsets.UTF_8))
-                    refuseIfHardBlocked(
-                        listOf(path),
-                        if (directory) R.string.action_new_folder else R.string.action_new_file,
-                    ) {
-                        // The second argument is the native target: the NEW
-                        // entry's own location, never its parent directory.
-                        val job = if (directory) {
-                            Transfers.mkdir(this, path.toBridge(), path.path)
-                        } else {
-                            Transfers.createFile(this, path.toBridge(), path.path)
-                        }
-                        if (job <= 0) toast(Core.lastError()) else showProgress()
+                    return@setOnClickListener
+                }
+                val location = source.currentLocation()
+                val nameBytes = name.toByteArray(Charsets.UTF_8)
+                if (NameDialogRules.taken(nameBytes, { source.nameExists(location.path, it) })) {
+                    input.error = getString(R.string.name_exists)
+                    return@setOnClickListener
+                }
+                val path = location.child(nameBytes)
+                refuseIfHardBlocked(
+                    listOf(path),
+                    if (directory) R.string.action_new_folder else R.string.action_new_file,
+                ) {
+                    // The second argument is the native target: the NEW
+                    // entry's own location, never its parent directory.
+                    val job = if (directory) {
+                        Transfers.mkdir(this, path.toBridge(), path.path)
+                    } else {
+                        Transfers.createFile(this, path.toBridge(), path.path)
                     }
-                    dialog.dismiss()
+                    if (job <= 0) {
+                        input.error = Core.lastError()
+                    } else {
+                        awaitNameJob(job, dialog, input)
+                    }
                 }
             }
         }
         dialog.show()
+    }
+
+    /** Name dialogs waiting for their job's answer, by job id. */
+    private val nameJobs = LinkedHashMap<Long, (Transfers.Job?) -> Unit>()
+
+    /**
+     * Keep [dialog] open (OK disabled) until [job] has finished, then close it
+     * on success or put the core's "exists" / "invalid" answer on [input].
+     */
+    private fun awaitNameJob(job: Long, dialog: AlertDialog, input: EditText) {
+        val ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        ok.isEnabled = false
+        input.error = null
+        nameJobs[job] = { j ->
+            ok.isEnabled = true
+            val after = if (j == null) {
+                NameDialogRules.After.CLOSE
+            } else {
+                NameDialogRules.after(
+                    finished = !j.isActive,
+                    failed = j.state == JobSnapshot.STATE_FAILED,
+                    cancelled = j.state == JobSnapshot.STATE_CANCELLED,
+                    errorCode = j.lastErrorCode,
+                )
+            }
+            when (after) {
+                NameDialogRules.After.EXISTS -> input.error = getString(R.string.name_exists)
+                NameDialogRules.After.INVALID -> input.error = getString(R.string.name_invalid)
+                else -> if (dialog.isShowing) dialog.dismiss()
+            }
+        }
+        dialog.setOnDismissListener { nameJobs.remove(job) }
+        checkNameJobs()
+    }
+
+    /** Answer every name dialog whose job has finished (or was forgotten). */
+    private fun checkNameJobs() {
+        if (nameJobs.isEmpty()) return
+        for (id in nameJobs.keys.toList()) {
+            val job = Transfers.find(id)
+            if (job != null && job.isActive) continue
+            nameJobs.remove(id)?.invoke(job)
+        }
     }
 
     override fun onRenameRequested(source: PaneFragment) {
@@ -555,23 +616,32 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val name = input.text.toString().trim()
                 if (!EntryNames.isValid(name)) {
-                    input.error = getString(R.string.error_generic)
+                    input.error = getString(R.string.name_invalid)
                     return@setOnClickListener
                 }
-                // An unedited field means "keep the name": send the exact
-                // listing bytes, never the lossy display string (F20).
-                val newName = if (name == target.name) {
-                    target.nameBytes
-                } else {
-                    name.toByteArray(Charsets.UTF_8)
+                // An unedited field means "keep the name": nothing to do (the
+                // display string may be lossy, so it is never sent back, F20).
+                if (name == target.name) {
+                    dialog.dismiss()
+                    return@setOnClickListener
                 }
-                dialog.dismiss()
+                val newName = name.toByteArray(Charsets.UTF_8)
+                if (NameDialogRules.taken(newName, { source.nameExists(target.parent, it) }, target.nameBytes)) {
+                    input.error = getString(R.string.name_exists)
+                    return@setOnClickListener
+                }
+                // The name dialog stays under the confirmation: Cancel there
+                // returns to it with the typed name.
                 confirmDestructive(R.string.action_rename, listOf(target), R.string.action_rename) {
                     source.jobSourcesAsync(listOf(target)) { sources ->
                         if (sources == null) return@jobSourcesAsync
                         val job = Transfers.rename(this, sources[0], target.pathBytes, newName)
-                        if (job <= 0) toast(Core.lastError()) else showProgress()
-                        source.clearSelection()
+                        if (job <= 0) {
+                            input.error = Core.lastError()
+                        } else {
+                            source.clearSelection()
+                            awaitNameJob(job, dialog, input)
+                        }
                     }
                 }
             }
@@ -1875,6 +1945,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             }
         }
         updateProgress()
+        checkNameJobs()
         if (resumed) showNextQuestion()
     }
 
@@ -1901,6 +1972,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         }
         paneA.refresh()
         paneB.refresh()
+        checkNameJobs()
     }
 
     override fun onQuestion(job: Transfers.Job, question: QuestionRecord) {

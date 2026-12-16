@@ -173,6 +173,9 @@ struct TestBackend {
     fail_remove: std::sync::Mutex<Option<BPath>>,
     /// Stats carry no file key (like SFTP).
     no_keys: std::sync::atomic::AtomicBool,
+    /// `stat` of `.0` reports the file key of `.1` (a folder loop without
+    /// root: a child that is "the same folder" as an ancestor).
+    key_alias: std::sync::Mutex<Option<(BPath, BPath)>>,
     /// `list` of this folder never ends on its own: fake names, one per ms,
     /// until the sink says Break (or 5 s, so a broken test cannot hang).
     endless_list: std::sync::Mutex<Option<BPath>>,
@@ -192,6 +195,7 @@ impl TestBackend {
             panic_on: std::sync::Mutex::new(None),
             fail_remove: std::sync::Mutex::new(None),
             no_keys: std::sync::atomic::AtomicBool::new(false),
+            key_alias: std::sync::Mutex::new(None),
             endless_list: std::sync::Mutex::new(None),
             slow_stat: std::sync::Mutex::new(Vec::new()),
             log: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -223,6 +227,12 @@ impl Backend for TestBackend {
             }
         }
         let mut st = self.inner.stat(p, follow, cx)?;
+        let alias = self.key_alias.lock().unwrap().clone();
+        if let Some((from, to)) = alias {
+            if &from == p {
+                st.key = self.inner.stat(&to, follow, cx)?.key;
+            }
+        }
         if self.no_keys.load(std::sync::atomic::Ordering::SeqCst) {
             st.key = None;
         }
@@ -2516,5 +2526,52 @@ mod post_order_cancel {
         assert_eq!(z.outcome, ItemOutcome::NotStarted);
         assert_eq!(r.items[0].outcome, ItemOutcome::Cancelled);
         assert_eq!(r.items[0].unfinished_descendants as usize, r.descendants.len());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review item 7: a real folder loop is still caught after 7d2c1ac
+
+mod folder_loop {
+    use super::*;
+    use crate::outcome::ItemOutcome;
+
+    #[test]
+    fn a_child_that_is_its_own_ancestor_is_a_loop_and_the_rest_is_copied() {
+        let dir = tmp();
+        let backend = Arc::new(TestBackend::new(None, None));
+        let registry = Arc::new(Registry::new());
+        registry.register(RootSpec::Local, Arc::new(LocalBackend::new()));
+        registry.register(RootSpec::Host { tree: 1 }, Arc::clone(&backend) as Arc<dyn Backend>);
+        let engine = JobEngine::new(registry, 1);
+        let top = dir.path().join("top");
+        std::fs::create_dir_all(top.join("mid/again")).unwrap();
+        std::fs::write(top.join("mid/again/inner"), b"i").unwrap();
+        std::fs::write(top.join("ok"), b"ok").unwrap();
+        // top/mid/again "is" top (the same directory key): a loop.
+        *backend.key_alias.lock().unwrap() = Some((bp(&top.join("mid/again")), bp(&top)));
+        let dst = dir.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+
+        let id = engine.submit(JobSpec::Copy {
+            sources: vec![faulty_source(&top)],
+            target_dir: loc(&dst),
+            preserve: fs_backend::Preserve::Basic,
+        });
+        assert_eq!(wait_finished(&engine, id), STATE_DONE, "{:?}", engine.job_error(id));
+        assert!(engine.question(id).is_none());
+        assert_eq!(std::fs::read(dst.join("top/ok")).unwrap(), b"ok");
+        assert!(dst.join("top/mid").is_dir());
+        assert!(!dst.join("top/mid/again").exists(), "the loop is not entered");
+        let r = engine.item_report(id).unwrap();
+        assert!(!r.items[0].complete);
+        assert_eq!(r.descendants.len(), 1);
+        let l = &r.descendants[0];
+        assert_eq!(l.src, bp(&top.join("mid/again")));
+        assert!(
+            matches!(l.outcome, ItemOutcome::Failed { code, .. } if code == fs_types::FsErrorKind::Loop.code()),
+            "{:?}",
+            l.outcome
+        );
     }
 }

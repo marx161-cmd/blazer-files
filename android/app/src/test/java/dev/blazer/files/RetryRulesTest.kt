@@ -233,6 +233,26 @@ class RetryRulesTest {
         assertEquals(listOf("/s/dir/sub", "/s/dir"), p.prune.map { RetryRules.pathOf(it)!!.display })
     }
 
+    @Test fun a_folder_loop_is_never_retried() {
+        val loopItem = Item(
+            0, RetryRules.FAILED, 0, RetryRules.RES_NEW,
+            RetryRules.ITEM_KIND_KNOWN or RetryRules.ITEM_IS_DIR or RetryRules.ITEM_HAS_DST,
+            2, 1, RetryRules.ERR_LOOP, 0, b("/s/top/mid/again"), b("/dst/top/mid/again"), "loop",
+        )
+        for (move in listOf(false, true)) {
+            val s = spec(move, "/s/top" to true)
+            val r = report(
+                listOf(item(0, "/s/top", "/dst/top", RetryRules.DONE, dir = true, complete = false, walked = true, unfinished = 1)),
+                listOf(loopItem),
+            )
+            val p = plan(s, r)
+            assertTrue(p.retry.isEmpty())
+            assertTrue(p.prune.isEmpty())
+            assertEquals(listOf("top/mid/again/"), p.loops)
+            assertFalse("the loop is listed", p.isEmpty)
+        }
+    }
+
     @Test fun a_copy_never_prunes() {
         val s = spec(false, "/s/dir" to true)
         val r = report(

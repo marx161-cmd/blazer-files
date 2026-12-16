@@ -21,6 +21,21 @@ class NameDialogRulesTest {
     }
 
     @Test
+    fun anEvictedJobIsNeverASuccessThatWasNotSeen() {
+        // No kept outcome: the dialog stays, saying the result is unknown.
+        assertEquals(After.UNKNOWN, NameDialogRules.afterEvicted(false, false, false, 0))
+        // A kept outcome answers exactly like a live finished job.
+        assertEquals(After.CLOSE, NameDialogRules.afterEvicted(true, false, false, 0))
+        assertEquals(After.CLOSE, NameDialogRules.afterEvicted(true, false, true, 0))
+        assertEquals(After.EXISTS, NameDialogRules.afterEvicted(true, true, false, NameDialogRules.ERR_EXISTS))
+        assertEquals(
+            After.INVALID,
+            NameDialogRules.afterEvicted(true, true, false, NameDialogRules.ERR_INVALID_NAME),
+        )
+        assertEquals(After.FAILED, NameDialogRules.afterEvicted(true, true, false, 6))
+    }
+
+    @Test
     fun codesMatchTheCore() {
         // fs-types FsErrorKind::code: Exists = 2, InvalidName = 9.
         assertEquals(2, NameDialogRules.ERR_EXISTS)

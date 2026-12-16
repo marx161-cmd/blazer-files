@@ -33,7 +33,20 @@ object NameDialogRules {
 
         /** Failed for another reason: close (the job's own failure message is shown). */
         FAILED,
+
+        /**
+         * The job's end was never observed (evicted with no kept outcome):
+         * keep the dialog and say so — never report a success not seen.
+         */
+        UNKNOWN,
     }
+
+    /**
+     * The answer for a job no longer in the job table: its kept final
+     * [state] / [errorCode] when there is one ([known]), else [After.UNKNOWN].
+     */
+    fun afterEvicted(known: Boolean, failed: Boolean, cancelled: Boolean, errorCode: Int): After =
+        if (!known) After.UNKNOWN else after(true, failed, cancelled, errorCode)
 
     /**
      * What the dialog does once its job reports [finished] (done = no error,

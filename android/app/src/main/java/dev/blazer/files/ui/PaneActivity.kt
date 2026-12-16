@@ -539,9 +539,13 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     return@setOnClickListener
                 }
                 val path = location.child(nameBytes)
+                // One submit: OK stays off from the first valid tap until the
+                // warning is cancelled or the job has answered.
+                ok.isEnabled = false
                 refuseIfHardBlocked(
                     listOf(path),
                     if (directory) R.string.action_new_folder else R.string.action_new_file,
+                    onCancelled = { ok.isEnabled = true },
                 ) {
                     // The second argument is the native target: the NEW
                     // entry's own location, never its parent directory.
@@ -552,6 +556,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     }
                     if (job <= 0) {
                         input.error = Core.lastError()
+                        ok.isEnabled = true
                     } else {
                         awaitNameJob(job, dialog, input)
                     }
@@ -575,7 +580,15 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         nameJobs[job] = { j ->
             ok.isEnabled = true
             val after = if (j == null) {
-                NameDialogRules.After.CLOSE
+                // Evicted before this dialog looked: its kept outcome, or
+                // "unknown" — a success that was not observed is not reported.
+                val o = Transfers.outcome(job)
+                NameDialogRules.afterEvicted(
+                    known = o != null,
+                    failed = o?.state == JobSnapshot.STATE_FAILED,
+                    cancelled = o?.state == JobSnapshot.STATE_CANCELLED,
+                    errorCode = o?.lastErrorCode ?: 0,
+                )
             } else {
                 NameDialogRules.after(
                     finished = !j.isActive,
@@ -587,6 +600,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             when (after) {
                 NameDialogRules.After.EXISTS -> input.error = getString(R.string.name_exists)
                 NameDialogRules.After.INVALID -> input.error = getString(R.string.name_invalid)
+                NameDialogRules.After.UNKNOWN -> {
+                    input.error = getString(R.string.name_result_unknown)
+                    activeFragment().refresh()
+                }
                 else -> if (dialog.isShowing) dialog.dismiss()
             }
         }
@@ -624,7 +641,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .setNegativeButton(R.string.action_cancel, null)
             .create()
         dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ok.setOnClickListener {
                 val name = input.text.toString().trim()
                 if (!EntryNames.isValid(name)) {
                     input.error = getString(R.string.name_invalid)
@@ -642,13 +660,25 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     return@setOnClickListener
                 }
                 // The name dialog stays under the confirmation: Cancel there
-                // returns to it with the typed name.
-                confirmDestructive(R.string.action_rename, listOf(target), R.string.action_rename) {
+                // returns to it with the typed name.  One submit: OK stays off
+                // from the first valid tap until the confirmation is cancelled,
+                // the sources are refused or the job has answered.
+                ok.isEnabled = false
+                confirmDestructive(
+                    R.string.action_rename,
+                    listOf(target),
+                    R.string.action_rename,
+                    onCancelled = { ok.isEnabled = true },
+                ) {
                     source.jobSourcesAsync(listOf(target)) { sources ->
-                        if (sources == null) return@jobSourcesAsync
+                        if (sources == null) {
+                            ok.isEnabled = true
+                            return@jobSourcesAsync
+                        }
                         val job = Transfers.rename(this, sources[0], target.pathBytes, newName)
                         if (job <= 0) {
                             input.error = Core.lastError()
+                            ok.isEnabled = true
                         } else {
                             source.clearSelection()
                             awaitNameJob(job, dialog, input)
@@ -705,14 +735,21 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         titleRes: Int,
         message: String,
         positiveRes: Int,
+        onCancelled: () -> Unit = {},
         onConfirmed: () -> Unit,
     ): AlertDialog {
+        var confirmed = false
         val dialog = AlertDialog.Builder(this)
             .setTitle(titleRes)
             .setMessage(message)
-            .setPositiveButton(positiveRes) { _, _ -> onConfirmed() }
+            .setPositiveButton(positiveRes) { _, _ ->
+                confirmed = true
+                onConfirmed()
+            }
             .setNegativeButton(R.string.action_cancel, null)
             .create()
+        // Cancel, Back or a tap outside: every way out but the positive one.
+        dialog.setOnDismissListener { if (!confirmed) onCancelled() }
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 .setTextColor(themeColor(R.attr.blazerDanger))
@@ -725,6 +762,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         titleRes: Int,
         targets: List<SelectionEntry>,
         positiveRes: Int = R.string.action_delete,
+        onCancelled: () -> Unit = {},
         onConfirmed: () -> Unit,
     ) {
         // ONE decision (PathDanger.grade, on both where a name sits and what it
@@ -745,7 +783,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 return
             }
             val s = plan[i]
-            dangerConfirm(s.titleRes, s.message, positiveRes) { step(i + 1) }
+            dangerConfirm(s.titleRes, s.message, positiveRes, onCancelled) { step(i + 1) }
         }
         step(0)
     }
@@ -753,6 +791,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private fun refuseIfHardBlocked(
         paths: List<dev.blazer.files.logic.PaneLocation>,
         positiveRes: Int = R.string.action_delete,
+        onCancelled: () -> Unit = {},
         then: () -> Unit,
     ) {
         val hard = paths.filter { hardBlocked(it.path.display) }
@@ -765,6 +804,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             R.string.root_confirm_title,
             "This is a system path. Changing it can break the phone:\n\n$names",
             positiveRes,
+            onCancelled,
             then,
         )
     }

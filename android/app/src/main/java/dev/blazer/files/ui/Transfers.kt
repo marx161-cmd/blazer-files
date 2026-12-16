@@ -117,6 +117,28 @@ object Transfers {
 
     fun find(id: Long): Job? = jobs[id]
 
+    /** How a finished job ended: kept after the job leaves [jobs]. */
+    class Outcome(val state: Int, val lastErrorCode: Int)
+
+    /** The last [OUTCOMES_KEPT] evicted jobs' outcomes, oldest first (main thread). */
+    private val outcomes = object : LinkedHashMap<Long, Outcome>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Outcome>?): Boolean =
+            size > OUTCOMES_KEPT
+    }
+
+    /**
+     * The outcome of a job that has already been evicted from [jobs], or null
+     * when it was never seen ending (a name dialog then reports "unknown",
+     * never success).
+     */
+    fun outcome(id: Long): Outcome? = synchronized(outcomes) { outcomes[id] }
+
+    private fun keepOutcome(job: Job) {
+        synchronized(outcomes) { outcomes[job.id] = Outcome(job.state, job.lastErrorCode) }
+    }
+
+    private const val OUTCOMES_KEPT = 64
+
     fun pendingQuestions(): List<PendingQuestion> = synchronized(questions) { questions.values.toList() }
 
     fun pendingFor(jobId: Long): PendingQuestion? = synchronized(questions) { questions[jobId] }
@@ -303,6 +325,7 @@ object Transfers {
     fun dismissFinished(id: Long) {
         val job = jobs[id] ?: return
         if (!job.isActive) {
+            keepOutcome(job)
             synchronized(jobs) { jobs.remove(id) }
             Core.jobIo { NativeBridge.nativeJobForget(Core.ctx, id) }
             notifyChanged()
@@ -444,7 +467,10 @@ object Transfers {
             for (id in finished) {
                 Core.jobIo { NativeBridge.nativeJobForget(Core.ctx, id) }
             }
-            synchronized(jobs) { jobs.keys.removeAll(finished.toSet()) }
+            synchronized(jobs) {
+                for (id in finished) jobs[id]?.let { keepOutcome(it) }
+                jobs.keys.removeAll(finished.toSet())
+            }
             notifyChanged()
         }
 

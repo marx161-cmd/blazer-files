@@ -132,12 +132,16 @@ class FastScrollBar @JvmOverloads constructor(
                 if (!dragging) return false
                 dragging = false
                 parent?.requestDisallowInterceptTouchEvent(false)
+                if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
                 show()
                 return true
             }
         }
         return dragging
     }
+
+    /** A drag is not a click; nothing listens, but accessibility services may. */
+    override fun performClick(): Boolean = super.performClick()
 
     override fun onDetachedFromWindow() {
         removeCallbacks(hide)

@@ -174,4 +174,35 @@ object SavedLocations {
 
     fun rootFor(roots: List<RootItem>, loc: SavedLocation): RootItem? =
         rootFor(roots, loc.kind, if (loc.isNet) loc.placeId else null, loc.path)
+
+    /**
+     * First line of a saved folder: a folder that IS a root row's own folder
+     * is called like that row ("Internal storage", "Device root", "Root (uid
+     * 0)", "Termux home", the place's name); below that its own name.
+     */
+    fun title(loc: SavedLocation, root: RootItem?): String =
+        if (root != null && root.pathBytes == loc.path) root.label else loc.label
+
+    /**
+     * Second line: where it is.  A plain phone folder shows its path
+     * ([displayPath]: `/sdcard/...`); every other kind shows its root row's
+     * label and the path, so two `/` (Device root, Root (uid 0), an Immich
+     * place) never look alike.  [placeLabel] = the place's name for a network
+     * location (null = the place was removed, [removed] says so).
+     */
+    fun where(
+        loc: SavedLocation,
+        root: RootItem?,
+        placeLabel: String?,
+        displayPath: (String) -> String,
+        removed: (String) -> String,
+    ): String {
+        val path = loc.path.display
+        return when (loc.kind) {
+            SavedLocation.KIND_NET ->
+                if (placeLabel == null) removed(path) else "$placeLabel · $path"
+            SavedLocation.KIND_ROOT -> "${root?.label ?: "root"} · $path"
+            else -> displayPath(path)
+        }
+    }
 }

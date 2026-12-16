@@ -42,7 +42,6 @@ import dev.blazer.files.logic.FileClipboard
 import dev.blazer.files.logic.GlassPalette
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.ImmichRules
-import dev.blazer.files.logic.NamePattern
 import dev.blazer.files.logic.PaneLocation
 import dev.blazer.files.logic.NetStates
 import dev.blazer.files.logic.NameDialogRules
@@ -1469,7 +1468,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         val pane = activeFragment()
         // It matches the CURRENT folder's rows only (the path bar's folder),
         // not other folders' rows the tree shows: the dialog says which.
-        val folder = NamePattern.folderLabel(pane.currentPath())
+        val folder = pane.currentFolderTitle()
         val input = EditText(this)
         input.setSingleLine(true)
         input.hint = getString(R.string.select_pattern_hint)
@@ -1912,7 +1911,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         val pane = activeFragment()
         val labels = list.map { loc ->
             val where = pane.describeSaved(loc)
-            android.text.SpannableStringBuilder(loc.label).append('\n').append(
+            android.text.SpannableStringBuilder(pane.titleOfSaved(loc)).append('\n').append(
                 where,
                 android.text.style.RelativeSizeSpan(0.8f),
                 android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
@@ -1965,7 +1964,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         }
         actions.add(getString(R.string.favourite_remove) to { l -> SavedLocations.remove(l, favourite) })
         AlertDialog.Builder(this)
-            .setTitle(favourite.label)
+            .setTitle(source.titleOfSaved(favourite))
             .setItems(actions.map { it.first }.toTypedArray()) { _, which ->
                 val now = SavedLocations.decodeList(prefs.favourites)
                 prefs.favourites = SavedLocations.encodeList(actions[which].second(now))

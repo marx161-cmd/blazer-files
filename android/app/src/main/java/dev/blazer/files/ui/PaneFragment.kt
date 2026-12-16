@@ -1688,7 +1688,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private fun favouriteRow(fav: SavedLocation): RootItem {
         val gone = !SavedLocations.placeExists(fav, NetSession.places.map { it.id }.toSet())
         return RootItem(
-            fav.label,
+            titleOfSaved(fav),
             fav.path.display,
             -1,
             describeSaved(fav),
@@ -1735,7 +1735,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 if (now.size >= SavedLocations.MAX_FAVOURITES) toast(getString(R.string.favourites_full))
                 else {
                     saveFavourites(SavedLocations.addFavourite(now, loc))
-                    toast(getString(R.string.favourite_added, loc.label))
+                    toast(getString(R.string.favourite_added, titleOfSaved(loc)))
                 }
             })
         }
@@ -1808,15 +1808,34 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (ready()) rebuildRows()
     }
 
-    /** Second line of a saved folder: where it is (place, `root:`, storage path). */
-    fun describeSaved(loc: SavedLocation): String = when (loc.kind) {
-        Core.KIND_NET -> {
+    /** The root row a saved folder belongs to in this pane, or null. */
+    private fun rootOfSaved(loc: SavedLocation): RootItem? = SavedLocations.rootFor(sources, loc)
+
+    /** First line of a saved folder ([SavedLocations.title]: a root row's own folder by the row's name). */
+    fun titleOfSaved(loc: SavedLocation): String {
+        val root = rootOfSaved(loc)
+        if (root == null && loc.isNet) {
+            // A picker that does not offer the place still names its top folder.
             val place = NetSession.place(loc.placeId)
-            if (place == null) getString(R.string.favourite_place_removed, loc.path.display)
-            else "${place.label}:${loc.path.display}"
+            if (place != null && PathBytes.of(place.panePath()) == loc.path) return place.label
         }
-        Core.KIND_ROOT -> "root:${loc.path.display}"
-        else -> Core.displayPath(loc.path.display)
+        return SavedLocations.title(loc, root)
+    }
+
+    /** Second line of a saved folder: where it is ([SavedLocations.where]). */
+    fun describeSaved(loc: SavedLocation): String = SavedLocations.where(
+        loc,
+        rootOfSaved(loc),
+        if (loc.isNet) NetSession.place(loc.placeId)?.label else null,
+        { Core.displayPath(it) },
+        { getString(R.string.favourite_place_removed, it) },
+    )
+
+    /** The current folder's name for a dialog title (a root row's own folder: the row's name). */
+    fun currentFolderTitle(): String {
+        val saved = currentSaved()
+        if (saved != null) return titleOfSaved(saved)
+        return NamePattern.folderLabel(currentDir)
     }
 
     /**

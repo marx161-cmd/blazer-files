@@ -1,6 +1,5 @@
 package dev.blazer.files.logic
 
-import dev.blazer.files.ui.RootItem
 import java.util.Base64
 
 /**
@@ -158,12 +157,12 @@ object SavedLocations {
      * (uid 0)" (kind 2), never to nothing.  SAF host rows never match (a saved
      * location is never inside one).  Null when the pane has no such row.
      */
-    fun rootFor(roots: List<RootItem>, kind: Int, placeId: Int?, path: PathBytes): RootItem? {
+    fun <R : RootRow> rootFor(roots: List<R>, kind: Int, placeId: Int?, path: PathBytes): R? {
         if (kind == SavedLocation.KIND_NET) {
             val id = placeId ?: return null
             return roots.firstOrNull { it.kind == SavedLocation.KIND_NET && it.placeId == id && it.hostTree < 0 }
         }
-        var best: RootItem? = null
+        var best: R? = null
         for (root in roots) {
             if (root.hostTree >= 0 || root.isFavourites || root.kind != kind) continue
             if (!path.startsWith(root.pathBytes)) continue
@@ -172,7 +171,7 @@ object SavedLocations {
         return best
     }
 
-    fun rootFor(roots: List<RootItem>, loc: SavedLocation): RootItem? =
+    fun <R : RootRow> rootFor(roots: List<R>, loc: SavedLocation): R? =
         rootFor(roots, loc.kind, if (loc.isNet) loc.placeId else null, loc.path)
 
     /**
@@ -180,7 +179,7 @@ object SavedLocations {
      * is called like that row ("Internal storage", "Device root", "Root (uid
      * 0)", "Termux home", the place's name); below that its own name.
      */
-    fun title(loc: SavedLocation, root: RootItem?): String =
+    fun title(loc: SavedLocation, root: RootRow?): String =
         if (root != null && root.pathBytes == loc.path) root.label else loc.label
 
     /**
@@ -192,7 +191,7 @@ object SavedLocations {
      */
     fun where(
         loc: SavedLocation,
-        root: RootItem?,
+        root: RootRow?,
         placeLabel: String?,
         displayPath: (String) -> String,
         removed: (String) -> String,
@@ -205,4 +204,21 @@ object SavedLocations {
             else -> displayPath(path)
         }
     }
+}
+
+/**
+ * What the saved-location rules need to know of a root row of the tree (the
+ * UI's `ui.RootItem` implements it): the logic layer never depends on ui.
+ */
+interface RootRow {
+    val label: String
+    val pathBytes: PathBytes
+    /** 0 = local, 2 = the root daemon (uid 0), 3 = a network place. */
+    val kind: Int
+    /** Only for kind 3: which place this row opens. */
+    val placeId: Int?
+    /** A SAF host tree's id, -1 for every other row. */
+    val hostTree: Int
+    /** The "Favourites" header row or one favourite under it. */
+    val isFavourites: Boolean
 }

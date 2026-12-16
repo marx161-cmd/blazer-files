@@ -31,6 +31,15 @@ object BatchRename {
 
     const val MAX_PAD = 9
 
+    /** NAME_MAX of ext4 / f2fs / FUSE: one name, in bytes. */
+    const val MAX_NAME_BYTES = 255
+
+    private const val SMB_REFUSED = "\\:*?\"<>|"
+
+    /** False for a name an SMB server refuses: see [Warning.SMB_CHARS]. */
+    fun smbSafe(name: String): Boolean =
+        name.none { it in SMB_REFUSED } && !name.endsWith('.') && !name.endsWith(' ')
+
     class Spec(
         val pattern: String = "{name}{ext}",
         val find: String = "",
@@ -46,15 +55,23 @@ object BatchRename {
     enum class Problem {
         /** Same name as before: left as it is (not an error, never sent). */
         UNCHANGED,
-        /** Empty, `.`, `..`, a `/` or a NUL. */
+        /** Empty, `.`, `..`, a `/` or a NUL, or space at either end. */
         INVALID,
+        /** Over [MAX_NAME_BYTES] bytes of UTF-8: no Linux file system takes it. */
+        TOO_LONG,
         /** Another item of this batch gets the same name. */
         DUPLICATE_IN_BATCH,
         /** The folder already has an entry with this name. */
         EXISTS,
     }
 
-    class Line(val old: String, val new: String, val problem: Problem?) {
+    /** Not blocking: the rename may still work, or fail with the server's own error. */
+    enum class Warning {
+        /** A character an SMB server refuses (`\ : * ? " < > |`) or a trailing dot / space. */
+        SMB_CHARS,
+    }
+
+    class Line(val old: String, val new: String, val problem: Problem?, val warning: Warning? = null) {
         /** True when this line stops OK (UNCHANGED does not). */
         val blocks: Boolean get() = problem != null && problem != Problem.UNCHANGED
     }
@@ -104,6 +121,7 @@ object BatchRename {
         existing: Collection<String>,
         caseInsensitive: Boolean,
         regex: RegexRename.Engine,
+        smb: Boolean = false,
     ): Result {
         if (spec.pattern.isEmpty()) return Result.BadInput("The pattern is empty")
         unknownToken(spec.pattern)?.let { return Result.BadInput("Unknown placeholder $it") }
@@ -139,13 +157,15 @@ object BatchRename {
             val problem = when {
                 n == item.name -> Problem.UNCHANGED
                 !EntryNames.isValid(n) || n != n.trim() -> Problem.INVALID
+                n.toByteArray(Charsets.UTF_8).size > MAX_NAME_BYTES -> Problem.TOO_LONG
                 (counts[key] ?: 0) > 1 -> Problem.DUPLICATE_IN_BATCH
                 // Only a case change of the item itself may keep its own name.
                 key == fold(item.name) -> null
                 key in taken || key in own -> Problem.EXISTS
                 else -> null
             }
-            lines.add(Line(item.name, n, problem))
+            val warning = if (smb && problem == null && !smbSafe(n)) Warning.SMB_CHARS else null
+            lines.add(Line(item.name, n, problem, warning))
         }
         return Result.Preview(lines)
     }

@@ -755,8 +755,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         model?.order?.forEachIndexed { pos, entry -> if (entry >= 0) position[entry] = pos }
         val ordered = targets.sortedBy { t -> position[t.entry]?.takeIf { t.stillValid() } ?: Int.MAX_VALUE }
         val items = ordered.map { BatchRename.Item(it.name, it.isDir) }
-        val ci = BatchRename.caseInsensitiveFolder(folder.kind, parent.display) ||
-            (folder.isNet && folder.netSpec?.startsWith("smb://") == true)
+        val smb = folder.isNet && folder.netSpec?.startsWith("smb://") == true
+        val ci = BatchRename.caseInsensitiveFolder(folder.kind, parent.display) || smb
 
         fun field(hintRes: Int, value: String, number: Boolean = false) = EditText(this).apply {
             setSingleLine(true)
@@ -795,14 +795,19 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 val why = when (line.problem) {
                     BatchRename.Problem.UNCHANGED -> "  " + getString(R.string.batch_rename_unchanged)
                     BatchRename.Problem.INVALID -> "  " + getString(R.string.name_invalid)
+                    BatchRename.Problem.TOO_LONG -> "  " + getString(R.string.batch_rename_too_long)
                     BatchRename.Problem.DUPLICATE_IN_BATCH -> "  " + getString(R.string.batch_rename_twice)
                     BatchRename.Problem.EXISTS -> "  " + getString(R.string.name_exists)
-                    null -> ""
+                    null -> when (line.warning) {
+                        BatchRename.Warning.SMB_CHARS -> "  " + getString(R.string.batch_rename_smb_chars)
+                        null -> ""
+                    }
                 }
                 tv.text = "${line.old}  →  ${line.new}$why"
                 tv.setTextColor(
                     when {
                         line.blocks -> themeColor(R.attr.blazerDanger)
+                        line.warning != null -> 0xFFE0A030.toInt() // amber: shown, not blocking
                         line.problem != null -> themeColor(R.attr.blazerTextSecondary)
                         else -> themeColor(R.attr.blazerText)
                     }
@@ -826,6 +831,13 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             addView(regex)
             addView(TextView(this@PaneActivity).apply {
                 text = getString(R.string.batch_rename_replace_help)
+                textSize = 11f
+                setTextColor(themeColor(R.attr.blazerTextSecondary))
+            })
+            // Search hits whose folder is not listed: only their own names are
+            // known, so other files' names are checked by the core at run time.
+            if (model == null) addView(TextView(this@PaneActivity).apply {
+                text = getString(R.string.batch_rename_unlisted)
                 textSize = 11f
                 setTextColor(themeColor(R.attr.blazerTextSecondary))
             })
@@ -878,7 +890,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
             if (previewThread.isShutdown) return@Runnable
             previewThread.execute {
-                val result = runCatching { BatchRename.preview(s, items, existing, ci, engine) }
+                val result = runCatching { BatchRename.preview(s, items, existing, ci, engine, smb) }
                     .getOrElse { BatchRename.Result.BadInput(it.message ?: "error") }
                 Core.main {
                     if (gen != generation || !dialog.isShowing) return@main

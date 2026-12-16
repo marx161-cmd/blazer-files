@@ -41,6 +41,9 @@
     <string name="batch_rename_replace_help">With RegEx, Replace with: $1 or ${1} a group, ${name} a named group (?P&lt;name&gt;…), $0 the whole match, $$ a literal $</string>
     <string name="batch_rename_unchanged">(unchanged)</string>
     <string name="batch_rename_twice">twice in this batch</string>
+    <string name="batch_rename_too_long">longer than 255 bytes</string>
+    <string name="batch_rename_smb_chars">the SMB server may refuse this name (\\ : * ? \" &lt; &gt; | or a trailing dot)</string>
+    <string name="batch_rename_unlisted">This folder is not listed here: a clash with its other files is only found when the rename runs (that rename is then refused, never overwritten).</string>
     <string name="batch_rename_blocked">%1$d name(s) in red: change the pattern</string>
     <string name="batch_rename_one_folder">Batch rename works inside one folder: tick items of one folder</string>
     <string name="batch_rename_not_text">A ticked name is not plain text: rename it alone</string>

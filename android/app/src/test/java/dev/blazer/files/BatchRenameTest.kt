@@ -156,4 +156,43 @@ class BatchRenameTest {
         assertFalse(BatchRename.caseInsensitiveFolder(PaneLocation.KIND_ROOT, "/data/local/tmp"))
         assertFalse(BatchRename.caseInsensitiveFolder(PaneLocation.KIND_NET, "/storage/x"))
     }
+
+    // -- review round 4 fix: names the file system or the server refuses ----
+
+    @Test fun new_names_over_255_bytes_or_reserved_are_blocking_red_rows() {
+        // 255 bytes is the limit: 255 ASCII passes, 256 blocks.
+        val ok = preview(Spec("{name}" + "x".repeat(254)), files("a"))
+        assertNull(ok.lines[0].problem)
+        val long = preview(Spec("{name}" + "x".repeat(255)), files("a"))
+        assertEquals(Problem.TOO_LONG, long.lines[0].problem)
+        assertTrue(long.blocked)
+        // Bytes, not characters: 128 "ü" are 256 bytes.
+        val wide = preview(Spec("ü".repeat(128)), files("a"))
+        assertEquals(Problem.TOO_LONG, wide.lines[0].problem)
+        // Empty, `.`, `..`, `/`, NUL.
+        assertEquals(Problem.INVALID, preview(Spec(find = "a", replace = ""), files("a")).lines[0].problem)
+        assertEquals(Problem.INVALID, preview(Spec("."), files("a")).lines[0].problem)
+        assertEquals(Problem.INVALID, preview(Spec(".."), files("a")).lines[0].problem)
+        assertEquals(Problem.INVALID, preview(Spec("a/b"), files("a")).lines[0].problem)
+        assertEquals(Problem.INVALID, preview(Spec("a\u0000b"), files("a")).lines[0].problem)
+    }
+
+    @Test fun smb_unsafe_names_warn_without_blocking_only_on_smb() {
+        val items = files("a.txt", "b.txt", "c.txt", "d.txt")
+        val names = listOf("a:x.txt", "b?.txt", "c.", "d.txt")
+        val engine = RegexRename.Engine { _, _, _ -> RegexRename.Outcome.Names(names) }
+        val smb = BatchRename.preview(Spec(find = "x", regex = true), items, items.map { it.name }, true, engine, smb = true)
+            as BatchRename.Result.Preview
+        assertEquals(
+            listOf(BatchRename.Warning.SMB_CHARS, BatchRename.Warning.SMB_CHARS, BatchRename.Warning.SMB_CHARS, null),
+            smb.lines.map { it.warning },
+        )
+        assertFalse(smb.blocked)
+        assertEquals(4, smb.changes.size)
+        val local = BatchRename.preview(Spec(find = "x", regex = true), items, items.map { it.name }, false, engine)
+            as BatchRename.Result.Preview
+        assertTrue(local.lines.all { it.warning == null })
+        assertTrue(BatchRename.smbSafe("normal name.txt"))
+        for (bad in listOf("a\\b", "a*", "a\"b", "<a", "a>", "a|b", "a.", "a ")) assertFalse(bad, BatchRename.smbSafe(bad))
+    }
 }

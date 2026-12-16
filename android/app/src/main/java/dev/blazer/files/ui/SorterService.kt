@@ -33,6 +33,12 @@ import dev.blazer.files.logic.SortRuleSpec
  * watcher sees the source folder itself) and files that have only now reached
  * the rule's minimum age.  A catch-up with nothing to do starts no job.
  *
+ * Minimum age: a file that arrives too young is kept by the Rust watcher and
+ * run the moment it comes of age (one timed wake-up for the earliest such
+ * file, no polling), so such a rule does not wait for the 6-hour catch-up.
+ *
+ * The journal is pruned (runs older than 90 days) when the service starts.
+ *
  * All watcher bookkeeping happens on `Core.background` (one thread).
  */
 class SorterService : Service() {
@@ -42,6 +48,7 @@ class SorterService : Service() {
     /** rule id -> (rule JSON it was started with, watch id).  Background thread only. */
     private val watches = HashMap<Long, Pair<String, Long>>()
     private val failures = HashMap<Long, String>()
+    private var pruned = false
 
     private val periodic = object : Runnable {
         override fun run() {
@@ -62,6 +69,13 @@ class SorterService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!pruned) {
+            pruned = true
+            Core.background {
+                val n = SorterStore.prune(this)
+                if (n > 0) Log.i(TAG, "journal: $n old runs pruned")
+            }
+        }
         Core.background { sync() }
         // Restarted (without an intent) if the process is killed.
         return START_STICKY

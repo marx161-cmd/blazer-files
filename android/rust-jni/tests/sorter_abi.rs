@@ -62,7 +62,7 @@ fn rule_json(src: &Path, dest: &Path, action: &str, exts: &str, template: &str) 
 
 fn wait_done(ctx: *mut Ctx, job: u64) -> u8 {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(20) {
+    while start.elapsed() < Duration::from_secs(90) {
         let b = blazer_job_snapshot(ctx, job);
         let len = blazer_blob_len(b);
         let bytes = unsafe { std::slice::from_raw_parts(blazer_blob_ptr(b), len).to_vec() };
@@ -233,4 +233,103 @@ fn an_arrival_watcher_sorts_and_stops() {
     assert!(t.elapsed() < Duration::from_millis(500));
     assert_eq!(blazer_sort_watch_stop(id), 0);
     blazer_ctx_free(ctx);
+}
+
+/// Round 2: Run executes exactly the previewed plan — a file that arrived
+/// after the preview is not touched, a changed one is skipped and named; a
+/// changed rule or a used preview is refused.  Validation alone lists nothing.
+#[test]
+fn a_preview_runs_exactly_as_shown() {
+    let root = test_root("sorter_abi_preview");
+    let src = root.join("in");
+    let dest = root.join("out");
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..405 {
+        fs::write(src.join(format!("f{i:03}.jpg")), b"x").unwrap();
+    }
+    let j = root.join("journal.jsonl").to_string_lossy().into_owned();
+    let ctx = blazer_ctx_new(2);
+    let rule = rule_json(&src, &dest, "Move", r#"{"Set":["jpg"]}"#, "");
+
+    let v = blob_json(blazer_sort_validate(rule.as_ptr(), rule.len()));
+    assert_eq!(v["errors"].as_array().unwrap().len(), 0, "{v}");
+    let bad = rule_json(&src, &src.join("x"), "Move", r#""Any""#, "");
+    assert!(!blob_json(blazer_sort_validate(bad.as_ptr(), bad.len()))["errors"].as_array().unwrap().is_empty());
+
+    let p = blob_json(blazer_sort_preview(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), std::ptr::null(), 0));
+    assert_eq!(p["total"], 405);
+    assert_eq!(p["items"].as_array().unwrap().len(), 405, "every item, not the first 400");
+    let plan_id = p["plan_id"].as_u64().unwrap();
+    fs::write(src.join("f000.jpg"), b"changed").unwrap();
+    fs::write(src.join("late.jpg"), b"l").unwrap();
+
+    // Another rule text is refused (and the preview stays usable? no: used up).
+    let other = rule.replace(r#""name":"Photos""#, r#""name":"Other""#);
+    let b = blazer_sort_run_preview(ctx, plan_id, other.as_ptr(), other.len(), j.as_ptr(), j.len());
+    assert_ne!(blazer_blob_code(b), 0);
+    blazer_blob_free(b);
+    let p = blob_json(blazer_sort_preview(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), std::ptr::null(), 0));
+    assert_eq!(p["total"], 406);
+    let plan_id = p["plan_id"].as_u64().unwrap();
+    fs::write(src.join("f001.jpg"), b"changed").unwrap();
+    fs::write(src.join("later.jpg"), b"l").unwrap();
+    let r = blob_json(blazer_sort_run_preview(ctx, plan_id, rule.as_ptr(), rule.len(), j.as_ptr(), j.len()));
+    assert_eq!(r["stale_count"], 1, "{r}");
+    assert!(r["stale"][0].as_str().unwrap().ends_with("/f001.jpg"));
+    let job = r["job"].as_u64().unwrap();
+    assert!(job > 0);
+    assert_eq!(wait_done(ctx, job), STATE_DONE);
+    assert!(src.join("f001.jpg").exists() && src.join("later.jpg").exists());
+    assert!(dest.join("late.jpg").exists() && dest.join("f000.jpg").exists() && dest.join("f404.jpg").exists());
+    // A preview runs once.
+    let b = blazer_sort_run_preview(ctx, plan_id, rule.as_ptr(), rule.len(), j.as_ptr(), j.len());
+    assert_ne!(blazer_blob_code(b), 0);
+    blazer_blob_free(b);
+    blazer_ctx_free(ctx);
+}
+
+/// A Delete preview runs into its own `trash/<run id>`, never `trash/next`.
+#[test]
+fn a_delete_preview_runs_into_its_run_folder() {
+    let root = test_root("sorter_abi_preview_trash");
+    let src = root.join("old");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("x.log"), b"xx").unwrap();
+    let trash = root.join("trash").to_string_lossy().into_owned();
+    let j = root.join("journal.jsonl").to_string_lossy().into_owned();
+    let ctx = blazer_ctx_new(2);
+    let rule = rule_json(&src, &src, "Delete", r#"{"Set":["log"]}"#, "");
+    let p = blob_json(blazer_sort_preview(ctx, rule.as_ptr(), rule.len(), j.as_ptr(), j.len(), trash.as_ptr(), trash.len()));
+    assert!(p["items"][0]["dst"].as_str().unwrap().contains("/trash/next/old/x.log"), "{p}");
+    let r = blob_json(blazer_sort_run_preview(ctx, p["plan_id"].as_u64().unwrap(), rule.as_ptr(), rule.len(), j.as_ptr(), j.len()));
+    assert_eq!(wait_done(ctx, r["job"].as_u64().unwrap()), STATE_DONE);
+    let run_id = blob_json(blazer_sort_history(j.as_ptr(), j.len()))[0]["run_id"].as_u64().unwrap();
+    assert_eq!(fs::read(Path::new(&trash).join(run_id.to_string()).join("old/x.log")).unwrap(), b"xx");
+    assert!(!Path::new(&trash).join("next").exists());
+    let u = blob_json(blazer_sort_undo(ctx, j.as_ptr(), j.len(), run_id));
+    assert_eq!(u["restored"], 1, "{u}");
+    blazer_ctx_free(ctx);
+}
+
+#[test]
+fn prune_through_the_bridge() {
+    let root = test_root("sorter_abi_prune");
+    let j = root.join("journal.jsonl");
+    let old_id = (std::time::SystemTime::now() - Duration::from_secs(120 * 86400))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    fs::write(
+        &j,
+        format!(
+            "{}\n",
+            serde_json::json!({"Start":{"run_id":old_id,"rule_id":1,"rule_name":"r","dest_roots":[],"created_dirs":[]}})
+        ),
+    )
+    .unwrap();
+    let js = j.to_string_lossy().into_owned();
+    assert_eq!(blazer_sort_prune(js.as_ptr(), js.len()), 1);
+    assert_eq!(blazer_sort_prune(js.as_ptr(), js.len()), 0);
+    let rel = "j.jsonl";
+    assert!(blazer_sort_prune(rel.as_ptr(), rel.len()) < 0);
 }

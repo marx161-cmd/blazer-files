@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use fs_backend::{CancelToken, OpCtx};
 use fs_sort::{ConflictOutcome, DiskDestView, SortRule};
@@ -113,43 +113,7 @@ pub fn plan_json(ctx: &Ctx, rule: &SortRule, trash: Option<&Path>) -> Result<Val
     }
     let trash_run = trash_for(rule, trash)?.map(|t| t.join("next"));
     let p = listing_and_plan(ctx, rule, trash_run.as_deref())?;
-    let verb = match rule.action {
-        fs_sort::Action::Move { .. } => "move",
-        fs_sort::Action::Copy { .. } => "copy",
-        fs_sort::Action::Delete => "trash",
-    };
-    let (mut proceed, mut replace, mut skip) = (0usize, 0usize, 0usize);
-    let mut items = Vec::new();
-    for it in &p.items {
-        let outcome = match it.conflict {
-            ConflictOutcome::Proceed(_) => {
-                proceed += 1;
-                verb
-            }
-            ConflictOutcome::Overwrite(_) => {
-                replace += 1;
-                "replace"
-            }
-            ConflictOutcome::Skip(_) => {
-                skip += 1;
-                "skip"
-            }
-        };
-        if items.len() < PLAN_ITEMS_SHOWN {
-            items.push(json!({ "src": it.src, "dst": it.dst, "size": it.size, "outcome": outcome }));
-        }
-    }
-    Ok(json!({
-        "errors": [],
-        "total": p.items.len(),
-        "proceed": proceed,
-        "replace": replace,
-        "skip": skip,
-        "rejected": p.rejected.len(),
-        "warnings": p.warnings,
-        "created_dirs": p.created_dirs,
-        "items": items,
-    }))
+    Ok(plan_value(rule, &p, PLAN_ITEMS_SHOWN))
 }
 
 /// Plan afresh and start the run as one job.  Returns the job id, or 0 when
@@ -177,6 +141,150 @@ pub fn run(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> 
         return Ok(0);
     }
     fs_sort::execute(&ctx.engine, rule, &p, journal, run_id)
+}
+
+// ---------------------------------------------------------------------------
+// Preview, then run exactly that preview.
+
+/// A previewed plan stays runnable this long.
+pub const PREVIEW_TTL: Duration = Duration::from_secs(30 * 60);
+/// At most this many previews are kept (the oldest goes first).
+const PREVIEWS_KEPT: usize = 16;
+/// How many stale paths a run-of-a-preview answer names.
+const STALE_NAMED: usize = 50;
+
+struct Preview {
+    rule: SortRule,
+    plan: fs_sort::Plan,
+    /// Delete rules: the trash root; the plan points at `<root>/next`.
+    trash_root: Option<PathBuf>,
+    made: Instant,
+}
+
+fn previews() -> &'static Mutex<HashMap<u64, Preview>> {
+    static P: OnceLock<Mutex<HashMap<u64, Preview>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static NEXT_PREVIEW: AtomicU64 = AtomicU64::new(1);
+
+/// The JSON of a plan: counts, every item `{src,dst,size,outcome}` (or the
+/// first `cap`), outcome `move`/`copy`/`trash`, `replace` or `skip`.
+fn plan_value(rule: &SortRule, p: &fs_sort::Plan, cap: usize) -> Value {
+    let verb = match rule.action {
+        fs_sort::Action::Move { .. } => "move",
+        fs_sort::Action::Copy { .. } => "copy",
+        fs_sort::Action::Delete => "trash",
+    };
+    let (mut proceed, mut replace, mut skip) = (0usize, 0usize, 0usize);
+    let mut items = Vec::new();
+    for it in &p.items {
+        let outcome = match it.conflict {
+            ConflictOutcome::Proceed(_) => {
+                proceed += 1;
+                verb
+            }
+            ConflictOutcome::Overwrite(_) => {
+                replace += 1;
+                "replace"
+            }
+            ConflictOutcome::Skip(_) => {
+                skip += 1;
+                "skip"
+            }
+        };
+        if items.len() < cap {
+            items.push(json!({ "src": it.src, "dst": it.dst, "size": it.size, "outcome": outcome }));
+        }
+    }
+    json!({
+        "errors": [],
+        "total": p.items.len(),
+        "proceed": proceed,
+        "replace": replace,
+        "skip": skip,
+        "rejected": p.rejected.len(),
+        "warnings": p.warnings,
+        "created_dirs": p.created_dirs,
+        "items": items,
+    })
+}
+
+/// Validation only (no listing): `{"errors":[…]}`.
+pub fn validate_json(rule: &SortRule) -> Value {
+    json!({ "errors": validate(rule) })
+}
+
+/// A preview the Run button can execute as it is: like [`plan_json`] but
+/// with EVERY item, the files an undo put back left out for an on-arrival
+/// rule (as a run does), and a `plan_id` for [`run_preview`].  The plan is
+/// kept for [`PREVIEW_TTL`].
+pub fn preview_json(ctx: &Ctx, rule: &SortRule, journal: &Path, trash: Option<&Path>) -> Result<Value, FsError> {
+    let errors = validate(rule);
+    if !errors.is_empty() {
+        return Ok(json!({ "errors": errors }));
+    }
+    let trash_root = trash_for(rule, trash)?;
+    let next = trash_root.as_ref().map(|t| t.join("next"));
+    let p = listing_and_plan_for(ctx, rule, next.as_deref(), Some(journal))?;
+    let mut v = plan_value(rule, &p, usize::MAX);
+    let id = NEXT_PREVIEW.fetch_add(1, Ordering::SeqCst);
+    let mut map = previews().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, pv| pv.made.elapsed() < PREVIEW_TTL);
+    while map.len() >= PREVIEWS_KEPT {
+        let Some(oldest) = map.iter().min_by_key(|(_, pv)| pv.made).map(|(k, _)| *k) else { break };
+        map.remove(&oldest);
+    }
+    map.insert(id, Preview { rule: rule.clone(), plan: p, trash_root, made: Instant::now() });
+    v["plan_id"] = json!(id);
+    Ok(v)
+}
+
+/// Run exactly the plan a [`preview_json`] showed.  The rule must be the one
+/// previewed (else an error: preview again); each file must still have the
+/// size and mtime it had then, else it is left out and named in `stale`.
+/// Answer `{job, stale_count, stale:[first 50 paths]}`; job 0 = nothing left
+/// to do.  The preview is used up.  A Delete plan is moved from the
+/// placeholder `trash/next` to its run's own `trash/<run id>`.
+pub fn run_preview(ctx: &Ctx, plan_id: u64, rule: &SortRule, journal: &Path) -> Result<Value, FsError> {
+    let errors = validate(rule);
+    if let Some(first) = errors.first() {
+        return Err(FsError::invalid_name(first));
+    }
+    let pv = previews().lock().unwrap_or_else(|e| e.into_inner()).remove(&plan_id);
+    let Some(pv) = pv.filter(|pv| pv.made.elapsed() < PREVIEW_TTL) else {
+        return Err(FsError::with_message(FsErrorKind::NotFound, "the preview has expired; preview again"));
+    };
+    if pv.rule != *rule {
+        return Err(FsError::with_message(FsErrorKind::InvalidName, "the rule changed since the preview; preview again"));
+    }
+    if let Some(dir) = journal.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| FsError::from_io(&e, None))?;
+    }
+    let mut p = pv.plan;
+    let run_id = fs_sort::allocate_run_id(journal);
+    if let Some(root) = &pv.trash_root {
+        fs_sort::prepare_trash(root)?;
+        fs_sort::rebase_trash(
+            &mut p,
+            &root.join("next").to_string_lossy(),
+            &root.join(run_id.to_string()).to_string_lossy(),
+        );
+    }
+    let stale = fs_sort::drop_stale(&mut p);
+    let acts = p.items.iter().filter(|i| !matches!(i.conflict, ConflictOutcome::Skip(_))).count();
+    let job = if acts == 0 { 0 } else { fs_sort::execute(&ctx.engine, rule, &p, journal, run_id)? };
+    Ok(json!({
+        "job": job,
+        "stale_count": stale.len(),
+        "stale": stale.iter().take(STALE_NAMED).collect::<Vec<_>>(),
+    }))
+}
+
+/// Drops journal runs older than 90 days (never one whose trash still
+/// exists); the number of runs dropped.
+pub fn prune(journal: &Path) -> Result<usize, FsError> {
+    fs_sort::prune_journal(journal, SystemTime::now(), fs_sort::JOURNAL_MAX_AGE)
 }
 
 // ---------------------------------------------------------------------------

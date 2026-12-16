@@ -215,4 +215,23 @@ object NativeBridge {
 
     /** Undoes one run; a JSON report.  Synchronous (off main). */
     external fun nativeSortUndo(ctx: Long, journal: ByteArray, runId: Long): ByteArray?
+
+    /** Validation only, no listing: JSON `{"errors":[…]}`. */
+    external fun nativeSortValidate(rule: ByteArray): ByteArray?
+
+    /**
+     * A preview Run can execute as shown: JSON with EVERY item and a
+     * `plan_id` (kept 30 min); lists files (off main).
+     */
+    external fun nativeSortPreview(ctx: Long, rule: ByteArray, journal: ByteArray, trash: ByteArray?): ByteArray?
+
+    /**
+     * Runs exactly the previewed plan: JSON `{job, stale_count, stale}`
+     * (files changed since the preview are left out); null + error when the
+     * preview expired, was used, or the rule changed since.
+     */
+    external fun nativeSortRunPreview(ctx: Long, planId: Long, rule: ByteArray, journal: ByteArray): ByteArray?
+
+    /** Drops journal runs older than 90 days (never one whose trash exists): count or negative code. */
+    external fun nativeSortPrune(journal: ByteArray): Long
 }

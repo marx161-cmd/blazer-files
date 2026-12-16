@@ -102,6 +102,14 @@ pub struct Matcher {
     pub name: Option<NamePattern>,
     #[serde(default)]
     pub exclude: Vec<NamePattern>,
+    /// Folders left out of the walk (FilePipe's `folder/` exclude lines,
+    /// stored without the trailing `/`): a pattern starting with `/` or
+    /// holding a `/` matches the folder's path relative to the source root,
+    /// any other matches the folder's own name at any depth.  Globs match
+    /// whole (case-insensitive); a regex matches anywhere.  A file below an
+    /// excluded folder is rejected as `Excluded`.
+    #[serde(default)]
+    pub exclude_dirs: Vec<NamePattern>,
     #[serde(default)]
     pub min_size: Option<u64>,
     #[serde(default)]
@@ -123,6 +131,7 @@ impl Default for Matcher {
             kinds: BTreeSet::new(),
             name: None,
             exclude: Vec::new(),
+            exclude_dirs: Vec::new(),
             min_size: None,
             max_size: None,
             min_age_days: None,
@@ -152,10 +161,15 @@ pub enum Kind {
     Other,
 }
 
+/// Name patterns.  `Globs` match the whole name (`*`, `?`, case-insensitive);
+/// a regex matches anywhere in the name (case-insensitive), like FilePipe.
+/// `Regex` is the single expression older rules stored; `Regexes` is one per
+/// line (any of them may match).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum NamePattern {
     Globs(Vec<String>),
     Regex(String),
+    Regexes(Vec<String>),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -243,28 +257,75 @@ pub struct CompiledMatcher {
     extensions: ExtSet,
     kinds: BTreeSet<Kind>,
     name_globs: Vec<String>,
-    name_regex: Option<regex::Regex>,
+    /// Empty = no regex restriction; otherwise any one must match.
+    name_regexes: Vec<regex::Regex>,
     exclude_globs: Vec<String>,
-    exclude_regex: Option<regex::Regex>,
+    exclude_regexes: Vec<regex::Regex>,
+    exclude_dirs: Vec<DirPattern>,
     min_size: Option<u64>,
     max_size: Option<u64>,
     min_age_ms: Option<u64>,
     max_age_ms: Option<u64>,
 }
 
+/// One compiled folder-exclude pattern.
+struct DirPattern {
+    glob: Option<String>,
+    regex: Option<regex::Regex>,
+    /// Match the folder's path below the source root, not only its name.
+    relative: bool,
+}
+
+impl DirPattern {
+    fn hit(&self, rel_dir: &str) -> bool {
+        let target = if self.relative {
+            rel_dir
+        } else {
+            rel_dir.rsplit('/').next().unwrap_or(rel_dir)
+        };
+        match (&self.glob, &self.regex) {
+            (Some(g), _) => glob_match(&target.to_lowercase(), g),
+            (None, Some(re)) => re.is_match(target),
+            (None, None) => false,
+        }
+    }
+}
+
+fn compile_dir_pattern(raw: &str, regex: bool) -> Result<Option<DirPattern>, MatchError> {
+    let p = raw.trim().trim_end_matches('/');
+    let anchored = p.starts_with('/');
+    let body = p.trim_start_matches('/');
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let relative = anchored || body.contains('/');
+    Ok(Some(if regex {
+        DirPattern { glob: None, regex: Some(compile_regex(body)?), relative }
+    } else {
+        DirPattern { glob: Some(body.to_lowercase()), regex: None, relative }
+    }))
+}
+
 pub fn compile(m: &Matcher) -> Result<CompiledMatcher, MatchError> {
-    let (name_globs, name_regex) = compile_pattern(m.name.as_ref())?;
-    let (exclude_globs, exclude_regex) = match m.exclude.first() {
-        Some(NamePattern::Regex(r)) => (Vec::new(), Some(compile_regex(r)?)),
-        Some(NamePattern::Globs(g)) => (g.clone(), None),
-        None => (Vec::new(), None),
-    };
-    let mut exclude_globs = exclude_globs;
-    for p in m.exclude.iter().skip(1) {
-        match p {
-            NamePattern::Globs(g) => exclude_globs.extend(g.clone()),
-            NamePattern::Regex(r) => {
-                return Err(MatchError(format!("mixed exclude patterns: {r}")))
+    let (name_globs, name_regexes) = compile_pattern(m.name.as_ref())?;
+    // Every exclude entry adds to the exclusions; globs and regexes may mix.
+    let mut exclude_globs = Vec::new();
+    let mut exclude_regexes = Vec::new();
+    for p in &m.exclude {
+        let (g, r) = compile_pattern(Some(p))?;
+        exclude_globs.extend(g);
+        exclude_regexes.extend(r);
+    }
+    let mut exclude_dirs = Vec::new();
+    for p in &m.exclude_dirs {
+        let (list, regex): (Vec<&String>, bool) = match p {
+            NamePattern::Globs(g) => (g.iter().collect(), false),
+            NamePattern::Regex(r) => (vec![r], true),
+            NamePattern::Regexes(r) => (r.iter().collect(), true),
+        };
+        for raw in list {
+            if let Some(d) = compile_dir_pattern(raw, regex)? {
+                exclude_dirs.push(d);
             }
         }
     }
@@ -274,14 +335,40 @@ pub fn compile(m: &Matcher) -> Result<CompiledMatcher, MatchError> {
         extensions: m.extensions.clone(),
         kinds: m.kinds.clone(),
         name_globs,
-        name_regex,
+        name_regexes,
         exclude_globs,
-        exclude_regex,
+        exclude_regexes,
+        exclude_dirs,
         min_size: m.min_size,
         max_size: m.max_size,
         min_age_ms: m.min_age_days.map(|d| d as u64 * 86_400_000),
         max_age_ms: m.max_age_days.map(|d| d as u64 * 86_400_000),
     })
+}
+
+impl CompiledMatcher {
+    /// True when the folder at `rel_dir` (path below the source root, no
+    /// leading `/`) is excluded by a folder pattern: the walk does not enter it.
+    pub fn excludes_dir(&self, rel_dir: &str) -> bool {
+        !rel_dir.is_empty() && self.exclude_dirs.iter().any(|d| d.hit(rel_dir))
+    }
+
+    /// True when any folder on the way from the source root to the file at
+    /// `rel_path` is excluded.
+    pub fn excludes_path(&self, rel_path: &str) -> bool {
+        if self.exclude_dirs.is_empty() {
+            return false;
+        }
+        let mut end = 0usize;
+        while let Some(i) = rel_path[end..].find('/') {
+            let dir = &rel_path[..end + i];
+            if self.excludes_dir(dir) {
+                return true;
+            }
+            end += i + 1;
+        }
+        false
+    }
 }
 
 fn compile_regex(p: &str) -> Result<regex::Regex, MatchError> {
@@ -293,11 +380,18 @@ fn compile_regex(p: &str) -> Result<regex::Regex, MatchError> {
 
 fn compile_pattern(
     p: Option<&NamePattern>,
-) -> Result<(Vec<String>, Option<regex::Regex>), MatchError> {
+) -> Result<(Vec<String>, Vec<regex::Regex>), MatchError> {
     match p {
-        None => Ok((Vec::new(), None)),
-        Some(NamePattern::Globs(g)) => Ok((g.clone(), None)),
-        Some(NamePattern::Regex(r)) => Ok((Vec::new(), Some(compile_regex(r)?))),
+        None => Ok((Vec::new(), Vec::new())),
+        Some(NamePattern::Globs(g)) => Ok((g.clone(), Vec::new())),
+        Some(NamePattern::Regex(r)) => Ok((Vec::new(), vec![compile_regex(r)?])),
+        Some(NamePattern::Regexes(rs)) => {
+            let mut out = Vec::new();
+            for r in rs.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
+                out.push(compile_regex(r)?);
+            }
+            Ok((Vec::new(), out))
+        }
     }
 }
 
@@ -348,20 +442,19 @@ pub fn matches(cm: &CompiledMatcher, f: &FileFacts, now: SystemTime) -> MatchVer
     {
         return Reject(RejectReason::Name);
     }
-    if let Some(re) = &cm.name_regex {
-        if !re.is_match(&f.name) {
-            return Reject(RejectReason::Name);
-        }
+    if !cm.name_regexes.is_empty() && !cm.name_regexes.iter().any(|re| re.is_match(&f.name)) {
+        return Reject(RejectReason::Name);
     }
     for g in &cm.exclude_globs {
         if glob_match(&f.name.to_lowercase(), &g.to_lowercase()) {
             return Reject(RejectReason::Excluded);
         }
     }
-    if let Some(re) = &cm.exclude_regex {
-        if re.is_match(&f.name) {
-            return Reject(RejectReason::Excluded);
-        }
+    if cm.exclude_regexes.iter().any(|re| re.is_match(&f.name)) {
+        return Reject(RejectReason::Excluded);
+    }
+    if cm.excludes_path(&f.rel_path) {
+        return Reject(RejectReason::Excluded);
     }
     if let Some(min) = cm.min_size {
         if f.size < min {
@@ -651,7 +744,7 @@ pub struct PlanItem {
     pub conflict: ConflictOutcome,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Plan {
     pub items: Vec<PlanItem>,
     pub rejected: Vec<(String, RejectReason)>,
@@ -1169,7 +1262,11 @@ pub fn execute(
         .append(true)
         .open(journal)
         .map_err(|e| FsError::from_io(&e, None))?;
-    let writer = Arc::new(JournalWriter { file: Mutex::new(file), line_lock: journal_lock(journal) });
+    let writer = Arc::new(JournalWriter {
+        file: Mutex::new(file),
+        line_lock: journal_lock(journal),
+        path: journal.to_path_buf(),
+    });
     // NEW-2: a torn last line from a full disk must not be glued to the next
     // run's Start line.
     ensure_newline(&writer)?;
@@ -1313,12 +1410,35 @@ fn journal_lock(path: &Path) -> Arc<Mutex<()>> {
 struct JournalWriter {
     file: Mutex<std::fs::File>,
     line_lock: Arc<Mutex<()>>,
+    /// The journal's path: [`prune_journal`] replaces the file by a rename,
+    /// so a writer whose handle no longer is the file at `path` reopens it
+    /// before appending (else its lines would go to the unlinked old file).
+    path: PathBuf,
+}
+
+/// Under the line lock: make sure `f` is the file now at `path`.
+fn reattach(f: &mut std::fs::File, path: &Path) -> Result<(), FsError> {
+    use std::os::unix::fs::MetadataExt;
+    let same = match (f.metadata(), std::fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    };
+    if !same {
+        *f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| FsError::from_io(&e, None))?;
+    }
+    Ok(())
 }
 
 fn ensure_newline(writer: &JournalWriter) -> Result<(), FsError> {
     use std::io::{Read, Seek, SeekFrom};
     let _line = writer.line_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = writer.file.lock().unwrap_or_else(|e| e.into_inner());
+    reattach(&mut f, &writer.path)?;
     let len = f.metadata().map_err(|e| FsError::from_io(&e, None))?.len();
     if len == 0 {
         return Ok(());
@@ -1351,6 +1471,7 @@ fn write_line(writer: &JournalWriter, line: &JournalLine) -> Result<(), FsError>
         .file
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    reattach(&mut w, &writer.path)?;
     w.write_all(&buf).map_err(|e| FsError::from_io(&e, None))?;
     w.sync_data().map_err(|e| FsError::from_io(&e, None))?;
     Ok(())
@@ -1499,6 +1620,208 @@ fn max_run_id(journal: &Path) -> Option<u64> {
             | JournalLine::Undone { run_id, .. } => run_id,
         })
         .max()
+}
+
+/// History older than this is dropped by [`prune_journal`].
+pub const JOURNAL_MAX_AGE: Duration = Duration::from_secs(90 * 24 * 3600);
+
+fn line_run_id(l: &JournalLine) -> u64 {
+    match l {
+        JournalLine::Start(h) => h.run_id,
+        JournalLine::Intent { run_id, .. }
+        | JournalLine::Done { run_id, .. }
+        | JournalLine::Dir { run_id, .. }
+        | JournalLine::Undone { run_id, .. } => *run_id,
+    }
+}
+
+/// Drops every run older than `max_age` at `now` from the journal (a run id
+/// is its start time in milliseconds) and returns how many runs went.  Kept
+/// whatever their age: a run whose trash folder (`…/<run id>` among its
+/// destinations) still exists — it can still be undone — and a run with an
+/// undone item whose file still sits unchanged where the undo put it (the
+/// on-arrival rules read those lines to leave such a file alone,
+/// [`undone_files`]).  Torn lines stay.  The file is rewritten atomically
+/// (temporary file, fsync, rename) under the journal's line lock; writers
+/// that still hold the old file reopen it before their next line.
+pub fn prune_journal(journal: &Path, now: SystemTime, max_age: Duration) -> Result<usize, FsError> {
+    use std::os::unix::fs::MetadataExt;
+    let lock = journal_lock(journal);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let text = match std::fs::read_to_string(journal) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(FsError::from_io(&e, None)),
+    };
+    let now_ms = now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let cutoff = now_ms.saturating_sub(max_age.as_millis() as u64);
+    let parsed: Vec<(&str, Option<JournalLine>)> =
+        text.lines().map(|l| (l, serde_json::from_str::<JournalLine>(l).ok())).collect();
+    let mut old: BTreeSet<u64> = BTreeSet::new();
+    for (_, l) in &parsed {
+        if let Some(l) = l {
+            let id = line_run_id(l);
+            if id < cutoff {
+                old.insert(id);
+            }
+        }
+    }
+    if old.is_empty() {
+        return Ok(0);
+    }
+    // Runs that must stay.
+    let mut keep: HashSet<u64> = HashSet::new();
+    let mut done_meta: HashMap<(u64, String), (u64, Option<i64>)> = HashMap::new();
+    for (_, l) in &parsed {
+        match l {
+            Some(JournalLine::Start(h)) if old.contains(&h.run_id) => {
+                let id = h.run_id.to_string();
+                if h.dest_roots.iter().any(|d| {
+                    let p = Path::new(d);
+                    p.file_name().map(|n| n == id.as_str()).unwrap_or(false) && p.exists()
+                }) {
+                    keep.insert(h.run_id);
+                }
+            }
+            Some(JournalLine::Done { run_id, src, size: Some(size), mtime_ns, outcome, .. })
+                if outcome == "done" && old.contains(run_id) =>
+            {
+                done_meta.insert((*run_id, src.clone()), (*size, *mtime_ns));
+            }
+            Some(JournalLine::Undone { run_id, src, .. }) if old.contains(run_id) => {
+                if let Some((size, mtime)) = done_meta.get(&(*run_id, src.clone())) {
+                    if let Ok(m) = std::fs::metadata(src) {
+                        let m_ns = Some(m.mtime() * 1_000_000_000 + m.mtime_nsec());
+                        if m.len() == *size && m_ns == *mtime {
+                            keep.insert(*run_id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let drop: BTreeSet<u64> = old.into_iter().filter(|id| !keep.contains(id)).collect();
+    if drop.is_empty() {
+        return Ok(0);
+    }
+    let mut out = String::with_capacity(text.len());
+    for (raw, l) in &parsed {
+        if let Some(l) = l {
+            if drop.contains(&line_run_id(l)) {
+                continue;
+            }
+        }
+        out.push_str(raw);
+        out.push('\n');
+    }
+    let dir = journal.parent().unwrap_or(Path::new("."));
+    let name = journal.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.prune-{}", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, journal)?;
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(FsError::from_io(&e, None));
+    }
+    Ok(drop.len())
+}
+
+/// When a file that is rejected now only for being younger than the rule's
+/// minimum age becomes old enough to match (its mtime + the minimum age);
+/// None if the rule has no minimum age, the file already matches, or it
+/// would not match even then (wrong type, too big, …).
+pub fn ripe_at(cm: &CompiledMatcher, f: &FileFacts, now: SystemTime) -> Option<SystemTime> {
+    let min = cm.min_age_ms?;
+    if matches(cm, f, now) != MatchVerdict::Reject(RejectReason::Age) {
+        return None;
+    }
+    let at = f.mtime.checked_add(Duration::from_millis(min))?;
+    if at <= now {
+        return None;
+    }
+    (matches(cm, f, at) == MatchVerdict::Match).then_some(at)
+}
+
+/// The earliest [`ripe_at`] over a listing.
+pub fn next_ripe(rule: &SortRule, listing: &[ListedFile], now: SystemTime) -> Option<SystemTime> {
+    let cm = compile(&rule.matcher).ok()?;
+    cm.min_age_ms?;
+    listing.iter().filter_map(|f| ripe_at(&cm, &facts_of(f), now)).min()
+}
+
+fn facts_of(f: &ListedFile) -> FileFacts {
+    FileFacts {
+        name: f.path.rsplit('/').next().unwrap_or_default().to_string(),
+        rel_path: f.rel_path.clone(),
+        size: f.size,
+        mtime: f.mtime,
+        hidden_path: f.hidden,
+    }
+}
+
+/// Runs a plan made earlier (a preview) exactly: every item whose source
+/// changed since — gone, or size or mtime differ — is taken out and its path
+/// returned, so the run never acts on a file the owner did not see as it was.
+pub fn drop_stale(p: &mut Plan) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut stale = Vec::new();
+    p.items.retain(|it| {
+        let same = match std::fs::symlink_metadata(&it.src) {
+            Ok(m) if m.is_file() => {
+                m.len() == it.size
+                    && it.mtime_ns.map(|ns| ns == m.mtime() * 1_000_000_000 + m.mtime_nsec()).unwrap_or(true)
+            }
+            _ => false,
+        };
+        if !same {
+            stale.push(it.src.clone());
+        }
+        same
+    });
+    stale
+}
+
+/// A Delete plan previewed into `from` (a placeholder run folder) moved to
+/// its real run folder `to`: every destination, created folder and the trash
+/// root below `from` is rewritten.
+pub fn rebase_trash(p: &mut Plan, from: &str, to: &str) {
+    let from = from.trim_end_matches('/');
+    let to = to.trim_end_matches('/');
+    let swap = |s: &str| -> String {
+        if s == from {
+            to.to_string()
+        } else if let Some(rest) = s.strip_prefix(&format!("{from}/")) {
+            format!("{to}/{rest}")
+        } else {
+            s.to_string()
+        }
+    };
+    for it in &mut p.items {
+        it.dst = swap(&it.dst);
+        it.conflict = match &it.conflict {
+            ConflictOutcome::Proceed(x) => ConflictOutcome::Proceed(PathBuf::from(swap(&x.to_string_lossy()))),
+            ConflictOutcome::Overwrite(x) => ConflictOutcome::Overwrite(PathBuf::from(swap(&x.to_string_lossy()))),
+            ConflictOutcome::Skip(x) => ConflictOutcome::Skip(PathBuf::from(swap(&x.to_string_lossy()))),
+        };
+    }
+    for d in &mut p.created_dirs {
+        *d = swap(d);
+    }
+    for d in &mut p.dest_roots {
+        *d = swap(d);
+    }
+    if let Some(t) = &p.trash {
+        p.trash = Some(swap(t));
+    }
 }
 
 /// One run of a journal, for a history list: what it was, what it did, and
@@ -1685,6 +2008,7 @@ pub fn undo(
     let writer = Arc::new(JournalWriter {
         file: Mutex::new(writer),
         line_lock: journal_lock(journal),
+        path: journal.to_path_buf(),
     });
 
     for it in intents.iter().rev() {
@@ -2038,6 +2362,9 @@ pub fn list_rule_files(
     cx: &OpCtx<'_>,
 ) -> Result<Vec<ListedFile>, FsError> {
     let mut out = Vec::new();
+    // Excluded folders are pruned here (never entered); `matches` rejects a
+    // file below one too, for listings that come from elsewhere.
+    let cm = compile(&rule.matcher).ok();
     for src in &rule.sources {
         let root = BPath::parse_normalizing(src.path.as_bytes())?;
         let st = backend.stat(&root, false, cx)?;
@@ -2066,6 +2393,9 @@ pub fn list_rule_files(
                         }
                         // The trash is never sorted again, whatever the rule.
                         if e.name == TRASH_DIR.as_bytes() {
+                            continue;
+                        }
+                        if cm.as_ref().is_some_and(|c| c.excludes_dir(&child_rel)) {
                             continue;
                         }
                         if let Some(k) = e.stat.key {
@@ -2201,13 +2531,85 @@ pub fn watch_rule_opts(
             let mut last: std::collections::HashMap<String, LastIdent> =
                 std::collections::HashMap::new();
             let skip_identical = matches!(rule.conflict, ConflictPolicy::SkipIfIdentical);
+            // Minimum age: a file that settles but is still too young waits
+            // here until it comes of age — one timed wake-up for the earliest
+            // such file, no polling.  Seeded from what already lies in the
+            // sources, so a young file present at start is not left to the
+            // next catch-up either.
+            let cm = compile(&rule.matcher).ok();
+            let mut pending: Vec<(SystemTime, ListedFile)> = Vec::new();
+            if cm.as_ref().is_some_and(|c| c.min_age_ms.is_some()) {
+                let token = CancelToken::new();
+                let lb = fs_local::LocalBackend::new();
+                if let Ok(list) = list_rule_files(&lb, &rule, SystemTime::now(), &OpCtx::new(&token)) {
+                    let now = SystemTime::now();
+                    for f in list {
+                        if let Some(at) = cm.as_ref().and_then(|c| ripe_at(c, &facts_of(&f), now)) {
+                            pending.push((at, f));
+                        }
+                    }
+                }
+            }
+            // Plans and runs one settled file; a file only too young for now
+            // is queued in `pending`.
+            let process = |f: ListedFile,
+                           pending: &mut Vec<(SystemTime, ListedFile)>,
+                           last: &mut std::collections::HashMap<String, LastIdent>| {
+                let path = f.path.clone();
+                let listing = drop_undone(vec![f.clone()], &undone_files(&journal));
+                if listing.is_empty() {
+                    return;
+                }
+                let now = SystemTime::now();
+                if let Some(at) = cm.as_ref().and_then(|c| ripe_at(c, &facts_of(&f), now)) {
+                    pending.retain(|(_, p)| p.path != path);
+                    pending.push((at, f));
+                    return;
+                }
+                // R19-5: ids come from the journal's one allocator, so
+                // two rules (or a manual run) sharing a journal never
+                // reuse an id and undo never crosses rules.
+                let run_id = allocate_run_id(&journal);
+                let planned = match (&rule.action, &trash) {
+                    (Action::Delete, Some(t)) => plan_to_trash(
+                        &rule,
+                        &listing,
+                        &DiskDestView,
+                        now,
+                        &t.join(run_id.to_string()).to_string_lossy(),
+                    ),
+                    _ => plan(&rule, &listing, &DiskDestView, now),
+                };
+                let Ok(p) = planned else {
+                    return;
+                };
+                if p.items.is_empty() {
+                    return;
+                }
+                if execute(&engine, &rule, &p, &journal, run_id).is_ok() {
+                    last.insert(
+                        path.clone(),
+                        (
+                            f.size,
+                            f.mtime_ns,
+                            f.key.map(|k| (k.a, k.b)),
+                            if skip_identical { file_hash(&path) } else { None },
+                        ),
+                    );
+                }
+            };
             while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
                 // Idle: sleep until an event (or the stop's wake).  Only a
-                // file that is settling needs the short timed wait.
-                let got = if tracker.is_idle() {
-                    rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
-                } else {
-                    rx.recv_timeout(Duration::from_millis(150))
+                // file that is settling needs the short timed wait; a young
+                // file waits until the earliest one comes of age.
+                let ripe_wait = pending
+                    .iter()
+                    .map(|(at, _)| at.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO))
+                    .min();
+                let got = match (tracker.is_idle(), ripe_wait) {
+                    (true, None) => rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+                    (true, Some(w)) => rx.recv_timeout(w),
+                    (false, w) => rx.recv_timeout(w.map_or(Duration::from_millis(150), |w| w.min(Duration::from_millis(150)))),
                 };
                 match got {
                     Ok(WatchMsg::Wake) => continue,
@@ -2237,6 +2639,27 @@ pub fn watch_rule_opts(
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                // Young files whose time has come: stat again and run.
+                let now = SystemTime::now();
+                let (due, rest): (Vec<_>, Vec<_>) = pending.drain(..).partition(|(at, _)| *at <= now);
+                pending = rest;
+                for (_, f) in due {
+                    let Ok(m) = std::fs::symlink_metadata(&f.path) else { continue };
+                    if !m.is_file() {
+                        continue;
+                    }
+                    let fresh = ListedFile {
+                        size: m.len(),
+                        mtime: m
+                            .mtime_ns()
+                            .and_then(|ns| SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(ns.max(0) as u64)))
+                            .unwrap_or(now),
+                        mtime_ns: m.mtime_ns(),
+                        key: m.ino_key(),
+                        ..f
+                    };
+                    process(fresh, &mut pending, &mut last);
                 }
                 for path in tracker.due(SystemTime::now()) {
                     let Ok(meta) = std::fs::metadata(&path) else {
@@ -2276,7 +2699,7 @@ pub fn watch_rule_opts(
                                 .checked_add(Duration::from_nanos(ns.max(0) as u64))
                         })
                         .unwrap_or_else(SystemTime::now);
-                    let listing = drop_undone(vec![ListedFile {
+                    let f = ListedFile {
                         path: path.clone(),
                         rel_path: name.clone(),
                         size: meta2.len(),
@@ -2284,38 +2707,8 @@ pub fn watch_rule_opts(
                         mtime_ns: meta2.mtime_ns(),
                         hidden: name.starts_with('.'),
                         key: meta2.ino_key(),
-                    }], &undone_files(&journal));
-                    // R19-5: ids come from the journal's one allocator, so
-                    // two rules (or a manual run) sharing a journal never
-                    // reuse an id and undo never crosses rules.
-                    let run_id = allocate_run_id(&journal);
-                    let planned = match (&rule.action, &trash) {
-                        (Action::Delete, Some(t)) => plan_to_trash(
-                            &rule,
-                            &listing,
-                            &DiskDestView,
-                            SystemTime::now(),
-                            &t.join(run_id.to_string()).to_string_lossy(),
-                        ),
-                        _ => plan(&rule, &listing, &DiskDestView, SystemTime::now()),
                     };
-                    let Ok(p) = planned else {
-                        continue;
-                    };
-                    if p.items.is_empty() {
-                        continue;
-                    }
-                    if execute(&engine, &rule, &p, &journal, run_id).is_ok() {
-                        last.insert(
-                            path.clone(),
-                            (
-                                meta2.len(),
-                                meta2.mtime_ns(),
-                                meta2.ino_key().map(|k| (k.a, k.b)),
-                                if skip_identical { file_hash(&path) } else { None },
-                            ),
-                        );
-                    }
+                    process(f, &mut pending, &mut last);
                 }
             }
         })
@@ -2348,4 +2741,38 @@ pub fn local_registry() -> Registry {
         Arc::new(fs_local::LocalBackend::new()),
     );
     reg
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    /// A writer opened before a prune (a run still in progress) appends to
+    /// the new journal file, not to the unlinked old one.
+    #[test]
+    fn a_writer_follows_the_journal_across_a_prune() {
+        let t = std::env::temp_dir().join(format!("fs-sort-reattach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).unwrap();
+        let journal = t.join("j.jsonl");
+        let old = SystemTime::now() - Duration::from_secs(200 * 86400);
+        let old_id = old.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let header = |id| JournalLine::Start(RunHeader {
+            run_id: id,
+            rule_id: 1,
+            rule_name: "r".into(),
+            dest_roots: vec![],
+            created_dirs: vec![],
+        });
+        std::fs::write(&journal, serde_json::to_string(&header(old_id)).unwrap() + "\n").unwrap();
+        let file = OpenOptions::new().create(true).read(true).append(true).open(&journal).unwrap();
+        let w = JournalWriter { file: Mutex::new(file), line_lock: journal_lock(&journal), path: journal.clone() };
+        assert_eq!(prune_journal(&journal, SystemTime::now(), JOURNAL_MAX_AGE).unwrap(), 1);
+        ensure_newline(&w).unwrap();
+        write_line(&w, &header(old_id + 400 * 86_400_000)).unwrap();
+        let runs = journal_runs(&journal).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run_id, old_id + 400 * 86_400_000);
+        let _ = std::fs::remove_dir_all(&t);
+    }
 }

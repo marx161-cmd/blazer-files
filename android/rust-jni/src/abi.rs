@@ -1775,3 +1775,77 @@ pub extern "C" fn blazer_sort_trash(journal: *const u8, journal_len: usize, acti
         json_blob(path_of(bytes_in(journal, journal_len)).and_then(|j| crate::sorter::trash_json(&j, action)))
     })
 }
+
+/// Validation only, no listing: JSON `{"errors":[…]}` (empty = valid).
+#[no_mangle]
+pub extern "C" fn blazer_sort_validate(rule: *const u8, rule_len: usize) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        json_blob(crate::sorter::parse_rule(bytes_in(rule, rule_len)).map(|r| crate::sorter::validate_json(&r)))
+    })
+}
+
+/// A preview that Run can execute as shown: JSON with every item and a
+/// `plan_id` (see `sorter::preview_json`).  Lists files: off the main thread.
+#[no_mangle]
+pub extern "C" fn blazer_sort_preview(
+    ctx: *mut Ctx,
+    rule: *const u8,
+    rule_len: usize,
+    journal: *const u8,
+    journal_len: usize,
+    trash: *const u8,
+    trash_len: usize,
+) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            return blob_msg(FsErrorKind::NotFound.code(), "context is closed");
+        };
+        json_blob(crate::sorter::parse_rule(bytes_in(rule, rule_len)).and_then(|r| {
+            let journal = path_of(bytes_in(journal, journal_len))?;
+            let trash = opt_path_of(bytes_in(trash, trash_len))?;
+            crate::sorter::preview_json(&ctx, &r, &journal, trash.as_deref())
+        }))
+    })
+}
+
+/// Runs exactly a previewed plan: JSON `{job, stale_count, stale}` (see
+/// `sorter::run_preview`); an error when the preview expired or the rule
+/// changed since.
+#[no_mangle]
+pub extern "C" fn blazer_sort_run_preview(
+    ctx: *mut Ctx,
+    plan_id: u64,
+    rule: *const u8,
+    rule_len: usize,
+    journal: *const u8,
+    journal_len: usize,
+) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        let Some(ctx) = context_of(ctx) else {
+            return blob_msg(FsErrorKind::NotFound.code(), "context is closed");
+        };
+        json_blob(crate::sorter::parse_rule(bytes_in(rule, rule_len)).and_then(|r| {
+            let journal = path_of(bytes_in(journal, journal_len))?;
+            crate::sorter::run_preview(&ctx, plan_id, &r, &journal)
+        }))
+    })
+}
+
+/// Drops journal runs older than 90 days: the number dropped, or a negative
+/// typed code.
+#[no_mangle]
+pub extern "C" fn blazer_sort_prune(journal: *const u8, journal_len: usize) -> i64 {
+    guarded!(-(FsErrorKind::Internal.code() as i64), {
+        clear_last_error();
+        match path_of(bytes_in(journal, journal_len)).and_then(|j| crate::sorter::prune(&j)) {
+            Ok(n) => n as i64,
+            Err(e) => {
+                set_fs_error(&e);
+                -(e.kind.code() as i64)
+            }
+        }
+    })
+}

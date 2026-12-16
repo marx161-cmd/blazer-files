@@ -2,12 +2,17 @@ package dev.blazer.files.ui
 
 import android.content.Context
 import android.text.InputType
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.BaseAdapter
+import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
@@ -19,9 +24,13 @@ import dev.blazer.files.NativeBridge
 import dev.blazer.files.R
 import dev.blazer.files.logic.MiniJson
 import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.SortPatterns
 import dev.blazer.files.logic.SortRuleSpec
 import dev.blazer.files.wire.JobSnapshot
 import java.io.File
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.time.LocalDate
 
 /**
  * The sorter's rules, kept as lines in the app's own preferences (see
@@ -59,6 +68,54 @@ object SorterStore {
         NativeBridge.nativeSortTrash(journal(context).absolutePath.toByteArray(Charsets.UTF_8), action)
             ?.let { MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8))) }
 
+    /**
+     * Drops journal runs older than 90 days (never one whose trash still
+     * exists or whose undone file still waits unchanged).  Blocking: off main.
+     */
+    fun prune(context: Context): Long {
+        val j = journal(context)
+        if (!j.exists()) return 0
+        return NativeBridge.nativeSortPrune(j.absolutePath.toByteArray(Charsets.UTF_8))
+    }
+
+    /** The export file: our own versioned envelope around the core's rule JSON. */
+    fun exportText(rules: List<SortRuleSpec>, date: String): String = buildString {
+        append("{\"format\":").append(SortRuleSpec.q(EXPORT_FORMAT))
+        append(",\"version\":").append(EXPORT_VERSION)
+        append(",\"exported\":").append(SortRuleSpec.q(date))
+        append(",\"rules\":[")
+        append(rules.joinToString(",") { it.toJson() })
+        append("]}")
+    }
+
+    /**
+     * The rules of an export file as editor rules (id 0, OFF), plus the
+     * reasons for those it cannot hold.  Null when it is no such file.
+     */
+    fun parseExport(text: String): Pair<List<SortRuleSpec>, List<String>>? {
+        val root = runCatching { MiniJson.obj(MiniJson.parse(text)) }.getOrNull() ?: return null
+        if (MiniJson.str(root["format"]) != EXPORT_FORMAT) return null
+        if (MiniJson.long(root["version"]) !in 1..EXPORT_VERSION.toLong()) return null
+        val ok = ArrayList<SortRuleSpec>()
+        val refused = ArrayList<String>()
+        for (raw in MiniJson.arr(root["rules"])) {
+            val (rule, why) = SortRuleSpec.fromCore(MiniJson.obj(raw))
+            if (rule != null) ok.add(rule) else refused.add(MiniJson.str(MiniJson.obj(raw)["name"]) + ": " + why)
+        }
+        return ok to refused
+    }
+
+    /** [name], or `name (2)`, `name (3)`… — the first not in [taken]. */
+    fun freeName(name: String, taken: Collection<String>): String {
+        if (name !in taken) return name
+        var n = 2
+        while ("$name ($n)" in taken) n++
+        return "$name ($n)"
+    }
+
+    const val EXPORT_FORMAT = "blazer-sorter-rules"
+    const val EXPORT_VERSION = 1
+
     private fun write(context: Context, list: List<SortRuleSpec>) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY, list.joinToString("\n") { it.encode() })
@@ -87,17 +144,35 @@ class SorterUi(
 
     private fun toast(text: String) = Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
 
-    /** The rule list: tap a rule for its actions; New rule; History. */
+    /**
+     * The rule list: tap a rule for its actions; then "Undo delete" (when a
+     * rule was deleted this session), Import and Export; New rule; History.
+     */
     fun showRules() {
         val rules = SorterStore.rules(ctx)
-        val builder = AlertDialog.Builder(activity).setTitle(R.string.sorter_title)
+        val labels = ArrayList<String>()
+        val actions = ArrayList<() -> Unit>()
         if (rules.isEmpty()) {
-            builder.setMessage(R.string.sorter_empty)
-        } else {
-            val labels = rules.map { "${it.name}\n${it.summary()}" }.toTypedArray()
-            builder.setItems(labels) { _, which -> showRuleActions(rules[which]) }
+            labels.add(ctx.getString(R.string.sorter_empty_new))
+            actions.add { showEditor(null) }
         }
-        builder.setPositiveButton(R.string.sorter_new) { _, _ -> showEditor(null) }
+        for (r in rules) {
+            labels.add("${r.name}\n${r.summary()}")
+            actions.add { showRuleActions(r) }
+        }
+        lastDeleted?.let { gone ->
+            labels.add(ctx.getString(R.string.sorter_undo_delete, gone.name))
+            actions.add { restoreDeleted(gone) }
+        }
+        labels.add(ctx.getString(R.string.sorter_import))
+        actions.add { importRules() }
+        if (rules.isNotEmpty()) {
+            labels.add(ctx.getString(R.string.sorter_export))
+            actions.add { exportRules(rules) }
+        }
+        AlertDialog.Builder(activity).setTitle(R.string.sorter_title)
+            .setItems(labels.toTypedArray()) { _, which -> actions[which]() }
+            .setPositiveButton(R.string.sorter_new) { _, _ -> showEditor(null) }
             .setNeutralButton(R.string.sorter_history) { _, _ -> showHistory() }
             .setNegativeButton(R.string.action_cancel, null)
             .show()
@@ -109,6 +184,7 @@ class SorterUi(
             ctx.getString(R.string.sorter_run),
             ctx.getString(if (rule.enabled) R.string.sorter_turn_off else R.string.sorter_turn_on),
             ctx.getString(R.string.sorter_edit),
+            ctx.getString(R.string.sorter_duplicate),
             ctx.getString(R.string.sorter_delete),
         )
         AlertDialog.Builder(activity)
@@ -119,12 +195,15 @@ class SorterUi(
                     1 -> if (rule.enabled) preview(rule, runAfter = true) else toast(ctx.getString(R.string.sorter_is_off))
                     2 -> toggle(rule)
                     3 -> showEditor(rule)
-                    4 -> AlertDialog.Builder(activity)
+                    4 -> duplicate(rule)
+                    5 -> AlertDialog.Builder(activity)
                         .setTitle(R.string.sorter_delete)
                         .setMessage(ctx.getString(R.string.sorter_delete_message, rule.name))
                         .setPositiveButton(R.string.sorter_delete) { _, _ ->
                             SorterStore.remove(ctx, rule.id)
+                            lastDeleted = rule
                             SorterService.sync(ctx)
+                            toast(ctx.getString(R.string.sorter_deleted))
                             showRules()
                         }
                         .setNegativeButton(R.string.action_cancel, null)
@@ -133,6 +212,99 @@ class SorterUi(
             }
             .setNegativeButton(R.string.action_cancel) { _, _ -> showRules() }
             .show()
+    }
+
+    /** A copy of [rule], saved OFF under a new id and name, opened in the editor. */
+    private fun duplicate(rule: SortRuleSpec) {
+        val names = SorterStore.rules(ctx).map { it.name }
+        val copy = rule.copy(
+            id = SorterStore.nextId(ctx),
+            name = SorterStore.freeName(ctx.getString(R.string.sorter_copy_suffix, rule.name), names),
+            enabled = false,
+        )
+        SorterStore.save(ctx, copy)
+        toast(ctx.getString(R.string.sorter_duplicated))
+        showEditor(copy)
+    }
+
+    /**
+     * Brings the rule deleted this session back.  A Delete or on-arrival rule
+     * comes back OFF; its id is kept unless another rule took it meanwhile.
+     */
+    private fun restoreDeleted(rule: SortRuleSpec) {
+        val existing = SorterStore.rules(ctx)
+        val id = if (existing.any { it.id == rule.id }) SorterStore.nextId(ctx) else rule.id
+        val off = rule.isDelete || rule.onArrival
+        SorterStore.save(ctx, rule.copy(id = id, enabled = rule.enabled && !off))
+        lastDeleted = null
+        SorterService.sync(ctx)
+        toast(ctx.getString(if (off && rule.enabled) R.string.sorter_restored_off else R.string.sorter_restored))
+        showRules()
+    }
+
+    private fun exportRules(rules: List<SortRuleSpec>) {
+        FolderChooser(activity, ctx.getString(R.string.sorter_export_to)) { dir ->
+            Core.background {
+                val date = LocalDate.now().toString()
+                var file = File(dir, "blazer-sorter-rules-$date.json")
+                var n = 2
+                while (file.exists()) file = File(dir, "blazer-sorter-rules-$date-${n++}.json")
+                val result = runCatching { file.writeText(SorterStore.exportText(rules, date)) }
+                Core.main {
+                    toast(
+                        result.fold(
+                            { ctx.getString(R.string.sorter_exported, rules.size, file.path) },
+                            { it.message ?: ctx.getString(R.string.error_generic) },
+                        )
+                    )
+                    showRules()
+                }
+            }
+        }.show(DOWNLOAD)
+    }
+
+    /**
+     * Reads an export file; each rule is checked by Rust and added OFF under a
+     * new id; a name that exists gets " (2)"…; nothing is overwritten.
+     */
+    private fun importRules() {
+        FolderChooser(activity, ctx.getString(R.string.sorter_import_from), fileSuffix = ".json") { path ->
+            Core.background {
+                val parsed = runCatching { File(path).readText() }.getOrNull()?.let { SorterStore.parseExport(it) }
+                val refused = ArrayList<String>()
+                var added = 0
+                if (parsed != null) {
+                    refused.addAll(parsed.second)
+                    for (r in parsed.first) {
+                        val answer = runCatching { NativeBridge.nativeSortValidate(r.toJson().toByteArray(Charsets.UTF_8)) }.getOrNull()
+                        val errors = answer?.let { MiniJson.arr(MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8)))["errors"]) }
+                        if (errors == null || errors.isNotEmpty()) {
+                            refused.add(r.name + ": " + (errors?.firstOrNull()?.let { MiniJson.str(it) } ?: Core.lastError()))
+                            continue
+                        }
+                        val taken = SorterStore.rules(ctx).map { it.name }
+                        SorterStore.save(ctx, r.copy(id = SorterStore.nextId(ctx), name = SorterStore.freeName(r.name, taken), enabled = false))
+                        added++
+                    }
+                }
+                Core.main {
+                    if (parsed == null) {
+                        toast(ctx.getString(R.string.sorter_import_bad_file))
+                        return@main
+                    }
+                    val text = buildString {
+                        append(ctx.getString(R.string.sorter_imported, added))
+                        if (refused.isNotEmpty()) {
+                            append("\n\n").append(ctx.getString(R.string.sorter_import_refused, refused.size))
+                            refused.take(10).forEach { append("\n· ").append(it) }
+                        }
+                    }
+                    AlertDialog.Builder(activity).setTitle(R.string.sorter_import).setMessage(text)
+                        .setPositiveButton(R.string.action_ok) { _, _ -> showRules() }
+                        .show()
+                }
+            }
+        }.show(DOWNLOAD)
     }
 
     /** On/off.  Turning a Delete rule on always asks first. */
@@ -168,6 +340,57 @@ class SorterUi(
         setSelection(selected.coerceIn(0, labels.size - 1))
     }
 
+    /** A path field with a "Browse…" button that fills it from [FolderChooser]. */
+    private fun pathRow(field: EditText, extra: View? = null): LinearLayout = LinearLayout(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        addView(field, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(Button(activity).apply {
+            text = ctx.getString(R.string.sorter_browse)
+            setOnClickListener {
+                FolderChooser(activity, ctx.getString(R.string.sorter_browse)) { field.setText(it) }
+                    .show(field.text.toString().trim().ifEmpty { null })
+            }
+        })
+        if (extra != null) addView(extra)
+    }
+
+    private fun pathField(value: String, hintRes: Int) = EditText(activity).apply {
+        hint = ctx.getString(hintRes)
+        setSingleLine(true)
+        setText(value)
+    }
+
+    private fun multiLine(value: List<String>, hintRes: Int) = EditText(activity).apply {
+        hint = ctx.getString(hintRes)
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        minLines = 2
+        gravity = Gravity.TOP or Gravity.START
+        setText(value.joinToString("\n"))
+    }
+
+    /** A RegEx switch that rewrites its box (FilePipe: the rule keeps matching the same names). */
+    private fun regexSwitch(box: EditText, on: Boolean, folders: Boolean) = CheckBox(activity).apply {
+        text = ctx.getString(R.string.sorter_regex)
+        isChecked = on
+        setOnCheckedChangeListener { _, checked ->
+            if (checked) {
+                box.setText(SortPatterns.toRegex(box.text.toString(), folders))
+            } else {
+                val (text, kept) = SortPatterns.toWildcards(box.text.toString(), folders)
+                box.setText(text)
+                if (kept.isNotEmpty()) toast(ctx.getString(R.string.sorter_regex_kept, kept.joinToString(", ")))
+            }
+        }
+    }
+
+    private fun number(value: String, hintRes: Int, decimal: Boolean = false) = EditText(activity).apply {
+        hint = ctx.getString(hintRes)
+        inputType = if (decimal) InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL else InputType.TYPE_CLASS_NUMBER
+        setSingleLine(true)
+        setText(value)
+    }
+
     fun showEditor(existing: SortRuleSpec?) {
         val box = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -178,11 +401,7 @@ class SorterUi(
             setSingleLine(true)
             setText(existing?.name ?: "")
         }
-        val source = EditText(activity).apply {
-            hint = ctx.getString(R.string.sorter_source)
-            setSingleLine(true)
-            setText(existing?.source ?: activeFolder() ?: "/storage/emulated/0/Download")
-        }
+        val source = pathField(existing?.source ?: activeFolder() ?: "/storage/emulated/0/Download", R.string.sorter_source)
         val recursive = CheckBox(activity).apply {
             text = ctx.getString(R.string.sorter_recursive)
             isChecked = existing?.recursive ?: false
@@ -200,64 +419,144 @@ class SorterUi(
             text = ctx.getString(R.string.sorter_on_arrival)
             isChecked = existing?.onArrival ?: false
         }
-        val dest = EditText(activity).apply {
-            hint = ctx.getString(R.string.sorter_dest)
-            setSingleLine(true)
-            setText(existing?.dest ?: otherFolder() ?: "")
-        }
+        val dest = pathField(existing?.dest ?: otherFolder() ?: "", R.string.sorter_dest)
         val templateLabels = SortRuleSpec.TEMPLATES.map { if (it.isEmpty()) ctx.getString(R.string.sorter_flat) else it }
-        val template = spinner(templateLabels, SortRuleSpec.TEMPLATES.indexOf(existing?.template ?: ""))
-        val kindLabels = listOf(ctx.getString(R.string.sorter_any_type)) + SortRuleSpec.KINDS
-        val kind = spinner(kindLabels, existing?.kinds?.firstOrNull()?.let { SortRuleSpec.KINDS.indexOf(it) + 1 } ?: 0)
+        val templates = SortRuleSpec.TEMPLATES.toMutableList()
+        val labelsAll = templateLabels.toMutableList()
+        // an imported template the list does not offer stays selectable
+        val tpl = existing?.template ?: ""
+        if (tpl !in templates) {
+            templates.add(tpl)
+            labelsAll.add(tpl)
+        }
+        val template = spinner(labelsAll, templates.indexOf(tpl))
+        // Types: several kinds may be ticked; extensions only when none is.
+        val chosenKinds = (existing?.kinds ?: emptyList()).toMutableList()
         val exts = EditText(activity).apply {
             hint = ctx.getString(R.string.sorter_extensions)
             setSingleLine(true)
             setText(existing?.extensions?.joinToString(", ") ?: "")
         }
+        val kindButton = Button(activity)
+        fun showKinds() {
+            kindButton.text = if (chosenKinds.isEmpty()) ctx.getString(R.string.sorter_any_type) else chosenKinds.joinToString(", ")
+            exts.visibility = if (chosenKinds.isEmpty()) View.VISIBLE else View.GONE
+        }
+        kindButton.setOnClickListener {
+            val all = SortRuleSpec.KINDS
+            val ticked = BooleanArray(all.size) { all[it] in chosenKinds }
+            AlertDialog.Builder(activity).setTitle(R.string.sorter_choose_types)
+                .setMultiChoiceItems(all.toTypedArray(), ticked) { _, i, on -> ticked[i] = on }
+                .setPositiveButton(R.string.action_ok) { _, _ ->
+                    chosenKinds.clear()
+                    chosenKinds.addAll(all.filterIndexed { i, _ -> ticked[i] })
+                    showKinds()
+                }
+                .setNegativeButton(R.string.action_cancel, null)
+                .show()
+        }
+        showKinds()
         val conflictLabels = SortRuleSpec.Conflict.values().map { it.label }
         val conflict = spinner(conflictLabels, SortRuleSpec.Conflict.values().indexOf(existing?.conflict ?: SortRuleSpec.Conflict.KEEP_BOTH))
-        val minAge = EditText(activity).apply {
-            hint = ctx.getString(R.string.sorter_min_age)
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setSingleLine(true)
-            setText(existing?.minAgeDays?.toString() ?: "")
-        }
+        val minAge = number(existing?.minAgeDays?.toString() ?: "", R.string.sorter_min_age)
 
         box.addView(name)
         box.addView(label(R.string.sorter_source))
-        box.addView(source)
+        box.addView(pathRow(source))
         box.addView(recursive)
         box.addView(label(R.string.sorter_action))
         box.addView(actionSpinner)
         val destLabel = label(R.string.sorter_dest)
+        val destRow = pathRow(dest)
         val layoutLabel = label(R.string.sorter_layout)
         box.addView(destLabel)
-        box.addView(dest)
+        box.addView(destRow)
         box.addView(layoutLabel)
         box.addView(template)
         box.addView(label(R.string.sorter_types))
-        box.addView(kind)
+        box.addView(kindButton)
         box.addView(exts)
         box.addView(label(R.string.sorter_conflict))
         val conflictLabel = box.getChildAt(box.childCount - 1)
         box.addView(conflict)
         box.addView(minAge)
         box.addView(onArrival)
+
+        // ---- Advanced (collapsed unless the rule uses it)
+        val adv = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val advHeader = TextView(activity).apply {
+            setPadding(0, dp(14), 0, dp(6))
+            textSize = 16f
+            isClickable = true
+        }
+        fun showAdv(open: Boolean) {
+            adv.visibility = if (open) View.VISIBLE else View.GONE
+            advHeader.text = (if (open) "▾  " else "▸  ") + ctx.getString(R.string.sorter_advanced)
+        }
+        advHeader.setOnClickListener { showAdv(adv.visibility != View.VISIBLE) }
+        showAdv(existing?.usesAdvanced == true)
+        box.addView(advHeader)
+        box.addView(adv)
+
+        adv.addView(label(R.string.sorter_more_sources))
+        val extraBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val extraFields = ArrayList<EditText>()
+        fun addExtra(path: String) {
+            val f = pathField(path, R.string.sorter_source)
+            extraFields.add(f)
+            lateinit var row: LinearLayout
+            val remove = Button(activity).apply {
+                text = "✕"
+                contentDescription = ctx.getString(R.string.sorter_remove)
+                setOnClickListener {
+                    extraFields.remove(f)
+                    extraBox.removeView(row)
+                }
+            }
+            row = pathRow(f, remove)
+            extraBox.addView(row)
+        }
+        existing?.extraSources?.forEach { addExtra(it) }
+        adv.addView(extraBox)
+        adv.addView(Button(activity).apply {
+            text = ctx.getString(R.string.sorter_add_source)
+            setOnClickListener { addExtra("") }
+        })
+        adv.addView(label(R.string.sorter_name_patterns))
+        val namePatterns = multiLine(existing?.namePatterns ?: emptyList(), R.string.sorter_regex)
+        namePatterns.hint = "IMG_*"
+        adv.addView(namePatterns)
+        val nameRegex = regexSwitch(namePatterns, existing?.nameRegex ?: false, folders = false)
+        adv.addView(nameRegex)
+        adv.addView(label(R.string.sorter_exclude_patterns))
+        val excludePatterns = multiLine(existing?.excludePatterns ?: emptyList(), R.string.sorter_regex)
+        excludePatterns.hint = "*.tmp\ncache/"
+        adv.addView(excludePatterns)
+        val excludeRegex = regexSwitch(excludePatterns, existing?.excludeRegex ?: false, folders = true)
+        adv.addView(excludeRegex)
+        val minSize = number(mb(existing?.minSizeBytes), R.string.sorter_min_size, decimal = true)
+        val maxSize = number(mb(existing?.maxSizeBytes), R.string.sorter_max_size, decimal = true)
+        val maxAge = number(existing?.maxAgeDays?.toString() ?: "", R.string.sorter_max_age)
+        adv.addView(minSize)
+        adv.addView(maxSize)
+        adv.addView(maxAge)
+        val hidden = CheckBox(activity).apply {
+            text = ctx.getString(R.string.sorter_include_hidden)
+            isChecked = existing?.includeHidden ?: false
+        }
+        val mirror = CheckBox(activity).apply {
+            text = ctx.getString(R.string.sorter_mirror)
+            isChecked = existing?.mirror ?: false
+        }
+        adv.addView(hidden)
+        adv.addView(mirror)
+
         actionSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 // A Delete rule has no destination, layout or conflict: its
                 // files go to the trash and never replace anything there.
                 val vis = if (acts[position] == SortRuleSpec.Act.DELETE) View.GONE else View.VISIBLE
-                for (v in listOf(destLabel, dest, layoutLabel, template, conflictLabel, conflict)) v.visibility = vis
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
-        kind.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                // A kind and an extension list together would be an AND the
-                // editor cannot show; one or the other.
-                exts.visibility = if (position == 0) View.VISIBLE else View.GONE
+                for (v in listOf(destLabel, destRow, layoutLabel, template, conflictLabel, conflict, mirror)) v.visibility = vis
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -271,25 +570,46 @@ class SorterUi(
             .create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val kindPos = kind.selectedItemPosition
-                val extensions = if (kindPos == 0) SortRuleSpec.parseExtensions(exts.text.toString()) else emptyList()
+                val extensions = if (chosenKinds.isEmpty()) SortRuleSpec.parseExtensions(exts.text.toString()) else emptyList()
                 if (extensions == null) {
                     exts.error = ctx.getString(R.string.sorter_bad_extensions)
+                    return@setOnClickListener
+                }
+                val sizes = listOf(minSize, maxSize).map { f -> f to parseMb(f.text.toString()) }
+                sizes.firstOrNull { it.second == BAD }?.let {
+                    showAdv(true)
+                    it.first.error = ctx.getString(R.string.sorter_bad_size)
+                    return@setOnClickListener
+                }
+                val days = listOf(minAge, maxAge).map { f -> f to f.text.toString().trim().let { t -> if (t.isEmpty()) null else t.toIntOrNull() ?: -1 } }
+                days.firstOrNull { it.second == -1 }?.let {
+                    if (it.first === maxAge) showAdv(true)
+                    it.first.error = ctx.getString(R.string.sorter_bad_days)
                     return@setOnClickListener
                 }
                 val edited = SortRuleSpec(
                     id = existing?.id ?: SorterStore.nextId(ctx),
                     name = name.text.toString().trim(),
-                    source = source.text.toString().trim().trimEnd('/').ifEmpty { "/" },
+                    source = cleanPath(source.text.toString()),
                     recursive = recursive.isChecked,
                     action = acts[actionSpinner.selectedItemPosition],
-                    dest = dest.text.toString().trim().trimEnd('/').ifEmpty { "/" },
-                    template = SortRuleSpec.TEMPLATES[template.selectedItemPosition],
+                    dest = cleanPath(dest.text.toString()),
+                    template = templates[template.selectedItemPosition],
                     extensions = extensions,
-                    kinds = if (kindPos == 0) emptyList() else listOf(SortRuleSpec.KINDS[kindPos - 1]),
+                    kinds = SortRuleSpec.KINDS.filter { it in chosenKinds },
                     conflict = SortRuleSpec.Conflict.values()[conflict.selectedItemPosition],
-                    minAgeDays = minAge.text.toString().trim().toIntOrNull(),
+                    minAgeDays = days[0].second,
                     onArrival = onArrival.isChecked,
+                    extraSources = extraFields.map { it.text.toString().trim() }.filter { it.isNotEmpty() }.map { cleanPath(it) },
+                    namePatterns = SortPatterns.lines(namePatterns.text.toString()),
+                    nameRegex = nameRegex.isChecked,
+                    excludePatterns = SortPatterns.lines(excludePatterns.text.toString()),
+                    excludeRegex = excludeRegex.isChecked,
+                    minSizeBytes = sizes[0].second,
+                    maxSizeBytes = sizes[1].second,
+                    maxAgeDays = days[1].second,
+                    includeHidden = hidden.isChecked,
+                    mirror = mirror.isChecked,
                 )
                 val rule = SortRuleSpec.forSave(edited, existing)
                 val local = SortRuleSpec.localProblems(rule)
@@ -324,27 +644,48 @@ class SorterUi(
         dialog.show()
     }
 
+    private fun cleanPath(p: String) = p.trim().trimEnd('/').ifEmpty { "/" }
+
     // ------------------------------------------------------------------
     // preview / run
 
-    /** A dry run in Rust; with [runAfter] the dialog's button starts the run. */
+    /**
+     * A dry run in Rust that lists every planned file; its Run button runs
+     * exactly that plan (files changed since are left out and counted).
+     */
     fun preview(rule: SortRuleSpec, runAfter: Boolean = false) {
         toast(ctx.getString(R.string.sorter_planning))
+        val journal = SorterStore.journal(ctx).absolutePath.toByteArray(Charsets.UTF_8)
         Core.background {
             val bytes = runCatching {
-                NativeBridge.nativeSortPlan(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), trashBytes())
+                NativeBridge.nativeSortPreview(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), journal, trashBytes())
             }.getOrNull()
             val error = if (bytes == null) Core.lastError() else null
+            val plan = bytes?.let { runCatching { MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8))) }.getOrNull() }
             Core.main {
                 if (activity.isFinishing) return@main
-                if (bytes == null) {
+                if (plan == null) {
                     toast(error ?: ctx.getString(R.string.error_generic))
                     return@main
                 }
-                val plan = MiniJson.obj(MiniJson.parse(String(bytes, Charsets.UTF_8)))
                 showPlan(rule, plan)
             }
         }
+    }
+
+    /** One preview row: `name  →  where (tag)`. */
+    private fun planRow(rule: SortRuleSpec, item: Map<String, Any?>): String {
+        val src = MiniJson.str(item["src"]).substringAfterLast('/')
+        val dst = MiniJson.str(item["dst"]).let { d ->
+            if (rule.isDelete) ".blazer-trash/" + d.substringAfter("/.blazer-trash/next/")
+            else d.removePrefix(rule.dest).removePrefix("/")
+        }
+        val tag = when (MiniJson.str(item["outcome"])) {
+            "skip" -> "  (skip)"
+            "replace" -> "  (replace)"
+            else -> ""
+        }
+        return "$src  →  $dst$tag"
     }
 
     private fun showPlan(rule: SortRuleSpec, plan: Map<String, Any?>) {
@@ -363,48 +704,75 @@ class SorterUi(
         val replace = MiniJson.long(plan["replace"])
         val skip = MiniJson.long(plan["skip"])
         val rejected = MiniJson.long(plan["rejected"])
-        val text = buildString {
-            append(ctx.getString(R.string.sorter_plan_counts, proceed, rule.action.verb, replace, skip, rejected))
-            val warnings = MiniJson.arr(plan["warnings"])
-            if (warnings.isNotEmpty()) append("\n").append(warnings.size).append(" warnings")
-            val items = MiniJson.arr(plan["items"])
-            if (items.isNotEmpty()) append("\n")
-            for (raw in items.take(60)) {
-                val it = MiniJson.obj(raw)
-                val src = MiniJson.str(it["src"]).substringAfterLast('/')
-                val dst = MiniJson.str(it["dst"]).let { d ->
-                    if (rule.isDelete) ".blazer-trash/" + d.substringAfter("/.blazer-trash/next/")
-                    else d.removePrefix(rule.dest).removePrefix("/")
-                }
-                val tag = when (MiniJson.str(it["outcome"])) {
-                    "skip" -> "  (skip)"
-                    "replace" -> "  (replace)"
-                    else -> ""
-                }
-                append("\n").append(src).append("  →  ").append(dst).append(tag)
+        val planId = MiniJson.long(plan["plan_id"])
+        val items = MiniJson.arr(plan["items"])
+        val header = TextView(activity).apply {
+            setPadding(dp(24), dp(8), dp(24), dp(8))
+            text = buildString {
+                append(ctx.getString(R.string.sorter_preview_count, total)).append(" · ")
+                append(ctx.getString(R.string.sorter_plan_counts, proceed, rule.action.verb, replace, skip, rejected))
+                val warnings = MiniJson.arr(plan["warnings"])
+                if (warnings.isNotEmpty()) append("\n").append(warnings.size).append(" warnings")
             }
-            if (items.size > 60 || total > items.size) append("\n…")
+        }
+        // Rows are formatted only when shown, so thousands stay fast.
+        val adapter = object : BaseAdapter() {
+            override fun getCount() = items.size
+            override fun getItem(position: Int) = items[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = (convertView as? TextView) ?: TextView(activity).apply {
+                    setPadding(dp(24), dp(4), dp(24), dp(4))
+                    textSize = 13f
+                }
+                v.text = planRow(rule, MiniJson.obj(items[position]))
+                return v
+            }
+        }
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(header)
+            if (items.isNotEmpty()) {
+                val rowsHeight = dp(26) * items.size
+                val cap = (activity.resources.displayMetrics.heightPixels * 0.55).toInt()
+                addView(
+                    ListView(activity).apply {
+                        this.adapter = adapter
+                        isFastScrollEnabled = items.size > 200
+                    },
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, minOf(rowsHeight, cap)),
+                )
+            }
         }
         val builder = AlertDialog.Builder(activity)
             .setTitle(ctx.getString(R.string.sorter_preview_title, rule.name))
-            .setMessage(text)
+            .setView(content)
             .setNegativeButton(R.string.action_cancel, null)
-        if (proceed + replace > 0 && rule.enabled) {
-            builder.setPositiveButton(R.string.sorter_run) { _, _ -> run(rule) }
+        if (proceed + replace > 0 && rule.enabled && planId > 0) {
+            builder.setPositiveButton(R.string.sorter_run) { _, _ -> runPreview(rule, planId) }
         }
         builder.show()
     }
 
-    private fun run(rule: SortRuleSpec) {
+    /** Runs the previewed plan [planId] as it was shown. */
+    private fun runPreview(rule: SortRuleSpec, planId: Long) {
         val journal = SorterStore.journal(ctx).absolutePath.toByteArray(Charsets.UTF_8)
         Core.background {
-            val job = NativeBridge.nativeSortRun(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), journal, trashBytes())
-            val error = if (job < 0) Core.lastError() else null
+            val bytes = runCatching {
+                NativeBridge.nativeSortRunPreview(Core.ctx, planId, rule.toJson().toByteArray(Charsets.UTF_8), journal)
+            }.getOrNull()
+            val error = if (bytes == null) Core.lastError() else null
+            val r = bytes?.let { runCatching { MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8))) }.getOrNull() }
             Core.main {
+                if (r == null) {
+                    toast(ctx.getString(R.string.sorter_preview_gone, error ?: ctx.getString(R.string.error_generic)))
+                    return@main
+                }
+                val job = MiniJson.long(r["job"])
+                val stale = MiniJson.long(r["stale_count"])
+                if (stale > 0) toast(ctx.getString(R.string.sorter_stale, stale))
                 if (job == 0L) {
-                    toast(ctx.getString(R.string.sorter_nothing_to_do))
-                } else if (job < 0) {
-                    toast(error ?: ctx.getString(R.string.error_generic))
+                    if (stale == 0L) toast(ctx.getString(R.string.sorter_nothing_to_do))
                 } else {
                     val target = if (rule.isDelete) rule.source else rule.dest
                     Transfers.adopt(activity, job, JobSnapshot.JOB_RUN_PLAN, PathBytes.of(target))
@@ -420,6 +788,7 @@ class SorterUi(
     fun showHistory() {
         val journal = SorterStore.journal(ctx).absolutePath.toByteArray(Charsets.UTF_8)
         Core.background {
+            SorterStore.prune(ctx)
             val bytes = NativeBridge.nativeSortHistory(journal)
             val runs = bytes?.let { MiniJson.arr(MiniJson.parse(String(it, Charsets.UTF_8))) }.orEmpty()
                 .map { MiniJson.obj(it) }
@@ -531,5 +900,32 @@ class SorterUi(
                 activity.refreshPanes()
             }
         }
+    }
+
+    companion object {
+        /** The rule deleted last in this process (session), for "Undo delete". */
+        @Volatile
+        var lastDeleted: SortRuleSpec? = null
+
+        private const val DOWNLOAD = "/storage/emulated/0/Download"
+
+        /** Marks a size field that is not a number. */
+        const val BAD = -1L
+
+        /** Bytes as MB text, exact (1 MB = 1,048,576 bytes); empty for null. */
+        fun mb(bytes: Long?): String = bytes?.let {
+            BigDecimal(it).divide(BigDecimal(MB)).stripTrailingZeros().toPlainString()
+        } ?: ""
+
+        /** MB text as bytes: null when empty, [BAD] when not a non-negative number. */
+        fun parseMb(text: String): Long? {
+            val t = text.trim().replace(',', '.')
+            if (t.isEmpty()) return null
+            val v = runCatching { BigDecimal(t) }.getOrNull() ?: return BAD
+            if (v.signum() < 0) return BAD
+            return v.multiply(BigDecimal(MB)).setScale(0, RoundingMode.HALF_UP).toLong()
+        }
+
+        private const val MB = 1_048_576L
     }
 }

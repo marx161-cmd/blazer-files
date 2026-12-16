@@ -42,6 +42,7 @@ import dev.blazer.files.logic.FileClipboard
 import dev.blazer.files.logic.GlassPalette
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.ImmichRules
+import dev.blazer.files.logic.NamePattern
 import dev.blazer.files.logic.PaneLocation
 import dev.blazer.files.logic.NetStates
 import dev.blazer.files.logic.NameDialogRules
@@ -1466,6 +1467,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private fun showPatternDialog() {
         if (isPicker()) return
         val pane = activeFragment()
+        // It matches the CURRENT folder's rows only (the path bar's folder),
+        // not other folders' rows the tree shows: the dialog says which.
+        val folder = NamePattern.folderLabel(pane.currentPath())
         val input = EditText(this)
         input.setSingleLine(true)
         input.hint = getString(R.string.select_pattern_hint)
@@ -1483,8 +1487,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             addView(input)
         }
         val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.select_by_pattern)
-            .setView(input)
+            .setTitle(getString(R.string.select_pattern_title, folder))
+            .setView(box)
             .setPositiveButton(R.string.action_select, null)
             .setNegativeButton(R.string.action_cancel, null)
             .create()
@@ -1498,7 +1502,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 lastPattern = pattern
                 when (val n = pane.selectByPattern(pattern)) {
                     -1 -> dialog.dismiss()
-                    0 -> input.error = getString(R.string.select_pattern_none)
+                    0 -> input.error = getString(R.string.select_pattern_none, folder)
                     else -> {
                         toast(resources.getQuantityString(R.plurals.select_pattern_count, n, n))
                         dialog.dismiss()

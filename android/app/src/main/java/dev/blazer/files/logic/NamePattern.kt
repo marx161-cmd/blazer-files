@@ -20,6 +20,14 @@ package dev.blazer.files.logic
  */
 object NamePattern {
 
+    /**
+     * The folder "Select by pattern" works in, as the dialog names it: the
+     * last segment of [path] (the current folder only — other folders' rows
+     * visible in the tree are not matched), `/` for the root.
+     */
+    fun folderLabel(path: PathBytes): String =
+        if (path.isRoot || path.bytes.isEmpty()) "/" else path.name.ifEmpty { path.display }
+
     fun hasWildcard(pattern: String): Boolean = pattern.any { it == '*' || it == '?' }
 
     fun matcher(pattern: String): (String) -> Boolean {

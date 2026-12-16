@@ -58,7 +58,8 @@
     <string name="select_by_pattern">Select by pattern…</string>
     <string name="select_invert">Invert selection</string>
     <string name="select_pattern_hint">*.jpg, IMG_202?_*, or part of a name</string>
-    <string name="select_pattern_none">Nothing here matches</string>
+    <string name="select_pattern_none">Nothing in %1$s matches</string>
+    <string name="select_pattern_title">Select in %1$s</string>
     <plurals name="select_pattern_count">
         <item quantity="one">%d item selected</item>
         <item quantity="other">%d items selected</item>

@@ -118,4 +118,10 @@ class NamePatternTest {
         assertTrue(sel.contains(other, "d.jpg".toByteArray()))
         assertEquals(4, sel.size)
     }
+
+    @Test fun the_dialog_names_the_current_folder() {
+        assertEquals("scripts", NamePattern.folderLabel(PathBytes.of("/storage/emulated/0/scripts")))
+        assertEquals("0", NamePattern.folderLabel(PathBytes.of("/storage/emulated/0")))
+        assertEquals("/", NamePattern.folderLabel(PathBytes.ROOT))
+    }
 }

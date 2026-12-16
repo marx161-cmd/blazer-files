@@ -49,6 +49,7 @@ import dev.blazer.files.logic.NameDialogRules
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.OpenRules
 import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.PlannedSize
 import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceError
 import dev.blazer.files.logic.PlaceField
@@ -94,9 +95,6 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     /** Open Properties cards' checksum runs: stopped on dismiss and in [onDestroy]. */
     private val checksumRuns = HashSet<ChecksumRun>()
-
-    /** A paste is probing its destination before the submit (no second paste meanwhile). */
-    private var pastePreparing = false
 
     private var destinationMode = false
     private var destinationMove = false
@@ -893,7 +891,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     ) {
         val verb = if (move) getString(R.string.action_move) else getString(R.string.action_copy)
         val message = transferMessage(targets, dest)
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(verb)
             .setMessage(message)
             .setPositiveButton(verb) { _, _ ->
@@ -920,6 +918,66 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             }
             .setNegativeButton(R.string.action_cancel, null)
             .show()
+        // Planned size: the sources as the job would get them.  A selection
+        // the job could not use is refused here already (toast), so the
+        // dialog goes instead of offering a copy that cannot start.
+        source.jobSourcesAsync(targets) { sources ->
+            if (sources == null) dialog.dismiss() else showPlannedSize(dialog, message, sources)
+        }
+    }
+
+    /**
+     * Shows the planned size of a copy/move under [base] in [dialog] while it
+     * is open (round 4): the core counts [sources] on its own thread, bounded
+     * (50,000 entries / 2 s, then "more than"), and the count stops when the
+     * dialog goes away.  Polled on main; the core does no I/O on this thread.
+     */
+    private fun showPlannedSize(dialog: AlertDialog, base: String, sources: List<ByteArray>) {
+        if (isFinishing || !dialog.isShowing || sources.isEmpty()) return
+        val id = NativeBridge.nativePrescanStart(Core.ctx, sources.toTypedArray(), 0, 0)
+        if (id <= 0) return
+        dialog.setMessage(base + "\n" + getString(R.string.planned_counting))
+        var stopped = false
+        fun stop() {
+            if (stopped) return
+            stopped = true
+            NativeBridge.nativePrescanFree(id)
+        }
+        dialog.setOnDismissListener { stop() }
+        val poll = object : Runnable {
+            override fun run() {
+                if (stopped) return
+                val p = PlannedSize.decode(NativeBridge.nativePrescanPoll(id))
+                if (p == null) {
+                    stop()
+                    return
+                }
+                val line = plannedSizeText(p)
+                if (dialog.isShowing && line != null) dialog.setMessage(base + "\n" + line)
+                if (p.running) main.postDelayed(this, 150) else stop()
+            }
+        }
+        main.postDelayed(poll, 60)
+    }
+
+    /** The confirm dialog's size line, or null when the count failed. */
+    private fun plannedSizeText(p: PlannedSize): String? {
+        val items = p.files + p.dirs
+        val text = when {
+            p.running -> getString(R.string.planned_counting_so_far, items, Format.size(p.bytes))
+            p.state != PlannedSize.DONE -> return null
+            p.complete -> {
+                val files = resources.getQuantityString(R.plurals.planned_files, p.files.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), p.files)
+                if (p.dirs == 0L) {
+                    getString(R.string.planned_total_files, files, Format.size(p.bytes))
+                } else {
+                    val dirs = resources.getQuantityString(R.plurals.planned_folders, p.dirs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), p.dirs)
+                    getString(R.string.planned_total, files, dirs, Format.size(p.bytes))
+                }
+            }
+            else -> getString(R.string.planned_more_than, items, Format.size(p.bytes))
+        }
+        return if (p.unreadable > 0) text + " " + getString(R.string.planned_unreadable, p.unreadable) else text
     }
 
     /**
@@ -932,7 +990,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     ): String {
         val folders = targets.map { it.parent.display }.distinct()
         return buildString {
-            append(getString(R.string.picker_many, targets.size)).append('\n')
+            append(resources.getQuantityString(R.plurals.transfer_items_selected, targets.size, targets.size)).append('\n')
             if (folders.size == 1) {
                 val rootSource = targets.any { it.kind == 2 }
                 append("from ").append(if (rootSource) "root:" + folders[0] else folders[0])
@@ -950,57 +1008,17 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         move: Boolean,
     ) {
         source.jobSourcesAsync(targets) { sources ->
-            if (sources == null) return@jobSourcesAsync
+            if (sources == null || isFinishing) return@jobSourcesAsync
             val isDir = targets.map { it.isDir }
-            probePreexisting(dest, sources, isDir) { preexisting ->
-                if (isFinishing) return@probePreexisting
-                val job = Transfers.copy(this, sources, dest.toBridge(), dest.path, move)
-                if (job <= 0) {
-                    toast(Core.lastError())
-                    return@probePreexisting
-                }
-                Transfers.noteArchive(job, sources.firstOrNull { isArchiveLocation(it) })
-                Transfers.noteRetry(job, RetryRules.Spec(move, sources, isDir, dest.toBridge(), dest.path, null, preexisting))
-                source.clearSelection()
-                showProgress()
+            val job = Transfers.copy(this, sources, dest.toBridge(), dest.path, move)
+            if (job <= 0) {
+                toast(Core.lastError())
+                return@jobSourcesAsync
             }
-        }
-    }
-
-    /**
-     * Per source of a copy/move into [dest]: did [dest] already hold the
-     * source's name before the job?  ([RetryRules.Spec.preexisting]: only a
-     * folder that was new there may be retried, since only then does the
-     * retry merge into a folder the first run created.)  Folders only, probed
-     * on the destination's own pool right before the submit; anything but a
-     * clean NotFound counts as "held".  Without folders [then] runs at once.
-     */
-    private fun probePreexisting(
-        dest: PaneLocation,
-        sources: List<ByteArray>,
-        isDir: List<Boolean>,
-        then: (List<Boolean>) -> Unit,
-    ) {
-        if (isDir.none { it }) {
-            then(List(sources.size) { false })
-            return
-        }
-        val probes = sources.indices.map { i ->
-            if (!isDir[i]) return@map null
-            val name = RetryRules.pathOf(sources[i])?.nameBytes ?: return@map null
-            runCatching { dest.child(name).toBridge() }.getOrNull()
-        }
-        val app = applicationContext
-        Core.at(dest.kind) {
-            if (dest.kind == Core.KIND_ROOT) RootSupport.configure(app)
-            if (dest.kind == Core.KIND_NET) NetSession.configure()
-            val out = sources.indices.map { i ->
-                if (!isDir[i]) return@map false
-                val loc = probes[i] ?: return@map true
-                val found = NativeBridge.nativeProperties(Core.ctx, loc, false) != null
-                found || Core.lastErrorCode() != ERR_NOT_FOUND
-            }
-            Core.main { then(out) }
+            Transfers.noteArchive(job, sources.firstOrNull { isArchiveLocation(it) })
+            Transfers.noteRetry(job, RetryRules.Spec(move, sources, isDir, dest.toBridge(), dest.path, null))
+            source.clearSelection()
+            showProgress()
         }
     }
 
@@ -1011,7 +1029,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      */
     private fun onPasteRequested(dest: PaneFragment) {
         if (isPicker()) return
-        if (FileClipboard.hasPendingPaste() || pastePreparing) {
+        if (FileClipboard.hasPendingPaste()) {
             toast(getString(R.string.clipboard_paste_busy)); return
         }
         val snap = FileClipboard.snapshot()
@@ -1031,28 +1049,20 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             toast(getString(R.string.clipboard_nested)); return
         }
         val submit: () -> Unit = submit@{
-            if (pastePreparing) return@submit
+            if (isFinishing || FileClipboard.hasPendingPaste()) return@submit
             val isDir = snap.entries.map { it.isDir }
-            pastePreparing = true
-            probePreexisting(place, snap.sources, isDir) { preexisting ->
-                pastePreparing = false
-                if (isFinishing) return@probePreexisting
-                val job = Transfers.copy(this, snap.sources, place.toBridge(), place.path, snap.move)
-                if (job <= 0) {
-                    toast(Core.lastError())
-                } else {
-                    Transfers.noteArchive(job, snap.sources.firstOrNull { isArchiveLocation(it) })
-                    Transfers.noteRetry(
-                        job,
-                        RetryRules.Spec(
-                            snap.move, snap.sources, isDir, place.toBridge(), place.path,
-                            snap.generation, preexisting,
-                        ),
-                    )
-                    FileClipboard.markPasteSubmitted(job, snap.generation)
-                    updatePasteVisibility()
-                    showProgress()
-                }
+            val job = Transfers.copy(this, snap.sources, place.toBridge(), place.path, snap.move)
+            if (job <= 0) {
+                toast(Core.lastError())
+            } else {
+                Transfers.noteArchive(job, snap.sources.firstOrNull { isArchiveLocation(it) })
+                Transfers.noteRetry(
+                    job,
+                    RetryRules.Spec(snap.move, snap.sources, isDir, place.toBridge(), place.path, snap.generation),
+                )
+                FileClipboard.markPasteSubmitted(job, snap.generation)
+                updatePasteVisibility()
+                showProgress()
             }
         }
         // Same shape as confirmTransfer: a system destination asks first.
@@ -1064,14 +1074,16 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 submit()
             }
         }
-        AlertDialog.Builder(this)
+        val message = transferMessage(snap.entries, place)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(verb)
-            .setMessage(transferMessage(snap.entries, place))
+            .setMessage(message)
             .setPositiveButton(verb) { _, _ ->
                 if (snap.move) confirmDestructive(R.string.action_move, snap.entries, R.string.action_move) { go() } else go()
             }
             .setNegativeButton(R.string.action_cancel, null)
             .show()
+        showPlannedSize(dialog, message, snap.sources)
     }
 
     /** Paste is offered only when there is something to paste, and never in a picker. */
@@ -2498,11 +2510,12 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     /**
      * A copy/move that failed or skipped failed items: list what did not
-     * complete and offer "Retry these" for what a retry redoes exactly — the
-     * same destination, only those items ([RetryRules.plan]).  Unfinished items
-     * it cannot redo exactly are listed as "not retried … by hand".  Conflicts
-     * are answered per job in this engine (there is no submit-time policy), so
-     * the retry asks again where needed.  True when a dialog was shown.
+     * complete and offer "Retry these" — one job that redoes exactly those
+     * items, each to the destination the first run used, with the first
+     * run's "apply to all" answers ([RetryRules.plan] on the core's per-item
+     * outcomes).  Only what cannot be known (a child list cut at the core's
+     * cap, a forgotten job) is listed "not retried … by hand".  True when a
+     * dialog was shown.
      */
     private fun offerRetry(job: Transfers.Job): Boolean {
         val spec = job.retry ?: return false
@@ -2514,16 +2527,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         } else {
             job.errorText ?: getString(R.string.transfer_failed)
         }
-        val plan = when (val outcome = RetryRules.plan(spec, job.changes, job.changesStatus, finished, job.errors)) {
+        val plan = when (val outcome = RetryRules.plan(spec, job.outcomes)) {
             is RetryRules.Outcome.CannotTell -> {
-                val reason = if (outcome.reason == RetryRules.LIST_TRUNCATED) {
-                    R.string.retry_cannot_tell
-                } else {
-                    R.string.retry_unknown_job
-                }
                 AlertDialog.Builder(this)
                     .setTitle(job.title())
-                    .setMessage(head + "\n\n" + getString(reason))
+                    .setMessage(head + "\n\n" + getString(R.string.retry_unknown_job))
                     .setPositiveButton(android.R.string.ok, null)
                     .show()
                 return true
@@ -2531,30 +2539,35 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             is RetryRules.Outcome.Plan -> outcome
         }
         if (plan.isEmpty) return false
-        fun label(i: Int): String {
-            val name = RetryRules.pathOf(spec.sources[i])?.name ?: "?"
-            return if (spec.isDir[i]) "$name/" else name
-        }
         val byHand = if (spec.move) R.string.retry_by_hand_move else R.string.retry_by_hand_copy
+        fun StringBuilder.bullets(labels: List<String>, text: (String) -> String) {
+            for (l in labels.take(RETRY_LIST_MAX)) append("• ").append(text(l)).append('\n')
+            if (labels.size > RETRY_LIST_MAX) append("… +").append(labels.size - RETRY_LIST_MAX).append('\n')
+        }
         val message = buildString {
             append(head).append("\n\n")
             if (plan.retry.isNotEmpty()) {
                 append(resources.getQuantityString(R.plurals.retry_not_completed, plan.retry.size, plan.retry.size)).append('\n')
-                for (i in plan.retry.take(RETRY_LIST_MAX)) append("• ").append(label(i)).append('\n')
-                if (plan.retry.size > RETRY_LIST_MAX) append("… +").append(plan.retry.size - RETRY_LIST_MAX).append('\n')
-                append(getString(R.string.retry_to, spec.targetPath.display))
+                bullets(plan.retry.map { it.label }) { it }
+                append(getString(R.string.retry_to, spec.targetPath.display)).append("\n\n")
             }
             if (plan.byHand.isNotEmpty()) {
-                if (plan.retry.isNotEmpty()) append("\n\n")
-                for (i in plan.byHand.take(RETRY_LIST_MAX)) append("• ").append(getString(byHand, label(i))).append('\n')
-                if (plan.byHand.size > RETRY_LIST_MAX) append("… +").append(plan.byHand.size - RETRY_LIST_MAX).append('\n')
+                bullets(plan.byHand) { getString(byHand, it) }
+                append('\n')
+            }
+            if (plan.gone.isNotEmpty()) {
+                bullets(plan.gone) { getString(R.string.retry_gone, it) }
+                append('\n')
+            }
+            if (plan.yourSkips > 0) {
+                append(resources.getQuantityString(R.plurals.retry_your_skips, plan.yourSkips, plan.yourSkips))
             }
         }.trimEnd()
         val dialog = AlertDialog.Builder(this)
             .setTitle(job.title())
             .setMessage(message)
         if (plan.retry.isNotEmpty()) {
-            dialog.setPositiveButton(R.string.retry_these) { _, _ -> retryUnfinished(spec, plan.retry) }
+            dialog.setPositiveButton(R.string.retry_these) { _, _ -> retryUnfinished(spec, plan) }
                 .setNegativeButton(R.string.action_cancel, null)
         } else {
             dialog.setPositiveButton(android.R.string.ok, null)
@@ -2563,23 +2576,25 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         return true
     }
 
-    /** Resubmits only [indices] of [spec]: same destination, same copy/move. */
-    private fun retryUnfinished(spec: RetryRules.Spec, indices: List<Int>) {
-        val sources = indices.map { spec.sources[it] }
-        val job = Transfers.copy(this, sources, spec.target, spec.targetPath, spec.move)
+    /**
+     * Submits [plan]'s items as one copy/move into [spec]'s destination: each
+     * item to its recorded destination, started with the first run's policy.
+     */
+    private fun retryUnfinished(spec: RetryRules.Spec, plan: RetryRules.Outcome.Plan) {
+        val items = plan.retry
+        val sources = items.map { it.source }
+        val job = Transfers.copyExact(
+            this, sources, items.map { it.target }, items.map { it.replace }, plan.policy,
+            spec.target, spec.targetPath, spec.move,
+        )
         if (job <= 0) {
             toast(Core.lastError())
             return
         }
         Transfers.noteArchive(job, sources.firstOrNull { isArchiveLocation(it) })
-        // A retried folder was new in the destination (else it is not
-        // retried): its own name there is the first run's, so it stays "new".
         Transfers.noteRetry(
             job,
-            RetryRules.Spec(
-                spec.move, sources, indices.map { spec.isDir[it] }, spec.target, spec.targetPath,
-                spec.clipGeneration, indices.map { spec.preexisting[it] },
-            ),
+            RetryRules.Spec(spec.move, sources, items.map { it.isDir }, spec.target, spec.targetPath, spec.clipGeneration),
         )
         // A retried cut that completes must clear the cut like the paste would have.
         val gen = spec.clipGeneration
@@ -2766,8 +2781,5 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         private const val TAG_B = "paneB"
         private const val REQ_NOTIFICATIONS = 41
         private const val RETRY_LIST_MAX = 12
-
-        /** `FsErrorKind::NotFound` (fs-types `error.rs`). */
-        private const val ERR_NOT_FOUND = 1
     }
 }

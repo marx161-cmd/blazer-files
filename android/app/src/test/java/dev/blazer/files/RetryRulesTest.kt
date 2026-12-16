@@ -1,39 +1,70 @@
 package dev.blazer.files
 
 import dev.blazer.files.logic.PathBytes
+import dev.blazer.files.logic.PlannedSize
 import dev.blazer.files.logic.RetryRules
+import dev.blazer.files.logic.RetryRules.Item
 import dev.blazer.files.logic.RetryRules.Outcome
-import dev.blazer.files.wire.ChangedPaths
+import dev.blazer.files.logic.RetryRules.Report
 import dev.blazer.files.wire.JobSnapshot
-import dev.blazer.files.wire.PathChange
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
-/** "Retry these": what a retry redoes exactly, from a copy/move's changed paths (round 3 + fix round). */
+/** "Retry these" from the core's per-item outcomes (round 4): exact, no name guessing. */
 class RetryRulesTest {
 
     private fun loc(p: String) = PathBytes.localLocationOf(PathBytes.of(p))
-    private fun created(p: String) = PathChange(ChangedPaths.CREATED, p, null)
-    private fun removed(p: String) = PathChange(ChangedPaths.REMOVED, p, null)
+    private fun b(p: String) = p.toByteArray()
 
-    /** A source: path, isDir, and whether the destination held its name before the run. */
-    private data class Src(val path: String, val dir: Boolean = false, val held: Boolean = false, val location: ByteArray? = null)
-
-    private fun spec(move: Boolean, vararg src: Src, target: String = "/dst") = RetryRules.Spec(
+    private fun spec(move: Boolean, vararg src: Pair<String, Boolean>, target: String = "/dst") = RetryRules.Spec(
         move,
-        src.map { it.location ?: loc(it.path) },
-        src.map { it.dir },
+        src.map { loc(it.first) },
+        src.map { it.second },
         loc(target),
         PathBytes.of(target),
-        null,
-        src.map { it.held },
     )
 
-    private fun plan(s: RetryRules.Spec, changes: List<PathChange>, finished: Boolean, errors: Long) =
-        RetryRules.plan(s, changes, RetryRules.LIST_COMPLETE, finished, errors) as Outcome.Plan
+    private fun item(
+        top: Int,
+        src: String,
+        dst: String?,
+        outcome: Int,
+        dir: Boolean? = false,
+        topLevel: Boolean = true,
+        res: Int = RetryRules.RES_NEW,
+        why: Int = 0,
+        complete: Boolean = outcome == RetryRules.DONE,
+        walked: Boolean = false,
+        srcState: Int = 0,
+        dstState: Int = 0,
+        unfinished: Long = 0,
+    ): Item {
+        var bits = 0
+        if (topLevel) bits = bits or RetryRules.ITEM_TOP_LEVEL
+        if (dir != null) {
+            bits = bits or RetryRules.ITEM_KIND_KNOWN
+            if (dir) bits = bits or RetryRules.ITEM_IS_DIR
+        }
+        if (complete) bits = bits or RetryRules.ITEM_COMPLETE
+        if (dst != null) bits = bits or RetryRules.ITEM_HAS_DST
+        if (walked) bits = bits or RetryRules.ITEM_CHILDREN_WALKED
+        return Item(top, outcome, why, res, bits, srcState, dstState, 0, unfinished, b(src), dst?.let { b(it) }, "")
+    }
+
+    private fun report(items: List<Item>, desc: List<Item> = emptyList(), policy: Int = 0, truncated: Boolean = false) =
+        Report(
+            RetryRules.REPORT_RECORDED or RetryRules.REPORT_FINISHED or (if (truncated) RetryRules.REPORT_TRUNCATED else 0),
+            policy, items, desc,
+        )
+
+    private fun plan(s: RetryRules.Spec, r: Report?) = RetryRules.plan(s, r) as Outcome.Plan
 
     @Test fun offered_after_a_failure_or_skipped_errors_only() {
         assertTrue(RetryRules.worthOffering(JobSnapshot.STATE_FAILED, 0))
@@ -42,222 +73,216 @@ class RetryRulesTest {
         assertFalse(RetryRules.worthOffering(JobSnapshot.STATE_CANCELLED, 3))
     }
 
-    // ---- files --------------------------------------------------------------
-
-    @Test fun move_files_are_exact_by_the_removed_sources() {
-        val s = spec(true, Src("/src/a.txt"), Src("/src/c.txt"))
-        val p = plan(s, listOf(removed("/src/a.txt"), created("/dst/a.txt")), false, 1)
-        assertEquals(listOf(1), p.retry)
-        assertEquals(emptyList<Int>(), p.byHand)
+    @Test fun a_failed_child_of_a_keep_both_folder_goes_into_that_folder() {
+        val s = spec(false, "/src/dir" to true)
+        val r = report(
+            listOf(item(0, "/src/dir", "/dst/dir (1)", RetryRules.DONE, dir = true, res = RetryRules.RES_RENAMED, complete = false, walked = true, unfinished = 1)),
+            listOf(item(0, "/src/dir/sub/b.txt", "/dst/dir (1)/sub/b.txt", RetryRules.FAILED, topLevel = false, srcState = 2, dstState = 1)),
+            policy = 16,
+        )
+        val p = plan(s, r)
+        assertEquals(1, p.retry.size)
+        val it = p.retry[0]
+        assertArrayEquals(loc("/src/dir/sub/b.txt"), it.source)
+        assertArrayEquals(b("/dst/dir (1)/sub/b.txt"), it.target)
+        assertFalse(it.replace)
+        assertEquals("dir/sub/b.txt", it.label)
+        assertEquals(16, p.policy)
+        assertTrue(p.byHand.isEmpty())
     }
 
-    @Test fun move_files_of_the_same_name_from_two_folders_stay_exact() {
-        // Removed records carry the full source path: no name ambiguity in a move.
-        val s = spec(true, Src("/A/IMG_1.jpg"), Src("/B/IMG_1.jpg"))
-        val p = plan(s, listOf(removed("/B/IMG_1.jpg"), created("/dst/IMG_1.jpg")), true, 1)
-        assertEquals(listOf(0), p.retry)
+    @Test fun a_merged_folder_retries_only_its_failed_children_never_the_whole_folder() {
+        val s = spec(false, "/src/dir" to true)
+        val r = report(
+            listOf(item(0, "/src/dir", "/dst/dir", RetryRules.DONE, dir = true, res = RetryRules.RES_EXISTING, complete = false, walked = true, unfinished = 2)),
+            listOf(
+                item(0, "/src/dir/a", "/dst/dir/a", RetryRules.FAILED, topLevel = false, res = RetryRules.RES_EXISTING, srcState = 2, dstState = 2),
+                item(0, "/src/dir/b", "/dst/dir/b", RetryRules.SKIPPED, topLevel = false, why = RetryRules.WHY_CONFLICT, res = RetryRules.RES_PLANNED),
+            ),
+        )
+        val p = plan(s, r)
+        assertEquals(listOf("dir/a"), p.retry.map { it.label })
+        assertTrue("the user answered Replace for a", p.retry[0].replace)
+        assertEquals(1, p.yourSkips)
     }
 
-    @Test fun move_onto_its_own_folder_is_never_unfinished() {
-        val s = spec(true, Src("/dst/a.txt"))
-        assertTrue(plan(s, emptyList(), true, 0).isEmpty)
+    @Test fun same_name_sources_from_two_folders_are_each_exact() {
+        val s = spec(false, "/A/x.jpg" to false, "/B/x.jpg" to false)
+        val r = report(
+            listOf(
+                item(0, "/A/x.jpg", "/dst/x.jpg", RetryRules.DONE),
+                item(1, "/B/x.jpg", "/dst/x (1).jpg", RetryRules.FAILED, res = RetryRules.RES_RENAMED, srcState = 2, dstState = 1),
+            ),
+        )
+        val p = plan(s, r)
+        assertEquals(1, p.retry.size)
+        assertArrayEquals(loc("/B/x.jpg"), p.retry[0].source)
+        assertArrayEquals(b("/dst/x (1).jpg"), p.retry[0].target)
+        assertFalse(p.retry[0].replace)
     }
 
-    @Test fun a_root_move_to_the_device_at_the_same_path_is_not_a_no_op() {
-        // Root (uid 0) /dst/a.txt -> device /dst: a different backend, same path.
-        val s = spec(true, Src("/dst/a.txt", location = PathBytes.rootLocationOf(PathBytes.of("/dst/a.txt"))))
-        assertEquals(listOf(0), plan(s, emptyList(), false, 1).retry)
-        // A network place with another spec at the same path: also different.
-        val net = spec(true, Src("/dst/a.txt", location = PathBytes.netLocationOf("sftp://u@h:22", PathBytes.of("/dst/a.txt"))))
-        assertEquals(listOf(0), plan(net, emptyList(), false, 1).retry)
+    @Test fun not_started_items_go_as_originally_asked() {
+        val s = spec(true, "/s/a" to false, "/s/d" to true)
+        val r = report(
+            listOf(
+                item(0, "/s/a", "/dst/a", RetryRules.CANCELLED, res = RetryRules.RES_PLANNED, srcState = 2, dstState = 1),
+                item(1, "/s/d", "/dst/d", RetryRules.NOT_STARTED, dir = null, res = RetryRules.RES_PLANNED),
+            ),
+        )
+        val p = plan(s, r)
+        assertEquals(2, p.retry.size)
+        assertEquals(0, p.retry[0].target.size)
+        assertEquals(0, p.retry[1].target.size)
+        assertTrue(p.retry[1].isDir)
+        assertFalse(p.retry.any { it.replace })
     }
 
-    @Test fun same_backend_compares_tag_and_place() {
-        val a = PathBytes.netLocationOf("sftp://u@h:22", PathBytes.of("/x"))
-        val b = PathBytes.netLocationOf("sftp://u@h:22", PathBytes.of("/y"))
-        val c = PathBytes.netLocationOf("sftp://u@other:22", PathBytes.of("/x"))
-        assertTrue(RetryRules.sameBackend(a, b))
+    @Test fun a_move_of_an_incomplete_folder_moves_the_rest_into_its_recorded_destination() {
+        val s = spec(true, "/s/dir" to true)
+        val r = report(
+            listOf(item(0, "/s/dir", "/dst/dir (1)", RetryRules.DONE, dir = true, res = RetryRules.RES_RENAMED, complete = false, walked = true, unfinished = 1)),
+            listOf(item(0, "/s/dir/stuck", "/dst/dir (1)/stuck", RetryRules.FAILED, topLevel = false, srcState = 2, dstState = 1)),
+        )
+        val p = plan(s, r)
+        assertEquals(1, p.retry.size)
+        assertArrayEquals(loc("/s/dir"), p.retry[0].source)
+        assertArrayEquals(b("/dst/dir (1)"), p.retry[0].target)
+        assertTrue("merge into the folder the first run made", p.retry[0].replace)
+    }
+
+    @Test fun a_move_that_failed_between_copy_and_delete_replaces_its_own_copy() {
+        val s = spec(true, "/s/m.txt" to false)
+        val r = report(listOf(item(0, "/s/m.txt", "/dst/m.txt", RetryRules.FAILED, res = RetryRules.RES_EXISTING, srcState = 2, dstState = 2)))
+        val p = plan(s, r)
+        assertTrue(p.retry.single().replace)
+        // Source gone: nothing to move, listed, not retried.
+        val gone = plan(s, report(listOf(item(0, "/s/m.txt", "/dst/m.txt", RetryRules.FAILED, srcState = 1, dstState = 1))))
+        assertTrue(gone.retry.isEmpty())
+        assertEquals(listOf("m.txt"), gone.gone)
+    }
+
+    @Test fun a_folder_whose_children_were_never_read_is_copied_again_into_its_own_destination() {
+        val s = spec(false, "/s/top" to true)
+        val r = report(
+            listOf(item(0, "/s/top", "/dst/top", RetryRules.DONE, dir = true, complete = false, walked = true, unfinished = 1)),
+            listOf(item(0, "/s/top/shut", "/dst/top/shut", RetryRules.FAILED, dir = true, topLevel = false, srcState = 2, dstState = 2)),
+        )
+        val p = plan(s, r)
+        assertEquals("top/shut/", p.retry.single().label)
+        assertTrue("merge into the folder the first run created", p.retry.single().replace)
+        assertTrue(p.retry.single().isDir)
+    }
+
+    @Test fun a_child_list_cut_at_the_cap_lists_that_folder_by_hand_only() {
+        val s = spec(false, "/s/big" to true, "/s/f" to false)
+        val r = report(
+            listOf(
+                item(0, "/s/big", "/dst/big", RetryRules.DONE, dir = true, complete = false, walked = true, unfinished = 12_000),
+                item(1, "/s/f", "/dst/f", RetryRules.FAILED, srcState = 2, dstState = 1),
+            ),
+            List(3) { item(0, "/s/big/c$it", "/dst/big/c$it", RetryRules.FAILED, topLevel = false) },
+            truncated = true,
+        )
+        val p = plan(s, r)
+        assertEquals(listOf("big/"), p.byHand)
+        assertEquals(listOf("f"), p.retry.map { it.label })
+    }
+
+    @Test fun skips_and_items_already_there_are_not_retried() {
+        val s = spec(false, "/s/a" to false, "/s/b" to false, "/s/c" to true)
+        val r = report(
+            listOf(
+                item(0, "/s/a", "/dst/a", RetryRules.SKIPPED, why = RetryRules.WHY_CONFLICT, res = RetryRules.RES_PLANNED),
+                item(1, "/s/b", "/dst/b", RetryRules.SKIPPED, why = RetryRules.WHY_ALREADY_THERE, complete = true),
+                item(2, "/s/c", "/dst/c", RetryRules.SKIPPED, dir = true, why = RetryRules.WHY_USER, res = RetryRules.RES_PLANNED),
+            ),
+        )
+        val p = plan(s, r)
+        assertTrue(p.isEmpty)
+        assertEquals(2, p.yourSkips)
+    }
+
+    @Test fun a_forgotten_job_or_a_mismatched_report_cannot_tell() {
+        val s = spec(false, "/s/a" to false)
+        assertEquals(Outcome.CannotTell(RetryRules.LIST_UNKNOWN), RetryRules.plan(s, null))
+        assertEquals(Outcome.CannotTell(RetryRules.LIST_UNKNOWN), RetryRules.plan(s, report(emptyList())))
+        assertEquals(Outcome.CannotTell(RetryRules.LIST_UNKNOWN), RetryRules.plan(s, Report(0, 0, emptyList(), emptyList())))
+    }
+
+    @Test fun the_wire_record_decodes_and_garbage_does_not() {
+        val out = ByteArrayOutputStream()
+        fun u32(v: Int) = out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array())
+        fun u64(v: Long) = out.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array())
+        fun blob(x: ByteArray) { u32(x.size); out.write(x) }
+        u32(RetryRules.MAGIC)
+        out.write(RetryRules.REPORT_RECORDED or RetryRules.REPORT_FINISHED)
+        u32(5)
+        u32(1)
+        u32(1)
+        // top
+        u32(0); out.write(byteArrayOf(0, 0, 3, (RetryRules.ITEM_TOP_LEVEL or RetryRules.ITEM_KIND_KNOWN or RetryRules.ITEM_IS_DIR or RetryRules.ITEM_HAS_DST or RetryRules.ITEM_CHILDREN_WALKED).toByte(), 0, 0))
+        u32(0); u64(1); blob(b("/s/d")); blob(b("/t/d (1)")); blob(ByteArray(0))
+        // child
+        u32(0); out.write(byteArrayOf(1, 0, 1, (RetryRules.ITEM_HAS_DST).toByte(), 2, 1))
+        u32(13); u64(0); blob(b("/s/d/x")); blob(b("/t/d (1)/x")); blob(b("denied"))
+        val bytes = out.toByteArray()
+        val r = RetryRules.decode(bytes)!!
+        assertTrue(r.recorded && r.finished && !r.truncated)
+        assertEquals(5, r.policy)
+        assertEquals(1, r.items.size)
+        assertEquals(true, r.items[0].isDir)
+        assertTrue(r.items[0].childrenWalked)
+        assertEquals(1L, r.items[0].unfinished)
+        assertEquals("/t/d (1)", String(r.items[0].dst!!))
+        val c = r.descendants.single()
+        assertNull(c.isDir)
+        assertEquals(RetryRules.FAILED, c.outcome)
+        assertEquals(13, c.errorCode)
+        assertEquals("denied", c.message)
+        assertEquals(2, c.srcState)
+        assertNull(RetryRules.decode(bytes.copyOf(bytes.size - 1)))
+        assertNull(RetryRules.decode(bytes + byteArrayOf(0)))
+        assertNull(RetryRules.decode(null))
+        assertNull(RetryRules.decode(byteArrayOf(1, 2, 3, 4, 5)))
+    }
+
+    @Test fun with_path_keeps_the_place_and_refuses_what_it_cannot_address() {
+        assertArrayEquals(loc("/a/b"), RetryRules.withPath(loc("/x"), b("/a/b")))
+        val net = PathBytes.netLocationOf("sftp://u@h:22", PathBytes.of("/home/x"))
+        assertArrayEquals(PathBytes.netLocationOf("sftp://u@h:22", PathBytes.of("/home/y/z")), RetryRules.withPath(net, b("/home/y/z")))
+        val arc = PathBytes.archiveLocationOf(loc("/a.zip"), PathBytes.of("/in"))
+        assertArrayEquals(PathBytes.archiveLocationOf(loc("/a.zip"), PathBytes.of("/in/q")), RetryRules.withPath(arc, b("/in/q")))
+        assertNull(RetryRules.withPath(byteArrayOf(9, 1), b("/a")))
+        assertNull(RetryRules.withPath(loc("/x"), b("rel")))
+    }
+
+    @Test fun same_backend_and_path_of() {
+        val a = PathBytes.netLocationOf("sftp://u@h:22", PathBytes.of("/a"))
+        val c = PathBytes.netLocationOf("sftp://u@other:22", PathBytes.of("/a"))
+        assertTrue(RetryRules.sameBackend(a, PathBytes.netLocationOf("sftp://u@h:22", PathBytes.of("/b"))))
         assertFalse(RetryRules.sameBackend(a, c))
-        assertTrue(RetryRules.sameBackend(loc("/a"), loc("/b")))
         assertFalse(RetryRules.sameBackend(loc("/a"), PathBytes.rootLocationOf(PathBytes.of("/a"))))
-        assertFalse(RetryRules.sameBackend(ByteArray(0), loc("/a")))
-    }
-
-    @Test fun copy_files_match_by_name_and_keep_both_names() {
-        val s = spec(false, Src("/src/a.txt"), Src("/src/b.jpg"), Src("/src/c"), Src("/src/d.txt"))
-        val p = plan(s, listOf(created("/dst/a.txt"), created("/dst/b (1).jpg"), created("/dst/c (12)")), true, 1)
-        assertEquals(listOf(3), p.retry)
-        assertEquals(emptyList<Int>(), p.byHand)
-    }
-
-    @Test fun copy_records_elsewhere_do_not_count() {
-        val s = spec(false, Src("/src/a.txt"))
-        val p = plan(s, listOf(created("/dst/sub/a.txt"), created("/other/a.txt"), created("/dstx/a.txt")), true, 1)
-        assertEquals(listOf(0), p.retry)
-    }
-
-    @Test fun copy_into_the_root_folder_matches_its_direct_children() {
-        val s = spec(false, Src("/src/a.txt"), Src("/src/b.txt"), target = "/")
-        val p = plan(s, listOf(created("/a.txt"), created("/sub/b.txt")), true, 1)
-        assertEquals(listOf(1), p.retry)
-    }
-
-    @Test fun copies_of_the_same_name_from_two_folders_cannot_tell() {
-        // Search hits A/IMG_1.jpg and B/IMG_1.jpg -> D; A fails, B arrives:
-        // the one record cannot be pinned on either, so neither is retried.
-        val s = spec(false, Src("/A/IMG_1.jpg"), Src("/B/IMG_1.jpg"), Src("/C/other.jpg"))
-        val p = plan(s, listOf(created("/dst/IMG_1.jpg")), true, 1)
-        assertEquals(listOf(2), p.retry)
-        assertEquals(listOf(0, 1), p.byHand)
-    }
-
-    @Test fun a_name_and_its_keep_both_form_cannot_tell() {
-        // `a (1).jpg` could be the second source or a Keep-both copy of the first.
-        val s = spec(false, Src("/x/a.jpg"), Src("/y/a (1).jpg"))
-        val p = plan(s, listOf(created("/dst/a (1).jpg")), true, 1)
-        assertEquals(emptyList<Int>(), p.retry)
-        assertEquals(listOf(0, 1), p.byHand)
-    }
-
-    @Test fun confusable_groups() {
-        val c = RetryRules.confusableSources(listOf("a.jpg", "a (1).jpg", "a (2).jpg", "b.jpg", "c (1).jpg", "c (2).jpg", null))
-        assertEquals(listOf(true, true, true, false, false, false, false), c.toList())
-        assertEquals(listOf(true, true), RetryRules.confusableSources(listOf("dir", "dir")).toList())
-    }
-
-    // ---- folders ------------------------------------------------------------
-
-    @Test fun reviewers_scenario_a_keep_both_folder_is_not_retried() {
-        // dst already held `dir`; the run copied into `dir (1)` and one child failed.
-        // Re-submitting `dir` would ask DirOntoDir against the user's own `dir`.
-        val s = spec(false, Src("/src/dir", dir = true, held = true), Src("/src/f.txt"))
-        val p = plan(s, listOf(created("/dst/dir (1)"), created("/dst/dir (1)/x")), true, 1)
-        assertEquals(listOf(1), p.retry)
-        assertEquals(listOf(0), p.byHand)
-    }
-
-    @Test fun a_keep_both_folder_is_not_retried_even_if_the_probe_said_new() {
-        val s = spec(false, Src("/src/dir", dir = true, held = false))
-        val p = plan(s, listOf(created("/dst/dir (1)")), false, 0)
-        assertEquals(listOf(0), p.byHand)
-    }
-
-    @Test fun a_folder_merged_into_a_preexisting_one_is_not_retried() {
-        // Same name, but the destination held it before: Merge / Replace answer.
-        val s = spec(false, Src("/src/dir", dir = true, held = true))
-        val p = plan(s, listOf(created("/dst/dir"), created("/dst/dir/a")), true, 1)
-        assertEquals(emptyList<Int>(), p.retry)
-        assertEquals(listOf(0), p.byHand)
-        // ... nor when it did not arrive at all (a skipped DirOntoDir).
-        assertEquals(listOf(0), plan(s, emptyList(), true, 1).byHand)
-    }
-
-    @Test fun a_new_folder_is_retried_into_the_folder_the_run_created() {
-        val s = spec(false, Src("/src/dir", dir = true, held = false))
-        // Arrived under its own name, a child failed: the retry merges into it.
-        assertEquals(listOf(0), plan(s, listOf(created("/dst/dir"), created("/dst/dir/x")), true, 1).retry)
-        // A failed run before the folder was made: the retry creates it.
-        assertEquals(listOf(0), plan(s, emptyList(), false, 0).retry)
-    }
-
-    @Test fun copy_folders_are_proven_only_by_a_clean_complete_run() {
-        val s = spec(false, Src("/src/dir", dir = true), Src("/src/f.txt"))
-        val changes = listOf(created("/dst/dir"), created("/dst/dir/x"))
-        // a clean run proves it, whatever the probe said (only f.txt is missing)
-        val p = plan(s, changes, true, 0)
-        assertEquals(listOf(1), p.retry)
-        assertEquals(emptyList<Int>(), p.byHand)
-    }
-
-    @Test fun move_folders_follow_the_same_rules() {
-        val s = spec(
-            true,
-            Src("/src/done", dir = true),
-            Src("/src/new", dir = true, held = false),
-            Src("/src/held", dir = true, held = true),
-            Src("/src/renamed", dir = true, held = false),
-        )
-        val changes = listOf(
-            removed("/src/done"), created("/dst/done"),
-            created("/dst/new"), removed("/src/new/x"),
-            created("/dst/held"),
-            created("/dst/renamed (1)"),
-        )
-        val p = plan(s, changes, false, 1)
-        assertEquals(listOf(1), p.retry)
-        assertEquals(listOf(2, 3), p.byHand)
-    }
-
-    @Test fun same_named_folders_cannot_tell() {
-        val s = spec(false, Src("/A/dir", dir = true), Src("/B/dir", dir = true))
-        val p = plan(s, listOf(created("/dst/dir")), false, 1)
-        assertEquals(listOf(0, 1), p.byHand)
-    }
-
-    @Test fun an_unprobed_spec_never_retries_a_folder() {
-        // Default preexisting = all true ("not known").
-        val s = RetryRules.Spec(false, listOf(loc("/src/dir")), listOf(true), loc("/dst"), PathBytes.of("/dst"))
-        assertEquals(listOf(0), plan(s, emptyList(), false, 0).byHand)
-    }
-
-    // ---- the list itself ----------------------------------------------------
-
-    @Test fun a_truncated_or_unknown_change_list_cannot_tell() {
-        val s = spec(true, Src("/src/a"))
-        assertEquals(Outcome.CannotTell(RetryRules.LIST_TRUNCATED), RetryRules.plan(s, emptyList(), RetryRules.LIST_TRUNCATED, false, 1))
-        assertEquals(Outcome.CannotTell(RetryRules.LIST_UNKNOWN), RetryRules.plan(s, emptyList(), RetryRules.LIST_UNKNOWN, false, 1))
-        assertEquals(Outcome.CannotTell(RetryRules.LIST_UNKNOWN), RetryRules.plan(s, emptyList(), -7, false, 1))
-    }
-
-    @Test fun ten_thousand_changes_are_linear() {
-        val n = 10_000
-        val s = spec(false, *Array(n) { Src("/src/f$it.txt") })
-        val changes = (0 until n step 2).map { created("/dst/f$it.txt") } + (0 until n).map { created("/dst/sub/f$it") }
-        plan(s, changes, true, 1) // warm-up
-        val t0 = System.nanoTime()
-        val p = plan(s, changes, true, 1)
-        val ms = (System.nanoTime() - t0) / 1_000_000
-        assertEquals(n / 2, p.retry.size)
-        assertTrue("took $ms ms", ms < 200)
-    }
-
-    // ---- names and locations ------------------------------------------------
-
-    @Test fun keep_both_names_follow_the_core_format() {
-        assertTrue(RetryRules.keptBothName("photo.jpg", "photo (1).jpg"))
-        assertTrue(RetryRules.keptBothName("dir", "dir (3)"))
-        assertTrue(RetryRules.keptBothName(".bashrc", ".bashrc (1)"))
-        assertFalse(RetryRules.keptBothName("photo.jpg", "photo.jpg"))
-        assertFalse(RetryRules.keptBothName("photo.jpg", "photograph.jpg"))
-        assertFalse(RetryRules.keptBothName("photo.jpg", "photo (1).png"))
-    }
-
-    @Test fun keep_both_base_inverts_the_name() {
-        assertEquals("photo.jpg", RetryRules.keptBothBase("photo (1).jpg"))
-        assertEquals("dir", RetryRules.keptBothBase("dir (12)"))
-        assertEquals(".bashrc", RetryRules.keptBothBase(".bashrc (1)"))
-        assertEquals("a.b.c", RetryRules.keptBothBase("a.b (2).c"))
-        assertNull(RetryRules.keptBothBase("photo.jpg"))
-        assertNull(RetryRules.keptBothBase("photo (x).jpg"))
-        assertNull(RetryRules.keptBothBase(" (1)"))
-    }
-
-    @Test fun paths_of_every_location_tag() {
         assertEquals("/a/b", RetryRules.pathOf(loc("/a/b"))!!.display)
-        assertEquals("/r", RetryRules.pathOf(PathBytes.rootLocationOf(PathBytes.of("/r")))!!.display)
         assertEquals("/home/x", RetryRules.pathOf(PathBytes.netLocationOf("sftp://u@h:22", PathBytes.of("/home/x")))!!.display)
-        assertEquals("/in/z", RetryRules.pathOf(PathBytes.archiveLocationOf(loc("/a.zip"), PathBytes.of("/in/z")))!!.display)
         assertNull(RetryRules.pathOf(ByteArray(0)))
         assertNull(RetryRules.pathOf(byteArrayOf(3, 9)))
-        assertNull(RetryRules.pathOf(byteArrayOf(9, '/'.code.toByte())))
     }
 
-    @Test fun a_spec_needs_one_isdir_and_one_preexisting_per_source() {
+    @Test fun a_spec_needs_one_isdir_per_source() {
         assertTrue(runCatching { RetryRules.Spec(false, listOf(loc("/a")), emptyList(), loc("/d"), PathBytes.of("/d")) }.isFailure)
-        assertTrue(
-            runCatching {
-                RetryRules.Spec(false, listOf(loc("/a")), listOf(false), loc("/d"), PathBytes.of("/d"), null, emptyList())
-            }.isFailure,
-        )
+    }
+
+    @Test fun planned_size_record_decodes() {
+        val buf = ByteBuffer.allocate(PlannedSize.RECORD_LEN).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(PlannedSize.DONE.toByte()).put(1).putLong(12).putLong(3).putLong(5_000_000_000L).putLong(2)
+        val p = PlannedSize.decode(buf.array())!!
+        assertFalse(p.running)
+        assertTrue(p.complete)
+        assertEquals(12L, p.files)
+        assertEquals(3L, p.dirs)
+        assertEquals(5_000_000_000L, p.bytes)
+        assertEquals(2L, p.unreadable)
+        assertNull(PlannedSize.decode(ByteArray(10)))
+        assertNull(PlannedSize.decode(null))
     }
 }

@@ -47,15 +47,12 @@ object Transfers {
         /** The snapshot's error count (items that failed and were skipped). */
         var errors: Long = 0
 
-        /** The paths the job changed, collected once when it finished (in order). */
-        var changes: List<dev.blazer.files.wire.PathChange> = emptyList()
-
         /**
-         * [changes]' status (RetryRules.LIST_*): complete, truncated at the
-         * core's cap, or unknown (the core no longer knows the job).  Starts
-         * unknown: a list that was never collected cannot tell anything.
+         * The core's per-item outcomes of a copy/move, read once when it
+         * finished; null = not read or the core no longer knows the job
+         * (a retry then cannot tell anything).
          */
-        var changesStatus: Int = dev.blazer.files.logic.RetryRules.LIST_UNKNOWN
+        var outcomes: dev.blazer.files.logic.RetryRules.Report? = null
 
         /** What a copy/move was submitted with, for "Retry these" ([noteRetry]). */
         var retry: dev.blazer.files.logic.RetryRules.Spec? = null
@@ -175,6 +172,40 @@ object Transfers {
         null,
         targetPath,
     )
+
+    /**
+     * A retry of a copy/move: [targets] one exact destination path per source
+     * (empty = folder + name) with its [replace] flag, started with [policy]
+     * ([dev.blazer.files.logic.RetryRules]).
+     */
+    fun copyExact(
+        context: Context,
+        sources: List<ByteArray>,
+        targets: List<ByteArray>,
+        replace: List<Boolean>,
+        policy: Int,
+        target: ByteArray,
+        targetPath: PathBytes,
+        move: Boolean,
+    ): Long {
+        val kind = if (move) JobSnapshot.JOB_MOVE else JobSnapshot.JOB_COPY
+        val id = NativeBridge.nativeJobSubmitEx(
+            Core.ctx,
+            kind,
+            target,
+            sources.toTypedArray(),
+            targets.toTypedArray(),
+            replace.toBooleanArray(),
+            policy,
+            null,
+        )
+        if (id <= 0) {
+            Log.w(TAG, "retry submit failed: ${Core.lastError()}")
+            return id
+        }
+        adopt(context, id, kind, targetPath)
+        return id
+    }
 
     fun delete(context: Context, sources: List<ByteArray>, first: PathBytes): Long =
         submit(context, JobSnapshot.JOB_DELETE, sources.first(), sources, null, first)
@@ -387,7 +418,7 @@ object Transfers {
         val snapshots: List<Pair<JobSnapshot, String>>,
         val questions: Map<Long, QuestionRecord>,
         val finals: Map<Long, Pair<String?, Long>>,
-        val changes: Map<Long, Pair<List<dev.blazer.files.wire.PathChange>, Int>> = emptyMap(),
+        val outcomes: Map<Long, dev.blazer.files.logic.RetryRules.Report?> = emptyMap(),
     )
 
     private fun pollBlocking(): PollResult {
@@ -395,7 +426,7 @@ object Transfers {
         val snapshots = JobSnapshot.decodeAllWithNames(bytes)
         val pending = LinkedHashMap<Long, QuestionRecord>()
         val finals = LinkedHashMap<Long, Pair<String?, Long>>()
-        val changeLists = LinkedHashMap<Long, Pair<List<dev.blazer.files.wire.PathChange>, Int>>()
+        val outcomes = LinkedHashMap<Long, dev.blazer.files.logic.RetryRules.Report?>()
         for ((snap, _) in snapshots) {
             if (snap.jobId <= 0) continue
             if (snap.hasQuestion && snap.questionId != 0) {
@@ -413,16 +444,16 @@ object Transfers {
                     val res = NativeBridge.nativeJobResults(Core.ctx, snap.jobId)
                     val list = if (res != null && res.isNotEmpty()) ChangedPaths.decode(res) else emptyList()
                     finals[snap.jobId] = err to list.size.toLong()
-                    // Kept for "Retry these" (copy/move only; the list is read once).
+                    // Kept for "Retry these" (copy/move only; read once).
                     if (snap.kind == JobSnapshot.JOB_COPY || snap.kind == JobSnapshot.JOB_MOVE) {
-                        // 0 complete, 1 truncated, -1 unknown job / closed context.
-                        val status = NativeBridge.nativeJobResultsTruncated(Core.ctx, snap.jobId)
-                        changeLists[snap.jobId] = list to status.coerceIn(-1, 1)
+                        outcomes[snap.jobId] = dev.blazer.files.logic.RetryRules.decode(
+                            NativeBridge.nativeJobOutcomes(Core.ctx, snap.jobId),
+                        )
                     }
                 }
             }
         }
-        return PollResult(snapshots, pending, finals, changeLists)
+        return PollResult(snapshots, pending, finals, outcomes)
     }
 
     private fun apply(result: PollResult) {
@@ -458,10 +489,7 @@ object Transfers {
             result.finals[job.id]?.let { (err, changedCount) ->
                 job.errorText = err
                 job.finalCollected = true
-                result.changes[job.id]?.let { (list, status) ->
-                    job.changes = list
-                    job.changesStatus = status
-                }
+                if (job.id in result.outcomes) job.outcomes = result.outcomes[job.id]
                 if (changedCount > 0) Log.i(TAG, "job ${job.id} changed $changedCount paths")
             }
         }

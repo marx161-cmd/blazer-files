@@ -53,14 +53,21 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
 - [x] Favourites (with reorder). M (2026-12-16: root row at the top,
       Move up/down/Remove, removed places greyed; read-only in the picker)
 - [ ] Grid view for media in the pane. M
-- [ ] Row extras: folder counts, permissions column. M
+- [x] Row extras: folder counts. (2026-12-16 round 4: "12 items" on folder rows, ⋮ -> Display
+      toggle, default on; phone storage + root daemon only, off the main thread, visible rows only)
+- [ ] Row extras: permissions column. S
 - [x] Properties: hash, EXIF, tap-to-copy. M (2026-12-16: BLAKE3 / SHA-256
       via `rust-jni/src/hashing.rs` with progress + cancel; EXIF basics for
       local images, GPS behind a tap; tap a value copies it)
 - [ ] Properties: tabbed card layout (still one scrolling card). S
 - [ ] Edit permissions / owner (new in twig; core has `Backend::set_attrs`). M
-- [ ] Sort per folder, folder order. S-M
-- [ ] Duplicate, batch / regex rename. M
+- [x] Sort per folder. (2026-12-16 round 4: Sort dialog "Remember for <folder>" / "Clear",
+      `logic/FolderSorts.kt`, 200 folders max)
+- [ ] Folder order (folders first / mixed) as a setting. S
+- [x] Duplicate, batch / regex rename. (2026-12-16 round 4: row menu Duplicate = copy into the
+      same folder, engine names `x (1).ext`; Rename with 2+ ticked = batch dialog, `logic/BatchRename.kt`)
+- [ ] Batch rename: a chain or swap (a->b while b->c) is refused, not ordered; renaming runs one
+      job per item (no single core job, no undo). S
 - [ ] Settings page (date format, hidden files default, bar positions). M
 - [ ] "Save here" target for shares coming from other apps. M
 - [ ] Root-row and strip-item visibility / order dialogs. M
@@ -148,8 +155,10 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 ## 4. Known defects
 
-- [ ] Recent list: `/sdcard` is labelled "0" (last path segment); the other pane's start folder is
-      listed first at app start. S
+- [x] Recent list: `/sdcard` labelled "0", Device root / Immich both "/" (2026-12-16 round 4:
+      root-row label rule); hidden pane re-recorded at the top / listed first at start (round 4:
+      only user navigation in a visible pane records); Recent -> Device root did nothing
+      (round 4: `PathBytes.startsWith("/")` was false for `/` itself).
 - [ ] Row menu / toolbar "Pane" in dual mode did not go back to one pane on a tap at the hidden
       display (not re-checked; may be a missed tap). S
 
@@ -231,6 +240,13 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       (PASS 12-16 20:45: Add to favourites + open scrolls to the real folder, case-only rename on
       /sdcard, Properties SHA-256 == `sha256sum`, range tick + review list untick, Recent list,
       "Select in <folder>" title, Show in other pane on a folder, Immich row expands alone.)
+- [ ] Round 4 (2026-12-16, branch `round4-browser`), not run on the phone: Recent -> Device root /
+      Root (uid 0) / Immich `/` / Termux home / place top opens and scrolls to that root row; labels
+      ("Internal storage" for /sdcard, second line "Root (uid 0) · /"); Recent does not re-add the
+      hidden pane after refresh / job end / restart; Root (uid 0)'s own `/` now lists through the
+      daemon (was kind 0); Duplicate on a file + a folder (local, root, SFTP, SMB); sort per folder
+      (remember, clear, survives restart); folder counts while fast-scrolling a big folder;
+      batch rename (counter, RegEx, red collision, Stop, partial-failure report).
 - [ ] Round 2 (2026-12-16), not run on the phone: Advanced fields other than folder exclude (patterns,
       RegEx switch refusal, size, max age, hidden, several sources, mirror); Duplicate / Undo delete;
       Import (incl. refused rules); min-age wake-up on arrival; journal prune; two-source Delete rule with

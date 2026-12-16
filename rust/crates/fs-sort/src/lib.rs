@@ -22,7 +22,9 @@ use fs_jobs::{
 use fs_types::{BPath, FsError, Location, RootSpec};
 use serde::{Deserialize, Serialize};
 
+mod overlap;
 mod treewatch;
+pub use overlap::{overlaps, Overlap};
 pub use treewatch::{WatchStatus, WATCH_LIMIT};
 
 pub type RuleId = u64;

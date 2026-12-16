@@ -258,4 +258,11 @@ object NativeBridge {
 
     /** The running arrival watchers: JSON `[{id, folders, partial, ready}]` (partial = folder limit hit). */
     external fun nativeSortWatchStatus(): ByteArray?
+
+    /**
+     * Overlap warnings for [rule] next to [others] (a JSON array of rules):
+     * JSON `[{rule_id, rule_name, kind, certain, why}]`; kind `same_files`,
+     * `feeds` or `fed_by`.  No listing.
+     */
+    external fun nativeSortOverlaps(rule: ByteArray, others: ByteArray): ByteArray?
 }

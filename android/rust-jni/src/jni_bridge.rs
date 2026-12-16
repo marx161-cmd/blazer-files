@@ -1177,3 +1177,18 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortWatchStatus(
 ) -> jbyteArray {
     jguard(std::ptr::null_mut(), || to_jbytes(&env, blazer_sort_watch_status()))
 }
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortOverlaps(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    rule: jbyteArray,
+    others: jbyteArray,
+) -> jbyteArray {
+    jguard(std::ptr::null_mut(), || {
+        let (Some(rule), Some(others)) = (read_byte_array(&env, rule), read_byte_array(&env, others)) else {
+            return glue_error(std::ptr::null_mut(), "could not read the rules");
+        };
+        to_jbytes(&env, blazer_sort_overlaps(rule.as_ptr(), rule.len(), others.as_ptr(), others.len()))
+    })
+}

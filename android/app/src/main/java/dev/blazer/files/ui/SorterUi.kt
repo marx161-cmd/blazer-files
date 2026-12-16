@@ -623,27 +623,38 @@ class SorterUi(
                     name.error = local.joinToString("\n")
                     return@setOnClickListener
                 }
-                // Rust is the validator: ask it before saving.
+                fun commit() {
+                    // a new rule takes its id inside the serialized store (an
+                    // import running meanwhile may have used the one shown)
+                    if (existing == null) SorterStore.add(ctx, rule, uniqueName = false) else SorterStore.save(ctx, rule)
+                    SorterService.sync(ctx)
+                    if (rule.isDelete && !rule.enabled && existing?.isDelete != true) {
+                        toast(ctx.getString(R.string.sorter_delete_starts_off))
+                    }
+                    dialog.dismiss()
+                    showRules()
+                }
+                // Rust is the validator: ask it before saving; then warn (never
+                // block) about other rules that may take the same files.
                 Core.background {
-                    val answer = runCatching {
-                        NativeBridge.nativeSortPlan(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), trashBytes())
-                    }.getOrNull()
+                    val json = rule.toJson().toByteArray(Charsets.UTF_8)
+                    val answer = runCatching { NativeBridge.nativeSortPlan(Core.ctx, json, trashBytes()) }.getOrNull()
                     val errors = answer?.let { MiniJson.arr(MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8)))["errors"]) }
+                    val warnings = if (errors.isNullOrEmpty() && answer != null) overlapsOf(rule) else emptyList()
                     Core.main {
                         if (answer == null) {
                             name.error = Core.lastError()
                         } else if (!errors.isNullOrEmpty()) {
                             name.error = errors.joinToString("\n") { MiniJson.str(it) }
+                        } else if (warnings.isNotEmpty()) {
+                            AlertDialog.Builder(activity)
+                                .setTitle(R.string.sorter_overlap_title)
+                                .setMessage(warnings.joinToString("\n\n"))
+                                .setPositiveButton(R.string.sorter_save_anyway) { _, _ -> commit() }
+                                .setNegativeButton(R.string.sorter_back_to_editor, null)
+                                .show()
                         } else {
-                            // a new rule takes its id inside the serialized store (an
-                            // import running meanwhile may have used the one shown)
-                            if (existing == null) SorterStore.add(ctx, rule, uniqueName = false) else SorterStore.save(ctx, rule)
-                            SorterService.sync(ctx)
-                            if (rule.isDelete && !rule.enabled && existing?.isDelete != true) {
-                                toast(ctx.getString(R.string.sorter_delete_starts_off))
-                            }
-                            dialog.dismiss()
-                            showRules()
+                            commit()
                         }
                     }
                 }
@@ -653,6 +664,33 @@ class SorterUi(
     }
 
     private fun cleanPath(p: String) = p.trim().trimEnd('/').ifEmpty { "/" }
+
+    /**
+     * Background thread: the overlap warnings for saving [rule] next to the
+     * other ENABLED rules (Rust decides, `fs_sort::overlaps`), one text each:
+     * which rule and why.  Empty on any error (a warning never blocks).
+     */
+    private fun overlapsOf(rule: SortRuleSpec): List<String> {
+        val others = SorterStore.rules(ctx).filter { it.enabled && it.id != rule.id }
+        if (others.isEmpty()) return emptyList()
+        val all = "[" + others.joinToString(",") { it.toJson() } + "]"
+        val bytes = runCatching {
+            NativeBridge.nativeSortOverlaps(rule.toJson().toByteArray(Charsets.UTF_8), all.toByteArray(Charsets.UTF_8))
+        }.getOrNull() ?: return emptyList()
+        return runCatching { MiniJson.arr(MiniJson.parse(String(bytes, Charsets.UTF_8))) }.getOrDefault(emptyList())
+            .map { MiniJson.obj(it) }
+            .map { w ->
+                val head = ctx.getString(
+                    when (MiniJson.str(w["kind"])) {
+                        "feeds" -> R.string.sorter_overlap_feeds
+                        "fed_by" -> R.string.sorter_overlap_fed_by
+                        else -> if (w["certain"] == true) R.string.sorter_overlap_same else R.string.sorter_overlap_may
+                    },
+                    MiniJson.str(w["rule_name"]),
+                )
+                head + "\n" + MiniJson.str(w["why"])
+            }
+    }
 
     // ------------------------------------------------------------------
     // preview / run

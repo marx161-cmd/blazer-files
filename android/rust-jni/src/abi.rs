@@ -1834,6 +1834,20 @@ pub extern "C" fn blazer_sort_run_preview(
     })
 }
 
+/// Overlap warnings for a rule against other rules (JSON array): JSON
+/// `[{rule_id, rule_name, kind, certain, why}]`.  No listing, no I/O beyond
+/// resolving the folders' spellings.
+#[no_mangle]
+pub extern "C" fn blazer_sort_overlaps(rule: *const u8, rule_len: usize, others: *const u8, others_len: usize) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        json_blob(
+            crate::sorter::parse_rule(bytes_in(rule, rule_len))
+                .and_then(|r| crate::sorter::overlaps_json(&r, bytes_in(others, others_len))),
+        )
+    })
+}
+
 /// The running arrival watchers: JSON `[{id, folders, partial, ready}]`.
 #[no_mangle]
 pub extern "C" fn blazer_sort_watch_status() -> *mut Blob {

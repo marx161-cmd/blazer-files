@@ -241,6 +241,16 @@ fn plan_value(rule: &SortRule, p: &fs_sort::Plan, cap: usize) -> Value {
     })
 }
 
+/// Overlap warnings for saving `rule` next to `others` (a JSON array of
+/// rules; the disabled ones and `rule`'s own id are ignored):
+/// `[{rule_id, rule_name, kind, certain, why}]`, see `fs_sort::overlaps`.
+pub fn overlaps_json(rule: &SortRule, others: &[u8]) -> Result<Value, FsError> {
+    let others: Vec<SortRule> = serde_json::from_slice(others)
+        .map_err(|e| FsError::with_message(FsErrorKind::InvalidName, format!("rules: {e}")))?;
+    serde_json::to_value(fs_sort::overlaps(rule, &others))
+        .map_err(|e| FsError::with_message(FsErrorKind::Internal, e.to_string()))
+}
+
 /// Validation only (no listing): `{"errors":[…]}`.
 pub fn validate_json(rule: &SortRule) -> Value {
     json!({ "errors": validate(rule) })

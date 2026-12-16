@@ -485,3 +485,103 @@ fn a_growing_file_waits_and_the_batch_has_a_maximum_wait() {
     drop(w);
     assert_eq!(journal_runs(&f.journal).unwrap().len(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// Item 4: overlap warnings.
+
+fn typed(id: u64, src: &str, dest: &str, exts: &[&str]) -> SortRule {
+    let mut r = move_rule(id, src, dest, ConflictPolicy::RenameSuffix);
+    if !exts.is_empty() {
+        r.matcher.extensions = ExtSet::Set(exts.iter().map(|e| e.to_string()).collect());
+    }
+    r
+}
+
+#[test]
+fn overlap_same_folder_same_types_is_certain() {
+    let a = typed(1, "/sdcard/Download", "/sdcard/Pictures", &["jpg"]);
+    let b = typed(2, "/storage/emulated/0/Download", "/sdcard/Other", &["jpg", "png"]);
+    let w = overlaps(&a, &[b]);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!((w[0].kind.as_str(), w[0].certain, w[0].rule_id), ("same_files", true, 2));
+}
+
+#[test]
+fn overlap_exact_no_cases() {
+    let a = typed(1, "/sdcard/Download", "/sdcard/Pictures", &["jpg"]);
+    // different extensions
+    assert!(overlaps(&a, &[typed(2, "/sdcard/Download", "/sdcard/Docs", &["pdf"])]).is_empty());
+    // type vs extension of another type
+    let mut docs = typed(3, "/sdcard/Download", "/sdcard/Docs", &[]);
+    docs.matcher.kinds.insert(Kind::Document);
+    assert!(overlaps(&a, &[docs]).is_empty());
+    // disjoint sizes
+    let mut small = typed(4, "/sdcard/Download", "/sdcard/S", &["jpg"]);
+    small.matcher.max_size = Some(1000);
+    let mut big = a.clone();
+    big.matcher.min_size = Some(2000);
+    assert!(overlaps(&big, &[small]).is_empty());
+    // a subfolder of a NON-recursive source is a different folder
+    assert!(overlaps(&a, &[typed(5, "/sdcard/Download/Telegram", "/sdcard/T", &["jpg"])]).is_empty());
+    // disabled rules do not count
+    let mut off = typed(6, "/sdcard/Download", "/sdcard/X", &["jpg"]);
+    off.enabled = false;
+    assert!(overlaps(&a, &[off]).is_empty());
+    // name globs whose literal ends cannot meet
+    let mut img = typed(7, "/sdcard/Download", "/sdcard/I", &[]);
+    img.matcher.name = Some(NamePattern::Globs(vec!["IMG_*".into()]));
+    let mut scr = typed(8, "/sdcard/Download", "/sdcard/Sc", &[]);
+    scr.matcher.name = Some(NamePattern::Globs(vec!["Screenshot_*".into()]));
+    assert!(overlaps(&img, &[scr]).is_empty());
+    // a glob fixing an extension the other refuses
+    let mut pdfname = typed(9, "/sdcard/Download", "/sdcard/P", &[]);
+    pdfname.matcher.name = Some(NamePattern::Globs(vec!["*.pdf".into()]));
+    assert!(overlaps(&a, &[pdfname]).is_empty());
+}
+
+#[test]
+fn overlap_may_cases() {
+    let a = typed(1, "/sdcard/Download", "/sdcard/Pictures", &["jpg"]);
+    // recursive source above: shares the folder
+    let mut deep = typed(2, "/sdcard", "/sdcard/All", &[]);
+    deep.sources[0].recursive = true;
+    let w = overlaps(&a, &[deep]);
+    assert_eq!(w.len(), 1);
+    assert!(!w[0].certain, "different trees: may, not will");
+    // regex name: unknown -> may
+    let mut re = typed(3, "/sdcard/Download", "/sdcard/R", &[]);
+    re.matcher.name = Some(NamePattern::Regexes(vec!["^IMG".into()]));
+    let w = overlaps(&a, &[re]);
+    assert_eq!((w.len(), w[0].certain), (1, false));
+    // globs that can meet
+    let mut g1 = typed(4, "/sdcard/Download", "/sdcard/G", &[]);
+    g1.matcher.name = Some(NamePattern::Globs(vec!["IMG_*".into()]));
+    let mut g2 = typed(5, "/sdcard/Download", "/sdcard/H", &[]);
+    g2.matcher.name = Some(NamePattern::Globs(vec!["*.jpg".into()]));
+    assert_eq!(overlaps(&g1, &[g2]).len(), 1);
+}
+
+#[test]
+fn overlap_ping_pong() {
+    let mut a = typed(1, "/sdcard/Download", "/sdcard/Pictures", &["jpg"]);
+    let mut b = typed(2, "/sdcard/Pictures", "/sdcard/Download", &["jpg"]);
+    b.triggers.on_arrival = Some(ArrivalCfg { quiet_ms: 2000, settle_checks: 2 });
+    let w = overlaps(&a, &[b.clone()]);
+    assert!(w.iter().any(|x| x.kind == "feeds"), "{w:?}");
+    assert!(!w.iter().any(|x| x.kind == "fed_by"), "a does not run by itself");
+    a.triggers.on_arrival = Some(ArrivalCfg { quiet_ms: 2000, settle_checks: 2 });
+    let w = overlaps(&a, &[b.clone()]);
+    assert!(w.iter().any(|x| x.kind == "feeds") && w.iter().any(|x| x.kind == "fed_by"), "{w:?}");
+    // the other rule takes only pdfs: no ping-pong for jpgs
+    b.matcher.extensions = ExtSet::Set(["pdf".to_string()].into_iter().collect());
+    assert!(overlaps(&a, &[b.clone()]).is_empty());
+    // a destination with a layout puts files BELOW it: a recursive source there
+    let mut c = typed(3, "/sdcard/Sorted", "/sdcard/X", &[]);
+    c.sources[0].recursive = true;
+    c.triggers.on_arrival = Some(ArrivalCfg { quiet_ms: 2000, settle_checks: 2 });
+    let mut d = typed(4, "/sdcard/In", "/sdcard/Sorted", &["jpg"]);
+    if let Action::Move { dest } = &mut d.action {
+        dest.template = "{year}".into();
+    }
+    assert!(overlaps(&d, &[c]).iter().any(|x| x.kind == "feeds"));
+}

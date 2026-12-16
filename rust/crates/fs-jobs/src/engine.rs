@@ -600,6 +600,7 @@ impl Runner {
             is_dir,
             outcome,
             complete,
+            children_walked: false,
             resolution,
             src_state: Presence::Unknown,
             dst_state: Presence::Unknown,
@@ -686,6 +687,7 @@ impl Runner {
             }
             if f.depth == 0 {
                 let mut rec = self.item(&f.sp, Some(&f.dp), Some(true), outcome.clone(), f.resolution);
+                rec.children_walked = true;
                 rec.src_state = presence(src, &f.sp);
                 rec.dst_state = Presence::Present;
                 self.note(0, rec);
@@ -899,7 +901,8 @@ impl Runner {
         src: &dyn Backend,
         dst: &dyn Backend,
     ) -> ItemRecord {
-        let rec = self.item(&f.sp, Some(&f.dp), Some(f.is_dir), outcome, f.resolution);
+        let mut rec = self.item(&f.sp, Some(&f.dp), Some(f.is_dir), outcome, f.resolution);
+        rec.children_walked = f.is_dir && (f.walked || f.renamed);
         if matches!(rec.outcome, ItemOutcome::Failed { .. } | ItemOutcome::Cancelled) {
             self.with_presence(rec, src, dst)
         } else {
@@ -1149,6 +1152,7 @@ impl Runner {
                         Ok(()) => {
                             stack[idx].children = names;
                             stack[idx].next = 0;
+                            stack[idx].walked = true;
                             stack[idx].state = X_CHILDREN;
                         }
                         Err(e) => {
@@ -2534,6 +2538,8 @@ struct XFrame {
     resolution: Resolution,
     /// The item's record was already written.
     recorded: bool,
+    /// The children were listed and walked.
+    walked: bool,
     /// The folder failed after it was created (its children unread, or the
     /// emptied source not removed): recorded post-order.
     fail: Option<ItemOutcome>,
@@ -2559,6 +2565,7 @@ impl XFrame {
             retries: 0,
             resolution: Resolution::Planned,
             recorded: false,
+            walked: false,
             fail: None,
         }
     }

@@ -99,6 +99,11 @@ pub struct ItemRecord {
     pub outcome: ItemOutcome,
     /// Folders: every descendant completed.  Files: `outcome == Done`.
     pub complete: bool,
+    /// Folders: the children were walked, so every unfinished one has its
+    /// own descendant record.  False when the folder ended before its
+    /// children were read (not created, listing failed): then the whole
+    /// folder is unfinished.
+    pub children_walked: bool,
     pub resolution: Resolution,
     pub src_state: Presence,
     pub dst_state: Presence,
@@ -117,6 +122,7 @@ impl ItemRecord {
             is_dir: None,
             outcome: ItemOutcome::NotStarted,
             complete: false,
+            children_walked: false,
             resolution: Resolution::Planned,
             src_state: Presence::Unknown,
             dst_state: Presence::Unknown,

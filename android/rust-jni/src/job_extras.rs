@@ -85,6 +85,9 @@ pub const ITEM_KIND_KNOWN: u8 = 2;
 pub const ITEM_IS_DIR: u8 = 4;
 pub const ITEM_COMPLETE: u8 = 8;
 pub const ITEM_HAS_DST: u8 = 16;
+/// A folder whose children were walked: its unfinished children carry
+/// their own records (else the whole folder is unfinished).
+pub const ITEM_CHILDREN_WALKED: u8 = 32;
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -157,6 +160,9 @@ fn encode_record(out: &mut Vec<u8>, rec: &ItemRecord) {
     }
     if rec.dst.is_some() {
         bits |= ITEM_HAS_DST;
+    }
+    if rec.children_walked {
+        bits |= ITEM_CHILDREN_WALKED;
     }
     out.push(bits);
     out.push(rec.src_state as u8);

@@ -1488,6 +1488,7 @@ mod outcomes {
         assert_eq!(top.resolution, Resolution::Renamed);
         assert_eq!(top.dst, Some(bp(&dst.join("dir (1)"))));
         assert_eq!(top.unfinished_descendants, 1);
+        assert!(top.children_walked);
         assert!(!r.truncated);
         assert_eq!(r.descendants.len(), 1);
         let d = &r.descendants[0];
@@ -1697,6 +1698,7 @@ mod outcomes {
         assert!(!top.complete);
         assert_eq!(top.dst, Some(bp(&dst.join("dir"))));
         assert_eq!(top.dst_state, Presence::Present);
+        assert!(top.children_walked);
         // Every child of `dir` is unfinished: the one in progress, the rest
         // never reached (the listing order is the backend's).
         let mut srcs: Vec<BPath> = r.descendants.iter().map(|d| d.src.clone()).collect();
@@ -1924,5 +1926,42 @@ mod prescan_tests {
         token.cancel();
         let e = prescan(&registry(), &[loc(&d)], PrescanLimits::default(), &token, &mut |_| {}).unwrap_err();
         assert!(e.is_interrupted());
+    }
+}
+
+mod outcomes_listing {
+    use super::*;
+    use crate::outcome::{ItemOutcome, Presence, Resolution};
+
+    #[test]
+    fn a_folder_whose_listing_failed_is_unfinished_as_a_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        if read_uid() == 0 {
+            eprintln!("skipping: root lists a mode-000 folder");
+            return;
+        }
+        let (t, engine) = local_env();
+        let src = t.path().join("top");
+        std::fs::create_dir_all(src.join("shut")).unwrap();
+        std::fs::write(src.join("shut/x"), b"x").unwrap();
+        std::fs::set_permissions(src.join("shut"), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let dst = t.path().join("d");
+        std::fs::create_dir(&dst).unwrap();
+        let id = engine.submit(JobSpec::Copy { sources: vec![loc(&src)], target_dir: loc(&dst), preserve: Preserve::Basic });
+        answer_errors_until_done(&engine, id, None);
+        std::fs::set_permissions(src.join("shut"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = engine.item_report(id).unwrap();
+        let top = &r.items[0];
+        assert_eq!(top.outcome, ItemOutcome::Done);
+        assert!(!top.complete);
+        assert!(top.children_walked);
+        assert_eq!(r.descendants.len(), 1);
+        let d = &r.descendants[0];
+        assert_eq!(d.src, bp(&src.join("shut")));
+        assert!(matches!(d.outcome, ItemOutcome::Failed { .. }));
+        assert_eq!(d.is_dir, Some(true));
+        assert!(!d.children_walked, "its children were never read");
+        assert_eq!(d.resolution, Resolution::New);
+        assert_eq!(d.dst_state, Presence::Present, "created before the listing failed");
     }
 }

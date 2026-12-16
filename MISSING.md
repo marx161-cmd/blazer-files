@@ -78,6 +78,9 @@ customizable menus, SQLite editor, NFS.
 
 Round 2 (branch `round2-sorter`, 2026-12-16, not merged, not phone-tested):
 the editor now exposes what the core has (Advanced part, store line v3).
+Round 4 (branch `round4-sorter`, 2026-12-16, not merged, not phone-tested):
+replaced flag, subfolder watching, burst runs, overlap warning, per-run
+notification, main button, schedules (store line v4, export version 2).
 
 
 - [x] Editor exposes what the core has (patterns, size, max age, hidden,
@@ -90,17 +93,26 @@ the editor now exposes what the core has (Advanced part, store line v3).
 - [x] Duplicate rule, undo a rule delete. S — 2026-12-16
 - [ ] Rule groups. S-M
 - [x] Import / export of rules. S-M — 2026-12-16
-- [ ] Schedules (daily / weekly / every N hours). M — needed next to on-arrival?
+- [x] Schedules (daily / weekly / every N hours). M — 2026-12-16 round 4:
+      inexact allow-while-idle RTC_WAKEUP alarm -> SorterService tick (the
+      6 h Handler is uptime-based, so not used for times); missed slots run
+      once; re-armed at boot by the service start
 - [ ] Sidecar files travel with their media (xmp, aae, srt; FilePipe 3.14
       preview). M
-- [ ] Overlap warning between rules. S
-- [ ] Per-run notification that opens History; home-screen shortcut for a
-      rule. S each
+- [x] Overlap warning between rules. S — 2026-12-16 round 4
+      (`fs-sort/src/overlap.rs`; warn on save, never block)
+- [x] Per-run notification that opens History. S — 2026-12-16 round 4
+      (on-arrival, catch-up and scheduled runs; one per rule)
+- [ ] Home-screen shortcut for a rule. S
 - [x] Journal pruning (history grows without limit). S — 2026-12-16 (90 days)
 - [ ] Photo orientation filter. M — worth it?
-- [ ] Primary action setting (Preview or Run). trivial
-- [ ] Arrival watcher sees subfolders (`fs-sort/src/lib.rs:2154`). M
-- [ ] One history run per burst of arrivals, not per file. S
+- [x] Primary action setting (Preview or Run). trivial — 2026-12-16 round 4
+      (a Delete rule's main button always previews)
+- [x] Arrival watcher sees subfolders. M — 2026-12-16 round 4
+      (`fs-sort/src/treewatch.rs`, limit 4000 folders, then "partial" + the
+      6 h catch-up)
+- [x] One history run per burst of arrivals, not per file. S — 2026-12-16
+      round 4 (3 s quiet / 30 s max wait from quiet_ms 2000)
 - [x] An on-arrival rule with a minimum age never fires on arrival (waits for
       the 6 h catch-up; from the code, not phone-tested). S — 2026-12-16: the
       watcher runs a young file when it comes of age
@@ -111,14 +123,25 @@ the editor now exposes what the core has (Advanced part, store line v3).
 
 Known limits after the round-2 review fixes (2026-12-16, open):
 
-- [ ] The journal's `replaced` flag reflects the PREVIEW: a run of a preview
-      marks an item `replaced` when the preview planned a replace, even if the
-      destination changed (or vanished) between preview and run (`execute`'s
-      `planned_replace`, `fs-sort/src/lib.rs`). Undo reports from it. S
-- [ ] An app downgrade to a build before store line v3 drops every v3 rule
-      (`SortRuleSpec.decode` of the old build refuses 24 fields; the next
-      save then writes the list without them). Export first, or keep
-      decoding forward-compatible. S
+- [x] The journal's `replaced` flag reflects the PREVIEW. S — 2026-12-16
+      round 4: the journal records what the run did; a replaced file is kept
+      in `<volume>/.blazer-trash/<run id>/` and Undo puts it back; a name
+      the preview showed free is never replaced (skipped)
+- [ ] An app downgrade drops rules: a build before store line v3 drops every
+      v3/v4 rule, a round-2/3 build (v3 only) drops every v4 rule (= every
+      rule once a round-4 build saved the list), because old decoders refuse
+      longer lines and the next save writes the list without them. Export
+      first (a round-4 export of rules without schedule / main-button
+      setting is version 1, which old builds import). v4 decoding is
+      forward-compatible from round 4 on (extra fields ignored). S
+- [ ] Keep-aside race (round 4): between moving a file that stands at the
+      destination into the trash and the engine's replacing move there is a
+      microsecond window; a file created at that name in it would be
+      replaced. Closing it needs a no-replace move in fs-jobs. S
+- [ ] Round 4, from the code only (no phone): inotify on /sdcard (FUSE)
+      including new subfolders, the per-run notification + its History
+      link, alarms in Doze (inexact: may come late), the rule-list main
+      button, the schedule editor. S
 - [ ] RegEx switch exactness has two residuals: (1) a name holding a literal
       `*`: `fs_sort::glob_match` lets a pattern `*` facing a name `*` match it
       as a plain character (`*x` does not match `*ax`), the RegEx does not —

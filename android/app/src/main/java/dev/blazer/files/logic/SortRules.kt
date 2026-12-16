@@ -235,13 +235,55 @@ data class SortRuleSpec(
 
         /**
          * A rule from `fs_sort::SortRule` JSON (an import), or null with the
-         * reason when the editor cannot hold it.  The id and on/off come from
-         * the caller.  A box that mixes wildcards and RegEx lines gets its
-         * wildcards rewritten as the RegEx matching the same names.
+         * reason when the editor cannot hold it EXACTLY: an import never
+         * changes what a rule matches.  Refused: sources that differ in
+         * "subfolders" or have a depth other than 32, numbers that are not
+         * whole numbers in range, both types and extensions, folder lines the
+         * Exclude box would read as file lines (a RegEx ending in `\`), file
+         * lines it would read as folders, blank or multi-line patterns,
+         * wildcards that cannot be rewritten as RegEx exactly, an unknown
+         * conflict policy, arrival timings or flags the editor does not show.
+         * The id and on/off come from the caller.  A box that mixes wildcards
+         * and RegEx lines gets its wildcards rewritten as the RegEx matching
+         * exactly the same names ([SortPatterns.convert]).
          */
-        fun fromCore(json: Map<String, Any?>): Pair<SortRuleSpec?, String?> {
+        fun fromCore(json: Map<String, Any?>): Pair<SortRuleSpec?, String?> = try {
+            fromCoreStrict(json) to null
+        } catch (e: Refused) {
+            null to e.message
+        }
+
+        private class Refused(why: String) : Exception(why)
+
+        private fun refuse(why: String): Nothing = throw Refused(why)
+
+        /** A whole number in 0..[max] (JSON integer, not `1.0`), null when absent. */
+        private fun strictCount(v: Any?, what: String, max: Long): Long? = when (v) {
+            null -> null
+            is Long -> v.takeIf { it in 0..max } ?: refuse("$what is out of range ($v)")
+            else -> refuse("$what is not a whole number ($v)")
+        }
+
+        private fun strictBool(v: Any?, what: String, absent: Boolean): Boolean = when (v) {
+            null -> absent
+            is Boolean -> v
+            else -> refuse("$what is not true/false")
+        }
+
+        private fun strictStr(v: Any?, what: String): String = v as? String ?: refuse("$what is not text")
+
+        private fun fromCoreStrict(json: Map<String, Any?>): SortRuleSpec {
             val sources = MiniJson.arr(json["sources"]).map { MiniJson.obj(it) }
-            val first = sources.firstOrNull() ?: return null to "no source folder"
+            val first = sources.firstOrNull() ?: refuse("no source folder")
+            val recursive = strictBool(first["recursive"], "subfolders", false)
+            val paths = sources.map { src ->
+                if (strictBool(src["recursive"], "subfolders", false) != recursive) {
+                    refuse("its source folders differ in \"include subfolders\"")
+                }
+                val depth = strictCount(src["max_depth"], "folder depth", 255)
+                if (depth != null && depth != 32L) refuse("a folder depth of $depth (the editor uses 32)")
+                strictStr(src["path"], "a source folder")
+            }
             val action = json["action"]
             val (act, destObj) = when {
                 action == "Delete" -> Act.DELETE to emptyMap<String, Any?>()
@@ -249,74 +291,103 @@ data class SortRuleSpec(
                     Act.MOVE to MiniJson.obj(MiniJson.obj(MiniJson.obj(action)["Move"])["dest"])
                 MiniJson.obj(action).containsKey("Copy") ->
                     Act.COPY to MiniJson.obj(MiniJson.obj(MiniJson.obj(action)["Copy"])["dest"])
-                else -> return null to "unknown action"
+                else -> refuse("unknown action")
             }
             val m = MiniJson.obj(json["matcher"])
             val ext = m["extensions"]
             val extensions = when {
                 ext == null || ext == "Any" -> emptyList()
-                MiniJson.obj(ext).containsKey("Set") -> MiniJson.arr(MiniJson.obj(ext)["Set"]).map { MiniJson.str(it) }
-                else -> return null to "files without an extension cannot be edited here"
+                MiniJson.obj(ext).containsKey("Set") -> MiniJson.arr(MiniJson.obj(ext)["Set"]).map { strictStr(it, "an extension") }
+                else -> refuse("files without an extension cannot be edited here")
             }
-            val kinds = MiniJson.arr(m["kinds"]).map { MiniJson.str(it) }
-            if (kinds.any { it !in KINDS }) return null to "unknown type"
-            val (names, nameRe) = patternsOf(listOfNotNull(m["name"]), folders = false)
-                ?: return null to "unreadable name pattern"
-            val (fileEx, fileRe) = patternsOf(MiniJson.arr(m["exclude"]), folders = false)
-                ?: return null to "unreadable exclude pattern"
-            val (dirEx, dirRe) = patternsOf(MiniJson.arr(m["exclude_dirs"]), folders = true)
-                ?: return null to "unreadable folder pattern"
+            val kinds = MiniJson.arr(m["kinds"]).map { strictStr(it, "a type") }
+            if (kinds.any { it !in KINDS }) refuse("unknown type")
+            // the editor keeps extensions only while no type is ticked
+            if (kinds.isNotEmpty() && extensions.isNotEmpty()) refuse("both types and extensions")
+            val (names, nameRe) = patternsOf(listOfNotNull(m["name"]), folders = false, "name pattern")
+            val (fileEx, fileRe) = patternsOf(MiniJson.arr(m["exclude"]), folders = false, "exclude pattern")
+            val (dirEx, dirRe) = patternsOf(MiniJson.arr(m["exclude_dirs"]), folders = true, "folder pattern")
             // One switch for the Exclude box: RegEx when either part needs it.
             val exRegex = fileRe || dirRe
-            val folderLines = dirEx.map { it.trimEnd('/') + "/" }
             val fileLines = (if (exRegex && !fileRe) SortPatterns.toRegexLines(fileEx, false) else fileEx)
-                ?: return null to "exclude pattern cannot be rewritten as RegEx exactly"
+                ?: refuse("an exclude pattern cannot be rewritten as RegEx exactly")
+            val folderLines = dirEx.map { it.trimEnd('/') + "/" }
             val dirLines = (if (exRegex && !dirRe) SortPatterns.toRegexLines(folderLines, true) else folderLines)
-                ?: return null to "folder pattern cannot be rewritten as RegEx exactly"
-            val exclude = fileLines + dirLines
-            val conflict = Conflict.values().firstOrNull { it.serde == MiniJson.str(json["conflict"]) } ?: Conflict.SKIP
-            fun optLong(v: Any?): Long? = (v as? Long)?.takeIf { it >= 0 }
+                ?: refuse("a folder pattern cannot be rewritten as RegEx exactly")
+            // In the box a line ending in `/` is a folder: each part must read back as itself.
+            fileLines.firstOrNull { SortPatterns.isFolderLine(it, exRegex) }
+                ?.let { refuse("the exclude pattern \"$it\" would read as a folder") }
+            dirLines.firstOrNull { !SortPatterns.isFolderLine(it, exRegex) }
+                ?.let { refuse("the folder pattern \"${it.dropLast(1)}\" would read as a file name") }
+            val conflictName = json["conflict"]
+            val conflict = if (conflictName == null) Conflict.SKIP else {
+                Conflict.values().firstOrNull { it.serde == conflictName } ?: refuse("unknown conflict policy")
+            }
+            val triggers = MiniJson.obj(json["triggers"])
+            val arrival = triggers["on_arrival"]
+            if (arrival != null) {
+                val a = MiniJson.obj(arrival)
+                if (arrival !is Map<*, *> ||
+                    (strictCount(a["quiet_ms"], "arrival quiet time", Int.MAX_VALUE.toLong()) ?: 2000L) != 2000L ||
+                    (strictCount(a["settle_checks"], "arrival checks", 255) ?: 2L) != 2L
+                ) {
+                    refuse("arrival timings the editor does not show")
+                }
+            }
+            if (strictBool(triggers["shortcut"], "shortcut", false)) refuse("a shortcut trigger")
+            if (!strictBool(m["skip_incomplete"], "skip incomplete", true)) refuse("it also sorts unfinished downloads")
+            val maxInt = Int.MAX_VALUE.toLong()
             return SortRuleSpec(
                 id = 0,
-                name = MiniJson.str(json["name"]),
-                source = MiniJson.str(first["path"]),
-                recursive = first["recursive"] == true,
+                name = strictStr(json["name"], "the name"),
+                source = paths.first(),
+                recursive = recursive,
                 action = act,
-                dest = MiniJson.str(destObj["root"]),
-                template = MiniJson.str(destObj["template"]),
+                dest = if (act == Act.DELETE) "" else strictStr(destObj["root"], "the destination"),
+                template = if (act == Act.DELETE) "" else (destObj["template"]?.let { strictStr(it, "the layout") } ?: ""),
                 extensions = extensions,
                 kinds = kinds,
                 conflict = conflict,
-                minAgeDays = optLong(m["min_age_days"])?.toInt(),
+                minAgeDays = strictCount(m["min_age_days"], "minimum age", maxInt)?.toInt(),
                 enabled = false,
-                onArrival = MiniJson.obj(json["triggers"])["on_arrival"] != null,
-                extraSources = sources.drop(1).map { MiniJson.str(it["path"]) },
+                onArrival = arrival != null,
+                extraSources = paths.drop(1),
                 namePatterns = names,
                 nameRegex = nameRe,
-                excludePatterns = exclude,
+                excludePatterns = fileLines + dirLines,
                 excludeRegex = exRegex,
-                minSizeBytes = optLong(m["min_size"]),
-                maxSizeBytes = optLong(m["max_size"]),
-                maxAgeDays = optLong(m["max_age_days"])?.toInt(),
-                includeHidden = m["include_hidden"] == true,
-                mirror = destObj["mirror_source_subdirs"] == true,
-            ) to null
+                minSizeBytes = strictCount(m["min_size"], "minimum size", Long.MAX_VALUE),
+                maxSizeBytes = strictCount(m["max_size"], "maximum size", Long.MAX_VALUE),
+                maxAgeDays = strictCount(m["max_age_days"], "maximum age", maxInt)?.toInt(),
+                includeHidden = strictBool(m["include_hidden"], "hidden files", false),
+                mirror = act != Act.DELETE && strictBool(destObj["mirror_source_subdirs"], "mirror subfolders", false),
+            )
         }
 
         /**
          * `NamePattern` JSON values as one box's lines + its RegEx switch;
-         * globs are rewritten as RegEx when the list also holds a RegEx.
-         * Null when a value is not a NamePattern.
+         * globs are rewritten as RegEx (exactly, or refused) when the list
+         * also holds a RegEx.  Lines must be single lines the box keeps as
+         * they are: a fully empty RegEx line is dropped (Rust skips it too),
+         * any other empty or spaces-only line is refused.
          */
-        private fun patternsOf(values: List<Any?>, folders: Boolean): Pair<List<String>, Boolean>? {
+        private fun patternsOf(values: List<Any?>, folders: Boolean, what: String): Pair<List<String>, Boolean> {
             val parts = ArrayList<Pair<List<String>, Boolean>>()
             for (v in values) {
-                val o = MiniJson.obj(v)
+                val o = v as? Map<*, *> ?: refuse("unreadable $what")
+                if (o.size != 1) refuse("unreadable $what")
+                fun list(x: Any?) = (x as? List<*> ?: refuse("unreadable $what")).map { strictStr(it, "a $what") }
                 when {
-                    o.containsKey("Globs") -> parts.add(MiniJson.arr(o["Globs"]).map { MiniJson.str(it) } to false)
-                    o.containsKey("Regex") -> parts.add(listOf(MiniJson.str(o["Regex"])) to true)
-                    o.containsKey("Regexes") -> parts.add(MiniJson.arr(o["Regexes"]).map { MiniJson.str(it) } to true)
-                    else -> return null
+                    o.containsKey("Globs") -> parts.add(list(o["Globs"]) to false)
+                    o.containsKey("Regex") -> parts.add(listOf(strictStr(o["Regex"], "a $what")) to true)
+                    o.containsKey("Regexes") -> parts.add(list(o["Regexes"]).filter { it.isNotEmpty() } to true)
+                    else -> refuse("unreadable $what")
+                }
+            }
+            for ((ls, _) in parts) {
+                for (l in ls) {
+                    if (l.contains('\n') || l.contains('\r')) refuse("a $what spans several lines")
+                    if (l.isBlank()) refuse("a blank $what")
                 }
             }
             val regex = parts.any { it.second }
@@ -325,13 +396,14 @@ data class SortRuleSpec(
                 if (regex && !re) {
                     // a folder glob keeps its `/` marker through the rewrite
                     val marked = if (folders) ls.map { it.trimEnd('/') + "/" } else ls
-                    val conv = SortPatterns.toRegexLines(marked, folders) ?: return null
+                    val conv = SortPatterns.toRegexLines(marked, folders)
+                        ?: refuse("a $what cannot be rewritten as RegEx exactly")
                     lines.addAll(if (folders) conv.map { it.trimEnd('/') } else conv)
                 } else {
                     lines.addAll(ls)
                 }
             }
-            return lines.map { it.trim() }.filter { it.isNotEmpty() } to regex
+            return lines to regex
         }
 
         /**

@@ -3,8 +3,8 @@ package dev.blazer.files.logic
 /**
  * A small JSON reader for the sorter's answers from the bridge (plan,
  * history, undo report).  Objects become `Map<String, Any?>`, arrays
- * `List<Any?>`, numbers `Long` (or `Double` with a fraction/exponent),
- * strings, booleans and `null`.
+ * `List<Any?>`, numbers `Long` (or `Double` with a fraction/exponent or
+ * beyond `Long`), strings, booleans and `null`.
  *
  * Here instead of `org.json` because the JVM unit tests run with Android's
  * stubbed `org.json` (`isReturnDefaultValues`), which would parse nothing.
@@ -136,7 +136,9 @@ object MiniJson {
             while (i < s.length && (s[i].isDigit() || s[i] in "+-.eE")) i++
             val t = s.substring(start, i)
             require(t.isNotEmpty()) { "value expected at $start" }
-            return if (t.any { it == '.' || it == 'e' || it == 'E' }) t.toDouble() else t.toLong()
+            // an integer beyond Long reads as a Double (callers that need a
+            // whole number in range refuse it) rather than failing the document
+            return if (t.any { it == '.' || it == 'e' || it == 'E' }) t.toDouble() else t.toLongOrNull() ?: t.toDouble()
         }
     }
 }

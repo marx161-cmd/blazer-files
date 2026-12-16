@@ -315,6 +315,7 @@ dependencies = [
 name = "blazer-fs-jni"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "fs-archive",
  "fs-backend",
  "fs-jobs",
@@ -327,6 +328,7 @@ dependencies = [
  "jni",
  "libc",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -30,11 +30,17 @@ class TreeAdapter(
         fun onCheck(row: Row)
         fun onLongClick(row: Row, anchor: View): Boolean
         fun isExpanded(path: PathBytes): Boolean
+        /** A root row's own open state (several root rows can share one path). */
+        fun isRootOpen(root: RootItem): Boolean = isExpanded(root.pathBytes)
+
         /** A file row that opens like a folder (an archive). */
         fun isContainer(row: Row): Boolean = false
 
         /** A tap on the row's type icon (files: tick; everything else: a row tap). */
         fun onIconClick(row: Row) = onClick(row)
+
+        /** A long press on the row's icon (default: the row's long press). */
+        fun onIconLongClick(row: Row, anchor: View): Boolean = onLongClick(row, anchor)
     }
 
     /** Picker mode dims rows that cannot be picked; null = everything enabled. */
@@ -54,6 +60,9 @@ class TreeAdapter(
 
     /** Rows of a server that makes thumbnails (an Immich place), or null. */
     var remoteThumb: ((Row) -> RemoteThumb?)? = null
+
+    /** One file row shown highlighted ("Show in other pane" on a file), or null. */
+    var highlight: PathBytes? = null
 
     private var rows: List<Row> = emptyList()
     private var checked: Selection = Selection()
@@ -144,10 +153,17 @@ class TreeAdapter(
         val opens = dir || callbacks.isContainer(row)
         holder.indicator.visibility = if (opens) View.VISIBLE else View.INVISIBLE
         holder.indicator.setImageResource(
-            if (opens && callbacks.isExpanded(row.pathBytes)) R.drawable.ic_chevron_down
+            if (opens && (if (row.isRootRow) callbacks.isRootOpen(row.root!!) else callbacks.isExpanded(row.pathBytes)))
+                R.drawable.ic_chevron_down
             else R.drawable.ic_chevron_right
         )
-        if (row.isRootRow) {
+        if (row.isRootRow && row.root!!.isFavourites) {
+            val root = row.root
+            holder.icon.setImageResource(
+                IconTable.drawableOf(if (root.favourite == null) "ic_daemon_bookmark" else "ic_daemon_folder")
+            )
+            holder.icon.setColorFilter(IconTable.TEAL)
+        } else if (row.isRootRow) {
             val root = row.root!!
             holder.icon.setImageResource(IconTable.drawableForPlace(root.kind, root.path))
             holder.icon.setColorFilter(rootTint(root))
@@ -171,7 +187,8 @@ class TreeAdapter(
         holder.meta.text = metaText(row, dir)
         holder.meta.visibility = if (holder.meta.text.isNullOrEmpty()) View.GONE else View.VISIBLE
 
-        holder.itemView.isActivated = !row.isRootRow && row.isDir() && row.pathBytes == currentPath
+        holder.itemView.isActivated = !row.isRootRow &&
+            ((row.isDir() && row.pathBytes == currentPath) || (highlight != null && row.pathBytes == highlight))
 
         val loading = loadingPaths.contains(row.pathBytes)
         holder.progress.visibility = if (loading) View.VISIBLE else View.GONE
@@ -179,7 +196,7 @@ class TreeAdapter(
         holder.check.visibility = if (row.isRootRow) View.GONE else View.VISIBLE
         bindCheck(holder, row)
 
-        val enabled = rowEnabled?.invoke(row) ?: true
+        val enabled = (rowEnabled?.invoke(row) ?: true) && row.root?.dimmed != true
         holder.itemView.alpha = if (enabled) 1f else 0.45f
         if (partial && row.isRootRow) {
             holder.meta.visibility = View.VISIBLE
@@ -290,7 +307,7 @@ class TreeAdapter(
             }
             icon.setOnLongClickListener {
                 val row = rows.getOrNull(bindingAdapterPosition) ?: return@setOnLongClickListener false
-                callbacks.onLongClick(row, view)
+                callbacks.onIconLongClick(row, view)
             }
         }
     }

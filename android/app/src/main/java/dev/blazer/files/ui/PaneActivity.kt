@@ -42,6 +42,7 @@ import dev.blazer.files.logic.FileClipboard
 import dev.blazer.files.logic.GlassPalette
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.ImmichRules
+import dev.blazer.files.logic.NamePattern
 import dev.blazer.files.logic.PaneLocation
 import dev.blazer.files.logic.NetStates
 import dev.blazer.files.logic.NameDialogRules
@@ -52,7 +53,11 @@ import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceError
 import dev.blazer.files.logic.PlaceField
 import dev.blazer.files.logic.PlaceStore
+import dev.blazer.files.logic.PropertyFacts
 import dev.blazer.files.logic.Proto
+import dev.blazer.files.logic.RetryRules
+import dev.blazer.files.logic.SavedLocation
+import dev.blazer.files.logic.SavedLocations
 import dev.blazer.files.logic.SelectionEntry
 import dev.blazer.files.provider.DocUri
 import dev.blazer.files.ui.holo.HoloMode
@@ -86,6 +91,12 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private var questionDialog: AlertDialog? = null
     private var resumed = false
     private val main = Handler(Looper.getMainLooper())
+
+    /** Open Properties cards' checksum runs: stopped on dismiss and in [onDestroy]. */
+    private val checksumRuns = HashSet<ChecksumRun>()
+
+    /** A paste is probing its destination before the submit (no second paste meanwhile). */
+    private var pastePreparing = false
 
     private var destinationMode = false
     private var destinationMove = false
@@ -138,11 +149,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
         val fm = supportFragmentManager
         paneA = fm.findFragmentByTag(TAG_A) as? PaneFragment
-            ?: PaneFragment.newInstance(0, initialPath()).also {
+            ?: PaneFragment.newInstance(0, initialPath(), isPicker()).also {
                 fm.beginTransaction().add(R.id.pane_a, it, TAG_A).commitNow()
             }
         val restoredB = fm.findFragmentByTag(TAG_B) as? PaneFragment
-        paneB = restoredB ?: PaneFragment.newInstance(1, initialPath()).also {
+        paneB = restoredB ?: PaneFragment.newInstance(1, initialPath(), isPicker()).also {
             fm.beginTransaction().add(R.id.pane_b, it, TAG_B).commitNow()
         }
         // Pane B opens on the desktop's home (plan 2026-11-30-network-places):
@@ -212,6 +223,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             // could turn a one-file request into several files of any type.
             menu.removeItem(R.id.menu_select_pattern)
             menu.removeItem(R.id.menu_select_invert)
+            // Recent locations belong to the browser (a picker never records them).
+            menu.removeItem(R.id.menu_recent)
         }
         return true
     }
@@ -226,6 +239,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         R.id.menu_select_pattern -> { if (!isPicker()) showPatternDialog(); true }
         R.id.menu_select_invert -> { if (!isPicker()) activeFragment().invertSelection(); true }
         R.id.menu_sorter -> { sorter().showRules(); true }
+        R.id.menu_recent -> { if (!isPicker()) showRecentDialog(); true }
         else -> super.onOptionsItemSelected(item)
     }
 
@@ -240,7 +254,12 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         NetSession.warmUp()
         // A paste job can finish and be evicted while this screen is stopped;
         // then no replay can match it, so drop a marker whose job is gone.
-        FileClipboard.releaseStalePaste { Transfers.find(it)?.isActive == true }
+        // A finished cut paste clears the cut even when its finish was missed
+        // (Transfers keeps the outcome of the last evicted jobs).
+        FileClipboard.releaseStalePaste(
+            isLive = { Transfers.find(it)?.isActive == true },
+            endedAs = { id -> Transfers.find(id)?.state ?: Transfers.outcome(id)?.state },
+        )
         updatePasteVisibility()
     }
 
@@ -262,6 +281,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     }
 
     override fun onDestroy() {
+        // A card's checksum reader and its 200 ms poll must not outlive the
+        // screen (a destroyed activity does not always dismiss its dialogs).
+        for (run in checksumRuns.toList()) run.stop()
+        checksumRuns.clear()
         if (redirected) {
             // Nothing was built (and the pane's open questions are not ours).
             super.onDestroy()
@@ -928,14 +951,56 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     ) {
         source.jobSourcesAsync(targets) { sources ->
             if (sources == null) return@jobSourcesAsync
-            val job = Transfers.copy(this, sources, dest.toBridge(), dest.path, move)
-            if (job <= 0) {
-                toast(Core.lastError())
-                return@jobSourcesAsync
+            val isDir = targets.map { it.isDir }
+            probePreexisting(dest, sources, isDir) { preexisting ->
+                if (isFinishing) return@probePreexisting
+                val job = Transfers.copy(this, sources, dest.toBridge(), dest.path, move)
+                if (job <= 0) {
+                    toast(Core.lastError())
+                    return@probePreexisting
+                }
+                Transfers.noteArchive(job, sources.firstOrNull { isArchiveLocation(it) })
+                Transfers.noteRetry(job, RetryRules.Spec(move, sources, isDir, dest.toBridge(), dest.path, null, preexisting))
+                source.clearSelection()
+                showProgress()
             }
-            Transfers.noteArchive(job, sources.firstOrNull { isArchiveLocation(it) })
-            source.clearSelection()
-            showProgress()
+        }
+    }
+
+    /**
+     * Per source of a copy/move into [dest]: did [dest] already hold the
+     * source's name before the job?  ([RetryRules.Spec.preexisting]: only a
+     * folder that was new there may be retried, since only then does the
+     * retry merge into a folder the first run created.)  Folders only, probed
+     * on the destination's own pool right before the submit; anything but a
+     * clean NotFound counts as "held".  Without folders [then] runs at once.
+     */
+    private fun probePreexisting(
+        dest: PaneLocation,
+        sources: List<ByteArray>,
+        isDir: List<Boolean>,
+        then: (List<Boolean>) -> Unit,
+    ) {
+        if (isDir.none { it }) {
+            then(List(sources.size) { false })
+            return
+        }
+        val probes = sources.indices.map { i ->
+            if (!isDir[i]) return@map null
+            val name = RetryRules.pathOf(sources[i])?.nameBytes ?: return@map null
+            runCatching { dest.child(name).toBridge() }.getOrNull()
+        }
+        val app = applicationContext
+        Core.at(dest.kind) {
+            if (dest.kind == Core.KIND_ROOT) RootSupport.configure(app)
+            if (dest.kind == Core.KIND_NET) NetSession.configure()
+            val out = sources.indices.map { i ->
+                if (!isDir[i]) return@map false
+                val loc = probes[i] ?: return@map true
+                val found = NativeBridge.nativeProperties(Core.ctx, loc, false) != null
+                found || Core.lastErrorCode() != ERR_NOT_FOUND
+            }
+            Core.main { then(out) }
         }
     }
 
@@ -946,7 +1011,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      */
     private fun onPasteRequested(dest: PaneFragment) {
         if (isPicker()) return
-        if (FileClipboard.hasPendingPaste()) {
+        if (FileClipboard.hasPendingPaste() || pastePreparing) {
             toast(getString(R.string.clipboard_paste_busy)); return
         }
         val snap = FileClipboard.snapshot()
@@ -965,15 +1030,29 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         if (FileClipboard.wouldNestInto(place.path)) {
             toast(getString(R.string.clipboard_nested)); return
         }
-        val submit: () -> Unit = {
-            val job = Transfers.copy(this, snap.sources, place.toBridge(), place.path, snap.move)
-            if (job <= 0) {
-                toast(Core.lastError())
-            } else {
-                Transfers.noteArchive(job, snap.sources.firstOrNull { isArchiveLocation(it) })
-                FileClipboard.markPasteSubmitted(job, snap.generation)
-                updatePasteVisibility()
-                showProgress()
+        val submit: () -> Unit = submit@{
+            if (pastePreparing) return@submit
+            val isDir = snap.entries.map { it.isDir }
+            pastePreparing = true
+            probePreexisting(place, snap.sources, isDir) { preexisting ->
+                pastePreparing = false
+                if (isFinishing) return@probePreexisting
+                val job = Transfers.copy(this, snap.sources, place.toBridge(), place.path, snap.move)
+                if (job <= 0) {
+                    toast(Core.lastError())
+                } else {
+                    Transfers.noteArchive(job, snap.sources.firstOrNull { isArchiveLocation(it) })
+                    Transfers.noteRetry(
+                        job,
+                        RetryRules.Spec(
+                            snap.move, snap.sources, isDir, place.toBridge(), place.path,
+                            snap.generation, preexisting,
+                        ),
+                    )
+                    FileClipboard.markPasteSubmitted(job, snap.generation)
+                    updatePasteVisibility()
+                    showProgress()
+                }
             }
         }
         // Same shape as confirmTransfer: a system destination asks first.
@@ -1388,14 +1467,28 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private fun showPatternDialog() {
         if (isPicker()) return
         val pane = activeFragment()
+        // It matches the CURRENT folder's rows only (the path bar's folder),
+        // not other folders' rows the tree shows: the dialog says which.
+        val folder = NamePattern.folderLabel(pane.currentPath())
         val input = EditText(this)
         input.setSingleLine(true)
         input.hint = getString(R.string.select_pattern_hint)
         input.setText(lastPattern)
         input.setSelection(input.text.length)
+        val where = TextView(this).apply {
+            text = pane.currentLocation().label()
+            textSize = 12f
+            setTextColor(themeColor(R.attr.blazerTextSecondary))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(4), dp(24), 0)
+            addView(where)
+            addView(input)
+        }
         val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.select_by_pattern)
-            .setView(input)
+            .setTitle(getString(R.string.select_pattern_title, folder))
+            .setView(box)
             .setPositiveButton(R.string.action_select, null)
             .setNegativeButton(R.string.action_cancel, null)
             .create()
@@ -1409,7 +1502,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 lastPattern = pattern
                 when (val n = pane.selectByPattern(pattern)) {
                     -1 -> dialog.dismiss()
-                    0 -> input.error = getString(R.string.select_pattern_none)
+                    0 -> input.error = getString(R.string.select_pattern_none, folder)
                     else -> {
                         toast(resources.getQuantityString(R.plurals.select_pattern_count, n, n))
                         dialog.dismiss()
@@ -1800,6 +1893,87 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         // Rows are refreshed by the panes; nothing else to do here.
     }
 
+    // ------------------------------------------------------------------
+    // favourites (round 3)
+
+    /**
+     * Recent locations (overflow menu): newest first, both panes, a tap opens
+     * the folder in the active pane.  Entries of removed places are dropped.
+     */
+    private fun showRecentDialog() {
+        val live = NetSession.places.map { it.id }.toSet()
+        val stored = SavedLocations.decodeList(prefs.recentLocations)
+        val list = SavedLocations.dropRemovedPlaces(stored, live)
+        if (list.size != stored.size) prefs.recentLocations = SavedLocations.encodeList(list)
+        if (list.isEmpty()) {
+            toast(getString(R.string.recent_empty))
+            return
+        }
+        val pane = activeFragment()
+        val labels = list.map { loc ->
+            val where = pane.describeSaved(loc)
+            android.text.SpannableStringBuilder(loc.label).append('\n').append(
+                where,
+                android.text.style.RelativeSizeSpan(0.8f),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }.toTypedArray<CharSequence>()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.recent_title)
+            .setItems(labels) { _, which ->
+                if (!pane.openSaved(list[which])) toast(getString(R.string.favourite_not_here))
+            }
+            .setNeutralButton(R.string.recent_clear) { _, _ -> prefs.recentLocations = "" }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    /**
+     * "Show in other pane": two panes on screen (like the Pane control, the
+     * layout setting becomes "Dual pane"), the other pane opens [folder] and
+     * becomes the active one.
+     */
+    override fun onShowInOtherPane(source: PaneFragment, folder: SavedLocation, reveal: ByteArray?) {
+        if (isPicker()) return
+        val other = panes().first { it !== source }
+        if (!panes.dual) {
+            prefs.paneMode = 2
+            panes.setDual(true)
+        }
+        if (!other.openSaved(folder, reveal)) {
+            toast(getString(R.string.favourite_not_here))
+            return
+        }
+        onPaneTouched(if (other === paneA) 0 else 1)
+    }
+
+    override fun onFavouritesChanged() {
+        paneA.reloadFavourites()
+        paneB.reloadFavourites()
+    }
+
+    /**
+     * A favourite's menu: Move up / Move down / Remove; a favourite whose place
+     * was removed only offers Remove.  Never in a picker (the pane does not ask).
+     */
+    override fun onFavouriteLongPress(source: PaneFragment, favourite: SavedLocation, available: Boolean) {
+        if (isPicker()) return
+        val actions = ArrayList<Pair<String, (List<SavedLocation>) -> List<SavedLocation>>>()
+        if (available) {
+            actions.add(getString(R.string.favourite_move_up) to { l -> SavedLocations.moveUp(l, favourite) })
+            actions.add(getString(R.string.favourite_move_down) to { l -> SavedLocations.moveDown(l, favourite) })
+        }
+        actions.add(getString(R.string.favourite_remove) to { l -> SavedLocations.remove(l, favourite) })
+        AlertDialog.Builder(this)
+            .setTitle(favourite.label)
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which ->
+                val now = SavedLocations.decodeList(prefs.favourites)
+                prefs.favourites = SavedLocations.encodeList(actions[which].second(now))
+                onFavouritesChanged()
+            }
+            .show()
+    }
+
     /**
      * A host key needs a decision.  An unknown key can be accepted once; a
      * CHANGED key is a blocking warning and only "Replace" proceeds, with the
@@ -1866,61 +2040,300 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         recreate()
     }
 
+    /**
+     * The Properties / Info card: one line per value — a tap copies the value
+     * (toast) — then, for a file, checksums on demand (BLAKE3 / SHA-256 through
+     * the file's own backend, progress, cancelled when the card closes) and,
+     * for a local image, the EXIF basics (GPS coordinates only after a tap).
+     */
     private fun showProperties(source: PaneFragment, target: SelectionEntry) {
-        val view = LayoutInflater.from(this).inflate(android.R.layout.simple_list_item_1, null) as TextView
-        view.setPadding(48, 32, 48, 16)
-        view.text = getString(R.string.props_computing)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(12), dp(24), dp(4))
+        }
+        val facts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(facts)
+        facts.addView(propLine(getString(R.string.props_computing)))
+        val scroll = android.widget.ScrollView(this).apply { addView(box) }
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.props_title)
-            .setView(view)
+            .setView(scroll)
             .setPositiveButton(R.string.action_ok, null)
             .create()
+        val checksum = ChecksumRun(dialog)
+        checksumRuns.add(checksum)
+        dialog.setOnDismissListener {
+            checksum.stop()
+            checksumRuns.remove(checksum)
+        }
         dialog.show()
 
-        fun describe(record: PropertiesRecord?): String {
-            if (record == null) return getString(R.string.error_generic)
-            val sb = StringBuilder()
-            sb.append(getString(R.string.props_name)).append(": ").append(record.name).append('\n')
-            sb.append(getString(R.string.props_path)).append(": ").append(target.displayPath).append('\n')
-            sb.append(getString(R.string.props_type)).append(": ")
-                .append(Format.typeLabel(record.entry.effectiveKind)).append('\n')
+        fun rows(record: PropertiesRecord): List<Pair<String, String>> {
+            val out = ArrayList<Pair<String, String>>()
+            out.add(getString(R.string.props_name) to record.name)
+            out.add(getString(R.string.props_path) to target.displayPath)
+            out.add(getString(R.string.props_type) to Format.typeLabel(record.entry.effectiveKind))
             if (record.isDir) {
                 if (record.isRecursive) {
-                    sb.append(getString(R.string.props_contains)).append(": ")
-                        .append(record.files).append(" files, ").append(record.dirs).append(" folders\n")
-                    sb.append(getString(R.string.props_recursive_size)).append(": ")
-                        .append(Format.size(record.apparent)).append(" (").append(Format.size(record.allocated))
-                        .append(" on disk)\n")
+                    out.add(getString(R.string.props_contains) to "${record.files} files, ${record.dirs} folders")
+                    out.add(
+                        getString(R.string.props_recursive_size) to
+                            "${Format.size(record.apparent)} (${Format.size(record.allocated)} on disk)"
+                    )
                 }
             } else {
-                sb.append(getString(R.string.props_size)).append(": ")
-                    .append(Format.size(record.entry.size)).append('\n')
-                record.entry.mtimeNs?.let {
-                    sb.append(getString(R.string.props_modified)).append(": ")
-                        .append(Format.date(it)).append('\n')
-                }
-                record.entry.btimeNs?.let {
-                    sb.append(getString(R.string.props_created)).append(": ")
-                        .append(Format.date(it)).append('\n')
-                }
-                record.entry.atimeNs?.let {
-                    sb.append(getString(R.string.props_accessed)).append(": ")
-                        .append(Format.date(it)).append('\n')
-                }
+                out.add(getString(R.string.props_size) to Format.size(record.entry.size))
+                record.entry.mtimeNs?.let { out.add(getString(R.string.props_modified) to Format.date(it)) }
+                record.entry.btimeNs?.let { out.add(getString(R.string.props_created) to Format.date(it)) }
+                record.entry.atimeNs?.let { out.add(getString(R.string.props_accessed) to Format.date(it)) }
             }
-            record.entry.mode?.let {
-                sb.append(getString(R.string.props_mode)).append(": ").append(Format.octal(it)).append(' ')
-                    .append(Format.mode(it)).append('\n')
-            }
-            record.entry.uid?.let { uid ->
-                sb.append(getString(R.string.props_owner)).append(": ").append(uid)
-                    .append(':').append(record.entry.gid ?: 0).append('\n')
-            }
-            return sb.toString()
+            record.entry.mode?.let { out.add(getString(R.string.props_mode) to "${Format.octal(it)} ${Format.mode(it)}") }
+            record.entry.uid?.let { uid -> out.add(getString(R.string.props_owner) to "$uid:${record.entry.gid ?: 0}") }
+            return out
         }
 
         source.loadProperties(target, true) { record ->
-            if (!isFinishing) view.text = describe(record)
+            if (isFinishing || !dialog.isShowing) return@loadProperties
+            facts.removeAllViews()
+            if (record == null) {
+                facts.addView(propLine(getString(R.string.error_generic)))
+                return@loadProperties
+            }
+            for ((label, value) in rows(record)) facts.addView(propLine(label, value))
+            if (record.isDir) return@loadProperties
+            source.checksumLocation(target)?.let { loc -> box.addView(checksum.panel(target.kind, loc)) }
+            if (target.kind == Core.KIND_LOCAL && PropertyFacts.isExifImage(target.name)) addExif(box, target, dialog)
+        }
+    }
+
+    /**
+     * One line of the card.  With a [value] it copies the value on a tap; with
+     * a [secret] the first tap shows it (GPS coordinates) and the next copies it.
+     */
+    private fun propLine(label: String, value: String? = null, secret: String? = null): TextView {
+        val tv = TextView(this)
+        tv.textSize = 14f
+        tv.setPadding(0, dp(3), 0, dp(3))
+        tv.setTextColor(themeColor(R.attr.blazerText))
+        tv.text = if (value == null) label else "$label: $value"
+        if (value == null) return tv
+        val ripple = android.util.TypedValue()
+        theme.resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)
+        tv.setBackgroundResource(ripple.resourceId)
+        var shown = secret == null
+        tv.setOnClickListener {
+            if (!shown) {
+                shown = true
+                tv.text = "$label: $secret"
+                return@setOnClickListener
+            }
+            copyValue(label, secret ?: value, sensitive = secret != null)
+        }
+        return tv
+    }
+
+    private fun copyValue(label: String, value: String, sensitive: Boolean) {
+        val cm = getSystemService(android.content.ClipboardManager::class.java) ?: return
+        val clip = ClipData.newPlainText(label, value)
+        if (sensitive) {
+            clip.description.extras = android.os.PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        cm.setPrimaryClip(clip)
+        toast(getString(R.string.props_copied, label))
+    }
+
+    /**
+     * EXIF basics of a local image (ExifInterface; read off the main thread).
+     * Only a regular file is read: it is opened with O_NOFOLLOW | O_NONBLOCK
+     * (a symlink fails, a FIFO cannot block the open) and checked with fstat
+     * on that very descriptor before anything reads from it.
+     */
+    private fun addExif(box: LinearLayout, target: SelectionEntry, dialog: AlertDialog) {
+        val path = target.pathBytes.display
+        // A name that is not UTF-8 has no java.io path.
+        if (!path.toByteArray(Charsets.UTF_8).contentEquals(target.pathBytes.bytes)) return
+        val labels = PropertyFacts.Labels(
+            getString(R.string.exif_date),
+            getString(R.string.exif_camera),
+            getString(R.string.exif_dimensions),
+            getString(R.string.exif_gps),
+            getString(R.string.exif_gps_hidden),
+            getString(R.string.exif_gps_none),
+        )
+        Core.io {
+            var fd: java.io.FileDescriptor? = null
+            val facts = runCatching {
+                val o = android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NOFOLLOW or
+                    android.system.OsConstants.O_NONBLOCK or android.system.OsConstants.O_CLOEXEC
+                val opened = android.system.Os.open(path, o, 0)
+                fd = opened
+                if (!PropertyFacts.isRegularFileMode(android.system.Os.fstat(opened).st_mode)) return@runCatching null
+                val exif = android.media.ExifInterface(opened)
+                var w = exif.getAttributeInt(android.media.ExifInterface.TAG_IMAGE_WIDTH, 0)
+                var h = exif.getAttributeInt(android.media.ExifInterface.TAG_IMAGE_LENGTH, 0)
+                if (w <= 0 || h <= 0) {
+                    android.system.Os.lseek(opened, 0, android.system.OsConstants.SEEK_SET)
+                    val bo = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFileDescriptor(opened, null, bo)
+                    w = bo.outWidth
+                    h = bo.outHeight
+                }
+                PropertyFacts.exifFacts(
+                    exif.getAttribute(android.media.ExifInterface.TAG_DATETIME_ORIGINAL)
+                        ?: exif.getAttribute(android.media.ExifInterface.TAG_DATETIME),
+                    exif.getAttribute(android.media.ExifInterface.TAG_MAKE),
+                    exif.getAttribute(android.media.ExifInterface.TAG_MODEL),
+                    w,
+                    h,
+                    FloatArray(2).let { ll ->
+                        if (exif.getLatLong(ll)) doubleArrayOf(ll[0].toDouble(), ll[1].toDouble()) else null
+                    },
+                    labels,
+                )
+            }.getOrNull()
+            fd?.let { runCatching { android.system.Os.close(it) } }
+            Core.main {
+                if (facts == null || isFinishing || !dialog.isShowing) return@main
+                box.addView(sectionTitle(getString(R.string.exif_title)))
+                for (f in facts) box.addView(propLine(f.label, f.value, f.secret))
+            }
+        }
+    }
+
+    private fun sectionTitle(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 12f
+        setPadding(0, dp(12), 0, dp(2))
+        setTextColor(themeColor(R.attr.blazerIcon))
+    }
+
+    /**
+     * One checksum run of the card (rust-jni `hashing.rs`): at most one at a
+     * time, polled every 200 ms, cancelled and freed when the card closes.
+     */
+    private inner class ChecksumRun(private val dialog: AlertDialog) {
+        private var session = 0L
+        private var stopped = false
+        private lateinit var bar: ProgressBar
+        private lateinit var status: TextView
+        private lateinit var results: LinearLayout
+        private val buttons = ArrayList<Button>()
+
+        private val tick = object : Runnable {
+            override fun run() {
+                val id = session
+                if (id <= 0 || stopped) return
+                val st = PropertyFacts.decodeStatus(NativeBridge.nativeChecksumPoll(id))
+                if (st == null) {
+                    finish(getString(R.string.error_generic))
+                    return
+                }
+                if (st.permille >= 0) {
+                    bar.isIndeterminate = false
+                    bar.progress = st.permille
+                }
+                status.text = getString(R.string.props_checksum_progress, Format.size(st.done), Format.size(st.total))
+                if (!st.finished) {
+                    main.postDelayed(this, 200)
+                    return
+                }
+                when (st.state) {
+                    PropertyFacts.STATE_DONE -> {
+                        for ((algo, hex) in st.results()) results.addView(propLine(algo, hex))
+                        finish(null)
+                    }
+                    PropertyFacts.STATE_CANCELLED -> finish(getString(R.string.transfer_cancelled))
+                    else -> finish(st.text.ifEmpty { getString(R.string.error_generic) })
+                }
+            }
+        }
+
+        fun panel(kind: Int, location: ByteArray): View {
+            val box = LinearLayout(this@PaneActivity).apply { orientation = LinearLayout.VERTICAL }
+            box.addView(sectionTitle(getString(R.string.props_checksum)))
+            val row = LinearLayout(this@PaneActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            for ((label, algo) in listOf(
+                "BLAKE3" to PropertyFacts.ALGO_BLAKE3,
+                "SHA-256" to PropertyFacts.ALGO_SHA256,
+            )) {
+                val b = Button(this@PaneActivity, null, android.R.attr.borderlessButtonStyle).apply {
+                    text = label
+                    isAllCaps = false
+                    setTextColor(themeColor(R.attr.blazerIcon))
+                    setOnClickListener { start(kind, location, algo) }
+                }
+                buttons.add(b)
+                row.addView(b)
+            }
+            box.addView(row)
+            bar = ProgressBar(this@PaneActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000
+                isIndeterminate = true
+                visibility = View.GONE
+            }
+            box.addView(bar)
+            status = TextView(this@PaneActivity).apply {
+                textSize = 12f
+                setTextColor(themeColor(R.attr.blazerTextSecondary))
+                visibility = View.GONE
+            }
+            box.addView(status)
+            results = LinearLayout(this@PaneActivity).apply { orientation = LinearLayout.VERTICAL }
+            box.addView(results)
+            return box
+        }
+
+        private fun start(kind: Int, location: ByteArray, algo: Int) {
+            if (session != 0L || stopped) return
+            session = -1 // starting
+            for (b in buttons) b.isEnabled = false
+            bar.visibility = View.VISIBLE
+            bar.isIndeterminate = true
+            status.visibility = View.VISIBLE
+            status.text = getString(R.string.props_computing)
+            val app = applicationContext
+            Core.at(kind) {
+                // The root daemon and a place must be set up before a read
+                // (the listing path does the same).
+                if (kind == Core.KIND_ROOT) RootSupport.configure(app)
+                if (kind == Core.KIND_NET) NetSession.configure()
+                val id = NativeBridge.nativeChecksumStart(Core.ctx, location, algo)
+                val error = if (id <= 0) Core.lastError() else null
+                Core.main {
+                    if (stopped || isFinishing || !dialog.isShowing) {
+                        if (id > 0) Core.io { NativeBridge.nativeChecksumFree(id) }
+                        return@main
+                    }
+                    if (id <= 0) {
+                        session = 0
+                        finish(error ?: getString(R.string.error_generic))
+                        return@main
+                    }
+                    session = id
+                    main.post(tick)
+                }
+            }
+        }
+
+        private fun finish(error: String?) {
+            val id = session
+            session = 0
+            if (id > 0) NativeBridge.nativeChecksumFree(id)
+            main.removeCallbacks(tick)
+            bar.visibility = View.GONE
+            if (error == null) status.visibility = View.GONE else status.text = error
+            for (b in buttons) b.isEnabled = true
+        }
+
+        /** The card closed: cancel the reader and forget the session. */
+        fun stop() {
+            stopped = true
+            main.removeCallbacks(tick)
+            val id = session
+            session = 0
+            if (id > 0) Core.io { NativeBridge.nativeChecksumFree(id) }
         }
     }
 
@@ -2061,7 +2474,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 // out; the core hands their texts back as the "error" text.
                 JobSnapshot.STATE_DONE -> {
                     val problems = last.errorText
-                    if (problems == null || isFinishing) {
+                    if (offerRetry(last)) {
+                        // The dialog says what was left out and offers the retry.
+                    } else if (problems == null || isFinishing) {
                         toast(getString(R.string.transfer_finished))
                     } else {
                         AlertDialog.Builder(this)
@@ -2071,12 +2486,108 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     }
                 }
                 JobSnapshot.STATE_CANCELLED -> toast(getString(R.string.transfer_cancelled))
-                JobSnapshot.STATE_FAILED -> toast(last.errorText ?: getString(R.string.transfer_failed))
+                JobSnapshot.STATE_FAILED -> if (!offerRetry(last)) {
+                    toast(last.errorText ?: getString(R.string.transfer_failed))
+                }
             }
         }
         paneA.refresh()
         paneB.refresh()
         checkNameJobs()
+    }
+
+    /**
+     * A copy/move that failed or skipped failed items: list what did not
+     * complete and offer "Retry these" for what a retry redoes exactly — the
+     * same destination, only those items ([RetryRules.plan]).  Unfinished items
+     * it cannot redo exactly are listed as "not retried … by hand".  Conflicts
+     * are answered per job in this engine (there is no submit-time policy), so
+     * the retry asks again where needed.  True when a dialog was shown.
+     */
+    private fun offerRetry(job: Transfers.Job): Boolean {
+        val spec = job.retry ?: return false
+        if (isFinishing || !RetryRules.worthOffering(job.state, job.errors)) return false
+        job.retry = null
+        val finished = job.state == JobSnapshot.STATE_DONE
+        val head = if (finished) {
+            job.errorText ?: resources.getQuantityString(R.plurals.retry_errors, job.errors.toInt(), job.errors.toInt())
+        } else {
+            job.errorText ?: getString(R.string.transfer_failed)
+        }
+        val plan = when (val outcome = RetryRules.plan(spec, job.changes, job.changesStatus, finished, job.errors)) {
+            is RetryRules.Outcome.CannotTell -> {
+                val reason = if (outcome.reason == RetryRules.LIST_TRUNCATED) {
+                    R.string.retry_cannot_tell
+                } else {
+                    R.string.retry_unknown_job
+                }
+                AlertDialog.Builder(this)
+                    .setTitle(job.title())
+                    .setMessage(head + "\n\n" + getString(reason))
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+                return true
+            }
+            is RetryRules.Outcome.Plan -> outcome
+        }
+        if (plan.isEmpty) return false
+        fun label(i: Int): String {
+            val name = RetryRules.pathOf(spec.sources[i])?.name ?: "?"
+            return if (spec.isDir[i]) "$name/" else name
+        }
+        val byHand = if (spec.move) R.string.retry_by_hand_move else R.string.retry_by_hand_copy
+        val message = buildString {
+            append(head).append("\n\n")
+            if (plan.retry.isNotEmpty()) {
+                append(resources.getQuantityString(R.plurals.retry_not_completed, plan.retry.size, plan.retry.size)).append('\n')
+                for (i in plan.retry.take(RETRY_LIST_MAX)) append("• ").append(label(i)).append('\n')
+                if (plan.retry.size > RETRY_LIST_MAX) append("… +").append(plan.retry.size - RETRY_LIST_MAX).append('\n')
+                append(getString(R.string.retry_to, spec.targetPath.display))
+            }
+            if (plan.byHand.isNotEmpty()) {
+                if (plan.retry.isNotEmpty()) append("\n\n")
+                for (i in plan.byHand.take(RETRY_LIST_MAX)) append("• ").append(getString(byHand, label(i))).append('\n')
+                if (plan.byHand.size > RETRY_LIST_MAX) append("… +").append(plan.byHand.size - RETRY_LIST_MAX).append('\n')
+            }
+        }.trimEnd()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(job.title())
+            .setMessage(message)
+        if (plan.retry.isNotEmpty()) {
+            dialog.setPositiveButton(R.string.retry_these) { _, _ -> retryUnfinished(spec, plan.retry) }
+                .setNegativeButton(R.string.action_cancel, null)
+        } else {
+            dialog.setPositiveButton(android.R.string.ok, null)
+        }
+        dialog.show()
+        return true
+    }
+
+    /** Resubmits only [indices] of [spec]: same destination, same copy/move. */
+    private fun retryUnfinished(spec: RetryRules.Spec, indices: List<Int>) {
+        val sources = indices.map { spec.sources[it] }
+        val job = Transfers.copy(this, sources, spec.target, spec.targetPath, spec.move)
+        if (job <= 0) {
+            toast(Core.lastError())
+            return
+        }
+        Transfers.noteArchive(job, sources.firstOrNull { isArchiveLocation(it) })
+        // A retried folder was new in the destination (else it is not
+        // retried): its own name there is the first run's, so it stays "new".
+        Transfers.noteRetry(
+            job,
+            RetryRules.Spec(
+                spec.move, sources, indices.map { spec.isDir[it] }, spec.target, spec.targetPath,
+                spec.clipGeneration, indices.map { spec.preexisting[it] },
+            ),
+        )
+        // A retried cut that completes must clear the cut like the paste would have.
+        val gen = spec.clipGeneration
+        if (spec.move && gen != null && FileClipboard.snapshot()?.generation == gen && !FileClipboard.hasPendingPaste()) {
+            FileClipboard.markPasteSubmitted(job, gen)
+        }
+        updatePasteVisibility()
+        showProgress()
     }
 
     override fun onQuestion(job: Transfers.Job, question: QuestionRecord) {
@@ -2254,5 +2765,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         private const val TAG_A = "paneA"
         private const val TAG_B = "paneB"
         private const val REQ_NOTIFICATIONS = 41
+        private const val RETRY_LIST_MAX = 12
+
+        /** `FsErrorKind::NotFound` (fs-types `error.rs`). */
+        private const val ERR_NOT_FOUND = 1
     }
 }

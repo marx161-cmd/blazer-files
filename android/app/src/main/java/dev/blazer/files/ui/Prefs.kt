@@ -52,6 +52,19 @@ class Prefs private constructor(context: Context) {
         get() = sp.getInt("pane_mode", 0).coerceIn(0, 2)
         set(value) = sp.edit().putInt("pane_mode", value.coerceIn(0, 2)).apply()
 
+    /**
+     * Favourite folders, both panes, in the owner's order: one
+     * [dev.blazer.files.logic.SavedLocation] per line (`kind:place:base64 path`).
+     */
+    var favourites: String
+        get() = sp.getString("favourites", "") ?: ""
+        set(value) = sp.edit().putString("favourites", value).apply()
+
+    /** Recently visited folders, newest first, same encoding as [favourites]. */
+    var recentLocations: String
+        get() = sp.getString("recent_locations", "") ?: ""
+        set(value) = sp.edit().putString("recent_locations", value).apply()
+
     val rowHeightDp: Int get() = ROW_HEIGHTS[rowHeight]
     val iconDp: Int get() = ICON_SIZES[rowHeight]
     val nameSp: Float get() = NAME_SIZES[textSize]

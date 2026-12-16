@@ -84,8 +84,22 @@ object FileClipboard {
      * wedge Paste until the process dies.
      */
     @Synchronized
-    fun releaseStalePaste(isLive: (Long) -> Boolean): Boolean {
-        if (pendingJobId == 0L || isLive(pendingJobId)) return false
+    fun releaseStalePaste(isLive: (Long) -> Boolean): Boolean = releaseStalePaste(isLive) { null }
+
+    /**
+     * [releaseStalePaste] that also honours how the job ended: [endedAs] is the
+     * job's terminal state when it is still known (`Transfers` keeps the
+     * outcome of the last evicted jobs).  A paste of a cut that ended `DONE`
+     * while this screen was stopped clears the cut, exactly as if the finish
+     * had been seen live — the sources are gone, a second paste could only
+     * fail (MISSING §4).  An unknown end only drops the marker, as before.
+     */
+    @Synchronized
+    fun releaseStalePaste(isLive: (Long) -> Boolean, endedAs: (Long) -> Int?): Boolean {
+        val job = pendingJobId
+        if (job == 0L || isLive(job)) return false
+        val state = endedAs(job)
+        if (state != null && onJobFinished(job, state)) return true
         pendingJobId = 0
         pendingGeneration = 0
         return true

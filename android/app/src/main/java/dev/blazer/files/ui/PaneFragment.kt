@@ -41,8 +41,12 @@ import dev.blazer.files.logic.NativeHandle
 import dev.blazer.files.logic.PaneState
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.PathRules
+import dev.blazer.files.logic.PathKey
 import dev.blazer.files.logic.PickSelectRules
+import dev.blazer.files.logic.RangeSelect
 import dev.blazer.files.logic.RowSelection
+import dev.blazer.files.logic.SavedLocation
+import dev.blazer.files.logic.SavedLocations
 import dev.blazer.files.logic.Selection
 import dev.blazer.files.logic.SelectionEntry
 import dev.blazer.files.logic.TreeBuilder
@@ -88,6 +92,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         fun onOpenRequested(source: PaneFragment, row: Row, chooser: Boolean) {}
         /** Share [row] alone, or the ticked files when [row] is null (ACTION_SEND). */
         fun onShareRequested(source: PaneFragment, row: Row?) {}
+        /** The favourites changed (stored in the prefs): both panes show them. */
+        fun onFavouritesChanged() {}
+        /**
+         * Open [folder] in the other pane (two panes on screen); [reveal] = a
+         * file name in it to scroll to and highlight.
+         */
+        fun onShowInOtherPane(source: PaneFragment, folder: SavedLocation, reveal: ByteArray?) {}
+        /** A favourite's own menu: move up / down, remove ([available] = its place exists). */
+        fun onFavouriteLongPress(source: PaneFragment, favourite: SavedLocation, available: Boolean) {}
     }
 
     /** Picker face hook: return true from onFile to consume the click. */
@@ -115,6 +128,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     var pickHandler: PickHandler? = null
+
+    /**
+     * A browser pane (not a picker's).  Decided by the fragment argument set
+     * before the pane is committed — `commitNow()` runs the pane's first
+     * navigation before the picker attaches [pickHandler] — and by the handler
+     * once it is there ([SavedLocations.browserPane]).
+     */
+    private val isBrowserPane: Boolean
+        get() = SavedLocations.browserPane(arguments?.getBoolean(KEY_PICKER) == true, pickHandler != null)
 
     /** Picker mode hides files that cannot be picked; directories stay. */
     var pickFilter: ((Row) -> Boolean)? = null
@@ -159,6 +181,17 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     private val dirs = LinkedHashMap<PathBytes, DirNode>()
     private val expanded = LinkedHashSet<PathBytes>()
+
+    /**
+     * The root rows that are open, by [RootItem.id].  A root row's path is not
+     * its identity: "Device root", "Root (uid 0)" and an Immich place all sit
+     * at `/`, so keying the open state by `expanded` opened (and closed) them
+     * together, and the first tap on one could only collapse (MISSING §4).
+     */
+    private val openRoots = LinkedHashSet<String>()
+
+    /** The "Favourites" row is open (its own state: a tree reset keeps it). */
+    private var favouritesOpen = false
 
     /**
      * Which root row a subtree belongs to: (root path -> kind).  "/" is both
@@ -213,7 +246,17 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      */
     private var pendingScroll: PathBytes? = null
 
+    /**
+     * A file "Show in other pane" asked for: scrolled to once its row exists
+     * and highlighted while its folder is the current one.
+     */
+    private var pendingReveal: PathBytes? = null
+    private var revealed: PathBytes? = null
+
     val selection = Selection()
+
+    /** The row ticked last: the anchor of a range tick ([RangeSelect]). */
+    private var tickAnchor: PathKey? = null
 
     private var sources: List<RootItem> = emptyList()
     private var rows: List<Row> = emptyList()
@@ -317,6 +360,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         NetSession.addListener(this)
 
         pathBar.setOnClickListener { toggleSegments() }
+        // The "N ✓" count: review (and trim) what is ticked.
+        selectionCount.setOnClickListener { showSelectionReview() }
         pathBar.setOnLongClickListener { promptPath(); true }
         view.setOnTouchListener { _, _ -> host.onPaneTouched(paneIndex); false }
 
@@ -405,6 +450,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 Core.main {
                     if (!isAdded || destroyed) return@main
                     sources = sources + hostRoots
+                    // A start folder inside a SAF tree opens its row now that it exists.
+                    if (hostTreeOf(currentDir) >= 0) markRootOpenFor(currentDir)
                     rebuildRows()
                 }
             }
@@ -416,6 +463,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             p = p.parent
         }
         expanded.add(currentDir)
+        markRootOpenFor(currentDir)
         // A start/restored folder can be deep: every directory between it and
         // its root row must be listed, or the tree walk stops before it.
         listChainTo(currentDir)
@@ -600,8 +648,39 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * path: "Device root" and "Root (uid 0)" share `/` (review: the note).
      */
     private fun rootOpen(root: RootItem): Boolean =
-        expanded.contains(root.pathBytes) &&
-            (openedRootKind[root.pathBytes] ?: root.kind) == root.kind
+        if (root.isFavourites) root.favourite == null && favouritesOpen else openRoots.contains(root.id)
+
+    /** The chevron of a root row follows its own open state ([openRoots]). */
+    override fun isRootOpen(root: RootItem): Boolean = rootOpen(root)
+
+    /**
+     * The root row that shows [path] when it is read with [kind] (and, for a
+     * network place, [place]): the SAF host row of its tree, the place's row,
+     * else the longest root row of the same kind containing it.
+     */
+    private fun rootRowFor(kind: Int, place: Place?, path: PathBytes): RootItem? {
+        val tree = hostTreeOf(path)
+        if (tree >= 0) return sources.firstOrNull { it.hostTree == tree }
+        if (kind == Core.KIND_NET) {
+            val id = place?.id ?: return null
+            return sources.firstOrNull { it.kind == Core.KIND_NET && it.placeId == id }
+        }
+        var best: RootItem? = null
+        for (root in sources) {
+            if (root.hostTree >= 0 || root.kind != kind) continue
+            if (!path.startsWith(root.pathBytes)) continue
+            if (best == null || root.pathBytes.bytes.size > best.pathBytes.bytes.size) best = root
+        }
+        return best
+    }
+
+    /** Marks the root row that shows [path] in this pane's current context as open. */
+    private fun markRootOpenFor(path: PathBytes) {
+        val mount = mountOf(path)
+        val kind = if (mount != null) mount.outerKind else kindOf(path)
+        val place = if (kind == Core.KIND_NET) placeFor(mount?.path?.parent ?: path) ?: netPlace else null
+        rootRowFor(kind, place, mount?.path ?: path)?.let { openRoots.add(it.id) }
+    }
 
     /** The root item a path belongs to (longest prefix), for kind bookkeeping. */
     private fun currentRootFor(path: PathBytes): PathBytes {
@@ -691,6 +770,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             }
         }
         expanded.add(key)
+        openRoots.add(root.id)
         currentDir = key
         selection.clear()
         ensureDir(key, force = true)
@@ -711,6 +791,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         dirs.clear()
         expanded.clear()
+        openRoots.clear()
         relistDue.clear()
         selection.clear()
         forgetArchives()
@@ -735,6 +816,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             out.add(Row.ofRoot(RootItem(getString(R.string.search_results, searchRows.size), root.display)))
             for (hit in searchRows) out.add(Row.ofHit(hit, 1))
         } else {
+            // Favourites first, above Internal storage (both panes, the prefs).
+            val favourites = favouriteList()
+            out.add(Row.ofRoot(favouritesHeader(favourites.size)))
+            if (favouritesOpen) for (fav in favourites) out.add(Row.ofRoot(favouriteRow(fav), 1))
             for (root in sources) {
                 out.add(Row.ofRoot(root))
                 if (!rootOpen(root)) continue
@@ -763,6 +848,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             selection.retainVisible(visible)
         }
         partialListing = truncated || (dirs[currentDir]?.model?.isPartial == true)
+        adapter.highlight = revealed?.takeIf { it.parent == currentDir }
         adapter.submit(
             out,
             selection,
@@ -777,9 +863,20 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         progressView.visibility = if (current?.loading == true) View.VISIBLE else View.GONE
         if (::pathText.isInitialized) renderPath()
         renderSelectionCount()
+        // A revealed file: scroll to it once its folder's rows exist.
+        pendingReveal?.let { target ->
+            val idx = rows.indexOfFirst { !it.isRootRow && !it.isSearchRow && it.pathBytes == target }
+            if (idx >= 0) {
+                pendingReveal = null
+                pendingScroll = null
+                (list.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(idx, list.height / 3)
+            } else if (dirs[target.parent ?: PathBytes.ROOT]?.error != null) {
+                pendingReveal = null
+            }
+        }
         // Scroll once the target's row exists (see `pendingScroll`).
         pendingScroll?.let { target ->
-            if (rows.any { it.isDir() && it.pathBytes == target }) {
+            if (Row.indexOfPath(rows, target, dirOnly = true) >= 0) {
                 pendingScroll = null
                 scrollToPath(target)
             } else if (dirs[target]?.error != null) {
@@ -1022,6 +1119,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // this one (see TreeBuilder.chain); a jump to a deep path used to list
         // only the target and render the root rows empty.
         listChainTo(clean)
+        markRootOpenFor(clean)
         pendingScroll = clean
         ensureDir(clean, force = true)
         renderPath()
@@ -1033,7 +1131,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     private fun scrollToPath(path: PathBytes) {
-        val idx = rows.indexOfFirst { it.isDir() && it.pathBytes == path }
+        val idx = Row.indexOfPath(rows, path, dirOnly = true)
         if (idx >= 0) (list.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(idx, 0)
     }
 
@@ -1045,11 +1143,18 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             cancelSearch()
             return
         }
+        if (row.isRootRow && row.root!!.isFavourites) {
+            onFavouriteClick(row.root)
+            return
+        }
         if (row.isRootRow) {
             val root = row.root!!
             val key = root.pathBytes
             if (rootOpen(root)) {
-                expanded.remove(key)
+                openRoots.remove(root.id)
+                // Another open root row at the same path (Device root and Root
+                // share `/`) keeps its own subtree expanded.
+                if (sources.none { it !== root && it.pathBytes == key && rootOpen(it) }) expanded.remove(key)
                 stopWatch(key)
                 selection.clear()
                 // The current folder leaves the closed tree with it, or the
@@ -1309,6 +1414,13 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     override fun onLongClick(row: Row, anchor: View): Boolean {
+        if (row.isRootRow && row.root!!.isFavourites) {
+            // A picker only navigates through favourites: no menu there.
+            val fav = row.root.favourite ?: return false
+            if (!isBrowserPane) return false
+            host.onFavouriteLongPress(this, fav, !row.root.dimmed)
+            return true
+        }
         if (row.isRootRow) {
             // A place the owner added has its own menu (edit / remove).  The
             // built-in comrade place is the app's own root, not the owner's, so
@@ -1323,6 +1435,112 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     override fun isExpanded(path: PathBytes): Boolean = expanded.contains(path)
+
+    /**
+     * A long press on a row's icon: with something ticked it ticks the range
+     * from the last ticked row to this one (same folder, visible rows only);
+     * otherwise it is the row's long press (its menu).
+     */
+    override fun onIconLongClick(row: Row, anchor: View): Boolean {
+        if (selection.isEmpty || row.isRootRow) return onLongClick(row, anchor)
+        tickRangeTo(row)
+        return true
+    }
+
+    private fun tickRangeTo(row: Row) {
+        val ph = pickHandler
+        // A picker that asked for one document has no range (PickSelectRules).
+        if (!PickSelectRules.bulkAllowed(!isBrowserPane, ph?.allowsBulk() == true)) {
+            toast("Pick one file")
+            return
+        }
+        val target = rows.indexOf(row)
+        val anchor = tickAnchor?.takeIf { selection.contains(it.parent, it.name) }
+            ?: selection.all.lastOrNull()?.key
+        val allowed = bulkRowAllowed()
+        val result = RangeSelect.between(rows, anchor, target) { i ->
+            val r = rows[i]
+            !r.isRootRow && !r.isSearchRow && allowed(r)
+        }
+        when (result) {
+            is RangeSelect.Result.Tick -> {
+                for (i in result.indices) {
+                    val r = rows[i]
+                    selection.add(SelectionEntry(r.parentPath, r.rawName, r.isDir(), r.model, r.entryIndex, kindOfSelection(r)))
+                }
+                tickAnchor = PathKey(row.parentPath, row.rawName)
+                renderSelectionCount()
+                adapter.setChecked(selection)
+                pickHandler?.onSelectionChanged()
+            }
+            RangeSelect.Result.OtherFolder -> toast(getString(R.string.range_other_folder))
+            RangeSelect.Result.NoAnchor -> toast(getString(R.string.range_no_anchor))
+        }
+    }
+
+    /**
+     * The selection review (tap on the count): every ticked item with its
+     * folder, each one removable, and "Clear all".
+     */
+    private fun showSelectionReview() {
+        if (selection.isEmpty || !ready()) return
+        val ctx = requireContext()
+        val items = ArrayList(selection.all)
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        lateinit var dialog: AlertDialog
+        val adapterView = object : android.widget.BaseAdapter() {
+            override fun getCount(): Int = items.size
+            override fun getItem(position: Int): Any = items[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                val entry = items[position]
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(20), dp(6), dp(8), dp(6))
+                }
+                val texts = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+                texts.addView(TextView(ctx).apply {
+                    text = entry.name + if (entry.isDir) "/" else ""
+                    textSize = 14f
+                    setTextColor((activity as? BlazerActivity)?.themeColor(R.attr.blazerText) ?: 0xFFFFFFFF.toInt())
+                })
+                texts.addView(TextView(ctx).apply {
+                    text = if (entry.kind == Core.KIND_ROOT) "root:${entry.parent.display}" else Core.displayPath(entry.parent.display)
+                    textSize = 11f
+                    setTextColor((activity as? BlazerActivity)?.themeColor(R.attr.blazerTextSecondary) ?: 0xFFD6F0F5.toInt())
+                })
+                row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(android.widget.ImageView(ctx).apply {
+                    setImageResource(R.drawable.ic_close)
+                    setColorFilter(IconTable.TEAL)
+                    contentDescription = getString(R.string.selection_review_remove)
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    setOnClickListener {
+                        val gone = items.removeAt(position)
+                        if (selection.contains(gone)) selection.toggle(gone)
+                        renderSelectionCount()
+                        adapter.setChecked(selection)
+                        pickHandler?.onSelectionChanged()
+                        if (items.isEmpty()) dialog.dismiss() else {
+                            notifyDataSetChanged()
+                            dialog.setTitle(getString(R.string.selection_review_title, items.size))
+                        }
+                    }
+                }, LinearLayout.LayoutParams(dp(44), dp(44)))
+                return row
+            }
+        }
+        val listView = android.widget.ListView(ctx).apply { adapter = adapterView }
+        dialog = AlertDialog.Builder(ctx)
+            .setTitle(getString(R.string.selection_review_title, items.size))
+            .setView(listView)
+            .setPositiveButton(R.string.action_ok, null)
+            .setNeutralButton(R.string.selection_review_clear) { _, _ -> clearSelection() }
+            .create()
+        dialog.show()
+    }
 
     private fun toggleSelection(row: Row) {
         if (!row.isDir() && pickHandler?.enabled(row) == false) {
@@ -1339,6 +1557,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 kindOfSelection(row),
             )
         )
+        if (selection.contains(row.parentPath, row.rawName)) tickAnchor = PathKey(row.parentPath, row.rawName)
         renderSelectionCount()
         adapter.setChecked(selection)
         pickHandler?.onSelectionChanged()
@@ -1371,6 +1590,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 actions.add(getString(R.string.action_share) to { host.onShareRequested(this, row) })
             }
             actions.add(getString(R.string.action_properties) to { selectOnly(row); host.onPropertiesRequested(this) })
+            addFavouriteAction(row, actions)
+            addOtherPaneAction(row, actions)
             actions.add(getString(R.string.action_copy) to { selectOnly(row); host.onCopyRequested(this, false) })
             if (!row.isDir()) {
                 actions.add(getString(R.string.action_add_to_album) to {
@@ -1394,6 +1615,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             actions.add(getString(R.string.action_share) to { host.onShareRequested(this, row) })
         }
         actions.add(getString(R.string.action_properties) to { selectOnly(row); host.onPropertiesRequested(this) })
+        addFavouriteAction(row, actions)
+        addOtherPaneAction(row, actions)
         if (!inArchive) {
             actions.add(getString(R.string.action_rename) to { selectOnly(row); host.onRenameRequested(this) })
         }
@@ -1458,9 +1681,206 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     // ------------------------------------------------------------------
+    // favourites
+
+    /** The stored favourites (both panes share them through the prefs). */
+    private fun favouriteList(): List<SavedLocation> = SavedLocations.decodeList(prefs.favourites)
+
+    private fun favouritesHeader(count: Int): RootItem = RootItem(
+        getString(R.string.favourites),
+        FAVOURITES_PATH,
+        -1,
+        if (count == 0) getString(R.string.favourites_empty) else resources.getQuantityString(R.plurals.favourites_count, count, count),
+        RootItem.KIND_FAVOURITES,
+    )
+
+    private fun favouriteRow(fav: SavedLocation): RootItem {
+        val gone = !SavedLocations.placeExists(fav, NetSession.places.map { it.id }.toSet())
+        return RootItem(
+            fav.label,
+            fav.path.display,
+            -1,
+            describeSaved(fav),
+            RootItem.KIND_FAVOURITES,
+            null,
+            fav,
+            gone,
+        )
+    }
+
+    private fun onFavouriteClick(root: RootItem) {
+        val fav = root.favourite
+        if (fav == null) {
+            favouritesOpen = !favouritesOpen
+            rebuildRows()
+            return
+        }
+        if (root.dimmed) {
+            toast(getString(R.string.favourite_place_gone))
+            return
+        }
+        if (!openSaved(fav)) toast(getString(R.string.favourite_not_here))
+    }
+
+    /** This folder row as a [SavedLocation], or null when the pane could not come back to it. */
+    fun savedLocationOf(row: Row): SavedLocation? {
+        if (row.isRootRow) return null
+        val kind = kindOfSelection(row)
+        val place = if (kind == Core.KIND_NET) placeFor(row.parentPath) else null
+        if (!SavedLocations.canSave(kind, place?.id, row.isSearchRow, hostTreeOf(row.parentPath) >= 0)) return null
+        return SavedLocation.of(kind, place?.id, row.pathBytes)
+    }
+
+    /** "Add to favourites" / "Remove from favourites" for a folder row (never in a picker). */
+    private fun addFavouriteAction(row: Row, actions: MutableList<Pair<String, () -> Unit>>) {
+        if (!isBrowserPane || !row.isDir() || row.isSearchRow) return
+        val loc = savedLocationOf(row) ?: return
+        val list = favouriteList()
+        if (loc in list) {
+            actions.add(getString(R.string.favourite_remove) to { saveFavourites(SavedLocations.remove(favouriteList(), loc)) })
+        } else {
+            actions.add(getString(R.string.favourite_add) to {
+                val now = favouriteList()
+                if (now.size >= SavedLocations.MAX_FAVOURITES) toast(getString(R.string.favourites_full))
+                else {
+                    saveFavourites(SavedLocations.addFavourite(now, loc))
+                    toast(getString(R.string.favourite_added, loc.label))
+                }
+            })
+        }
+    }
+
+    /**
+     * "Show in other pane": a folder opens there, a file's folder opens there
+     * with the file highlighted.  Search hits too; not inside an archive or a
+     * SAF tree (the other pane could not read them), never in a picker.
+     */
+    private fun addOtherPaneAction(row: Row, actions: MutableList<Pair<String, () -> Unit>>) {
+        if (!isBrowserPane || row.isRootRow) return
+        val kind = kindOfSelection(row)
+        val folder = if (row.isDir()) row.pathBytes else row.parentPath
+        val place = if (kind == Core.KIND_NET) placeFor(row.parentPath) else null
+        if (!SavedLocations.canSave(kind, place?.id, false, hostTreeOf(row.parentPath) >= 0)) return
+        val loc = SavedLocation.of(kind, place?.id, folder)
+        val reveal = if (row.isDir()) null else row.rawName
+        actions.add(getString(R.string.show_in_other_pane) to { host.onShowInOtherPane(this, loc, reveal) })
+    }
+
+    private fun saveFavourites(list: List<SavedLocation>) {
+        prefs.favourites = SavedLocations.encodeList(list)
+        host.onFavouritesChanged()
+    }
+
+    // ------------------------------------------------------------------
+    // recent locations
+
+    /** The folder waiting out [SavedLocations.RECENT_DWELL_MS] before it counts as visited. */
+    private var recentDue: SavedLocation? = null
+
+    private val recentCheck = Runnable {
+        val due = recentDue ?: return@Runnable
+        recentDue = null
+        // Re-checked here: the gate may have become known after scheduling.
+        if (!isBrowserPane) return@Runnable
+        if (!ready() || isSearching() || dirs[currentDir]?.error != null) return@Runnable
+        if (currentSaved() != due) return@Runnable
+        val live = NetSession.places.map { it.id }.toSet()
+        val now = SavedLocations.dropRemovedPlaces(SavedLocations.decodeList(prefs.recentLocations), live)
+        prefs.recentLocations = SavedLocations.encodeList(SavedLocations.pushRecent(now, due))
+    }
+
+    /**
+     * A folder becomes a recent location once it stayed the current one for a
+     * moment; folders only passed through on the way down do not.  The browser
+     * only: a picker never writes the list.
+     */
+    private fun scheduleRecent() {
+        if (!isBrowserPane || !ready()) return
+        val loc = currentSaved() ?: return
+        if (loc == recentDue) return
+        recentDue = loc
+        handler.removeCallbacks(recentCheck)
+        handler.postDelayed(recentCheck, SavedLocations.RECENT_DWELL_MS)
+    }
+
+    /** The current folder as a [SavedLocation], or null where the pane could not come back. */
+    fun currentSaved(): SavedLocation? {
+        if (!this::currentDir.isInitialized) return null
+        val kind = currentKind()
+        val place = if (kind == Core.KIND_NET) placeFor(currentDir) else null
+        if (!SavedLocations.canSave(kind, place?.id, false, hostTreeOf(currentDir) >= 0)) return null
+        return SavedLocation.of(kind, place?.id, currentDir)
+    }
+
+    /** The favourites changed elsewhere (the other pane, the menu): show them again. */
+    fun reloadFavourites() {
+        if (ready()) rebuildRows()
+    }
+
+    /** Second line of a saved folder: where it is (place, `root:`, storage path). */
+    fun describeSaved(loc: SavedLocation): String = when (loc.kind) {
+        Core.KIND_NET -> {
+            val place = NetSession.place(loc.placeId)
+            if (place == null) getString(R.string.favourite_place_removed, loc.path.display)
+            else "${place.label}:${loc.path.display}"
+        }
+        Core.KIND_ROOT -> "root:${loc.path.display}"
+        else -> Core.displayPath(loc.path.display)
+    }
+
+    /**
+     * Opens a saved folder in this pane like a root row: the root row that
+     * shows it (same kind, same place) becomes the context, every folder from
+     * it down to [loc] is listed, and [loc] becomes the current folder.
+     * False when this pane has no row for it (a removed place, or a picker
+     * that does not offer the place) — nothing changes then.
+     */
+    fun openSaved(loc: SavedLocation, reveal: ByteArray? = null): Boolean {
+        if (!ready()) return false
+        val place = if (loc.isNet) NetSession.place(loc.placeId) ?: return false else null
+        val clean = PathRules.canonicalizeBytes(loc.path.bytes)?.let { PathBytes.of(it) } ?: return false
+        val root = rootRowFor(loc.kind, place, clean) ?: return false
+        val kind = loc.kind
+        val key = root.pathBytes
+        cancelSearch()
+        // Same reset rule as tapping the root row (openRoot): another kind or
+        // another place at these paths means other listings.
+        val chain = TreeBuilder.chain(key, clean)
+        val otherPlace = place != null && netPlace != null && netPlace?.id != place.id
+        val previous = openedRootKind[key]
+        val staleKind = chain.any { d -> dirs[d]?.kind?.let { it != kind } == true } ||
+            dirs[clean]?.kind?.let { it != kind } == true
+        if ((previous != null && previous != kind) || otherPlace || staleKind) resetTree()
+        openedRootKind.clear()
+        openedRootKind[key] = kind
+        netPlace = place
+        if (place != null && !NetSession.isConnected(place)) NetSession.warmPlace(place)
+        openRoots.add(root.id)
+        expanded.add(key)
+        selection.clear()
+        currentDir = clean
+        for (dir in chain) {
+            expanded.add(dir)
+            if (dir != clean) ensureDir(dir, force = false)
+        }
+        expanded.add(clean)
+        pendingScroll = clean
+        revealed = reveal?.let { clean.child(it) }
+        pendingReveal = revealed
+        ensureDir(clean, force = true)
+        syncWatch(clean)
+        rebuildRows()
+        renderPath()
+        pickHandler?.onFolderChanged(clean)
+        host.onPaneTouched(paneIndex)
+        return true
+    }
+
+    // ------------------------------------------------------------------
     // path bar
 
     private fun renderPath() {
+        scheduleRecent()
         val kind = currentKind()
         val place = if (kind == Core.KIND_NET) placeFor(currentDir) else null
         val mount = if (kind == Core.KIND_ARCHIVE) mountOf(currentDir) else null
@@ -1918,6 +2338,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     fun up(): Boolean {
         val atRoot = sources.any { it.pathBytes == currentDir }
         if (atRoot && currentKind() != Core.KIND_NET) {
+            openRootRowAt(currentDir)?.let { openRoots.remove(it.id) }
             expanded.remove(currentDir)
             stopWatch(currentDir)
             selection.clear()
@@ -1946,13 +2367,14 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             searchOpen = isSearching(),
             hasSelection = !selection.isEmpty,
             atRootRow = atRoot,
-            rootExpanded = atRoot && expanded.contains(currentDir),
+            rootExpanded = atRoot && openRootRowAt(currentDir) != null,
             hasParent = currentDir.parent != null,
         )
         when (step) {
             BackRules.Step.CLOSE_SEARCH -> cancelSearch()
             BackRules.Step.CLEAR_SELECTION -> clearSelection()
             BackRules.Step.COLLAPSE_ROOT -> {
+                openRootRowAt(currentDir)?.let { openRoots.remove(it.id) }
                 expanded.removeAll { it.startsWith(currentDir) }
                 stopWatch(currentDir)
                 rebuildRows()
@@ -1964,6 +2386,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         return true
     }
+
+    /** The open root row whose own folder is [path] in this pane's context, or null. */
+    private fun openRootRowAt(path: PathBytes): RootItem? =
+        sources.firstOrNull { it.pathBytes == path && rootOpen(it) }
 
     /** Collapse the current folder (and everything open below it); its parent becomes current. */
     private fun collapseUp() {
@@ -1982,7 +2408,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         rebuildRows()
         renderPath()
         // Keep the folder just left in view: it is where the eye is.
-        val idx = rows.indexOfFirst { it.pathBytes == leaving }
+        val idx = Row.indexOfPath(rows, leaving, dirOnly = false)
         if (idx >= 0) list.scrollToPosition(idx) else scrollToPath(parent)
     }
 
@@ -2194,6 +2620,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     // ------------------------------------------------------------------
     // properties
 
+    /**
+     * The bridge location a checksum reads [target] from (its own backend),
+     * or null where the bridge cannot read it (a SAF host tree).
+     */
+    fun checksumLocation(target: SelectionEntry): ByteArray? {
+        if (target.isDir || hostTreeOf(target.pathBytes) >= 0 || target.kind == Core.KIND_HOST) return null
+        return runCatching { locationFor(target.kind, target.pathBytes) }.getOrNull()
+    }
+
     fun loadProperties(target: SelectionEntry, recursive: Boolean, done: (PropertiesRecord?) -> Unit) {
         if (hostTreeOf(target.pathBytes) >= 0) {
             done(null)
@@ -2267,6 +2702,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         private const val KEY_CURRENT = "current"
         private const val KEY_CURRENT_BYTES = "current_bytes"
         private const val KEY_INDEX = "pane_index"
+        private const val KEY_PICKER = "pane_picker"
         private const val POLL_MS = 500L
         private const val DEBOUNCE_MS = 250L
         private const val SEARCH_LIMIT = 5000
@@ -2275,12 +2711,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         /** `FsErrorKind::PasswordRequired`'s stable code. */
         const val ERR_PASSWORD_REQUIRED = 13
         const val DEFAULT_DIR = "/storage/emulated/0"
+        /** Not a real folder: the "Favourites" header row's path. */
+        private const val FAVOURITES_PATH = "//favourites"
 
-        fun newInstance(index: Int, start: String?): PaneFragment {
+        fun newInstance(index: Int, start: String?, picker: Boolean): PaneFragment {
             val f = PaneFragment()
             f.paneIndex = index
             val args = Bundle()
             args.putInt(KEY_INDEX, index)
+            args.putBoolean(KEY_PICKER, picker)
             if (start != null) args.putString(KEY_CURRENT, start)
             f.arguments = args
             return f

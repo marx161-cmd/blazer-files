@@ -58,7 +58,8 @@
     <string name="select_by_pattern">Select by pattern…</string>
     <string name="select_invert">Invert selection</string>
     <string name="select_pattern_hint">*.jpg, IMG_202?_*, or part of a name</string>
-    <string name="select_pattern_none">Nothing here matches</string>
+    <string name="select_pattern_none">Nothing in %1$s matches</string>
+    <string name="select_pattern_title">Select in %1$s</string>
     <plurals name="select_pattern_count">
         <item quantity="one">%d item selected</item>
         <item quantity="other">%d items selected</item>
@@ -306,4 +307,57 @@
     <string name="sorter_preview_gone">The preview is out of date: %1$s</string>
     <string name="chooser_use_folder">Use this folder</string>
     <string name="chooser_unreadable">(cannot read this folder)</string>
+    <!-- Round 3: favourites -->
+    <string name="favourites">Favourites</string>
+    <string name="favourites_empty">Long-press a folder → Add to favourites</string>
+    <plurals name="favourites_count">
+        <item quantity="one">%1$d folder</item>
+        <item quantity="other">%1$d folders</item>
+    </plurals>
+    <string name="favourite_add">Add to favourites</string>
+    <string name="favourite_remove">Remove from favourites</string>
+    <string name="favourite_added">“%1$s” is a favourite now</string>
+    <string name="favourites_full">Favourites are full (100)</string>
+    <string name="favourite_move_up">Move up</string>
+    <string name="favourite_move_down">Move down</string>
+    <string name="favourite_place_removed">removed place · %1$s</string>
+    <string name="favourite_place_gone">Its place was removed: long-press → Remove</string>
+    <string name="favourite_not_here">This folder cannot be opened here</string>
+    <string name="show_in_other_pane">Show in other pane</string>
+    <!-- Round 3: selection -->
+    <string name="range_no_anchor">Tick a row first, then long-press another row\'s icon</string>
+    <string name="range_other_folder">A range stays in one folder: tick a row of this folder first</string>
+    <string name="selection_review_title">Ticked: %1$d</string>
+    <string name="selection_review_clear">Clear all</string>
+    <string name="selection_review_remove">Untick</string>
+    <!-- Round 3: retry unfinished -->
+    <string name="retry_these">Retry these</string>
+    <plurals name="retry_errors">
+        <item quantity="one">%1$d item failed and was skipped.</item>
+        <item quantity="other">%1$d items failed and were skipped.</item>
+    </plurals>
+    <plurals name="retry_not_completed">
+        <item quantity="one">Not completed (%1$d):</item>
+        <item quantity="other">Not completed (%1$d):</item>
+    </plurals>
+    <string name="retry_to">to %1$s</string>
+    <string name="retry_by_hand_copy">not retried: %1$s (copy it again by hand)</string>
+    <string name="retry_by_hand_move">not retried: %1$s (move it again by hand)</string>
+    <string name="retry_unknown_job">The core no longer knows this job, so it cannot tell which items are missing. Copy them again by hand.</string>
+    <string name="retry_cannot_tell">More changes than the core keeps: it cannot tell which items are missing. Copy them again.</string>
+    <!-- Round 3: properties -->
+    <string name="props_copied">%1$s copied</string>
+    <string name="props_checksum">Checksum</string>
+    <string name="props_checksum_progress">%1$s of %2$s</string>
+    <string name="exif_title">Photo</string>
+    <string name="exif_date">Date taken</string>
+    <string name="exif_camera">Camera</string>
+    <string name="exif_dimensions">Dimensions</string>
+    <string name="exif_gps">GPS</string>
+    <string name="exif_gps_hidden">yes (tap to show)</string>
+    <string name="exif_gps_none">no</string>
+    <!-- Round 3: recent locations -->
+    <string name="recent_title">Recent</string>
+    <string name="recent_empty">No recent folders yet</string>
+    <string name="recent_clear">Clear</string>
 </resources>

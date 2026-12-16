@@ -22,22 +22,42 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
       open until the job succeeded)
 - [x] Back goes up a folder (2026-12-16: search, ticks, up the tree, leave;
       no setting — twig's "Up then close" is the fixed behaviour). S
-- [ ] Recent locations. S
-- [ ] "Show in other pane". S
-- [ ] Long-press range tick, folder tick cycle, tap the count to review the
-      selection. S
+- [x] Recent locations. S (2026-12-16: overflow "Recent", 15, dwell 1.5 s,
+      both panes, persisted; not in the picker)
+- [x] "Show in other pane". S (2026-12-16: row menu; folder opens, a file's
+      folder opens with the file highlighted; switches to dual)
+- [x] Long-press range tick, tap the count to review the selection. S
+      (2026-12-16: icon long-press with ticks = range in the same folder; count
+      tap = review list with untick + Clear all)
+- [ ] Folder tick cycle (twig's folder -> contents -> none). S — not built:
+      our folder tick stays as it is (round-3 decision)
 - [x] Select by pattern / invert selection (new in twig). S (2026-12-16)
 - [x] Scrollbar drag-to-scroll (new in twig; ours is display-only,
       `res/layout/fragment_pane.xml:82`). S (2026-12-16: `ui/FastScrollBar.kt`)
 - [x] APK opens as an archive (new in twig). S (2026-12-16: row menu "Open as
       archive" for .apk/.apks/.xapk/.jar; fs-archive reads them as zip)
-- [ ] "Retry unfinished items" after a failed transfer. S
+- [x] "Retry unfinished items" after a failed transfer. S (2026-12-16:
+      `logic/RetryRules.kt`; move exact, copy files exact, conflicts asked
+      again — the engine has no submit-time policy. Fix round: a retry is
+      offered only for items it redoes exactly; same-name sources of one job
+      and a forgotten job's list = "cannot tell")
+- [ ] Retry cannot redo a folder exactly when it arrived under a "Keep both"
+      name or merged into a folder the destination already held (or the
+      submit-time probe could not tell): it is listed "not retried … by
+      hand". Redoing only its missing children needs a per-item result from
+      the core (the change list never names a child that failed). M, core
+- [ ] Retry: same-name sources of one copy (search hits `A/x.jpg`, `B/x.jpg`)
+      are never retried automatically, for the same reason. S once the core
+      reports per-item results
 - [ ] Copy confirm shows planned size. S
-- [ ] Favourites (with reorder). M
+- [x] Favourites (with reorder). M (2026-12-16: root row at the top,
+      Move up/down/Remove, removed places greyed; read-only in the picker)
 - [ ] Grid view for media in the pane. M
 - [ ] Row extras: folder counts, permissions column. M
-- [ ] Properties: tabbed card, hash (core `fs-query/src/checksum.rs` exists,
-      not bridged), EXIF, tap-to-copy. M
+- [x] Properties: hash, EXIF, tap-to-copy. M (2026-12-16: BLAKE3 / SHA-256
+      via `rust-jni/src/hashing.rs` with progress + cancel; EXIF basics for
+      local images, GPS behind a tap; tap a value copies it)
+- [ ] Properties: tabbed card layout (still one scrolling card). S
 - [ ] Edit permissions / owner (new in twig; core has `Backend::set_attrs`). M
 - [ ] Sort per folder, folder order. S-M
 - [ ] Duplicate, batch / regex rename. M
@@ -133,8 +153,8 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 - [ ] Own-data guard: a hard link to a secret file placed elsewhere is not detected. S
 - [ ] The picker's own write grant for OPEN_DOCUMENT results on root rows is unchanged (caller asked). review
 
-- [ ] Immich root row shares pane path `/` with Device root / Root: chevrons
-      open together (`ui/PaneFragment.kt:587-589`). S
+- [x] Immich root row shares pane path `/` with Device root / Root: chevrons
+      open together. S (2026-12-16: root rows open by their own id)
 - [x] 2026-12-16 (round 3, `e08776a`, `aeea505`): case-only rename over SFTP on case-insensitive
       servers (listing + attrs prove target == source; posix-rename or two-step via temp); local
       case-only rename verified by reading the folder, two-step repair with way back
@@ -152,8 +172,9 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 - [x] 2026-12-16 (round 3, `5f9649a`): share discovery pages through `ERROR_MORE_DATA` + resume and
       retries an overflowing reply once with 1 MiB. Limit: smb-rs gives no pipe READ, so a Samba list
       over 1 MiB still fails (typed error, "type the share name").
-- [ ] A cut can survive a paste finished while the pane was stopped; alias
-      paths compare bytes (`logic/FileClipboard.kt:129`). S
+- [x] A cut can survive a paste finished while the pane was stopped. S
+      (2026-12-16: `releaseStalePaste` reads the Transfers outcome)
+- [ ] Cut/paste alias paths compare bytes (`logic/FileClipboard.kt`). S
 - [ ] Network-places minors: `provider/ProviderIo.kt:191`,
       `ui/NetSession.kt:271-287`. S
 - [x] 2026-12-16 (round 3, `419df7b`): Immich Year/Month folder times = local midnight (show 00:00).
@@ -195,6 +216,10 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       `.apk` (installer); Share of several files; "Open as archive" on an APK; scrollbar thumb drag on a
       big folder; Select by pattern / Invert; picker single GET_CONTENT + All returns one file; a root-row
       Open sends no write grant (unit-tested; provider refusal of own data IS phone-proven).
+- [ ] Round 3 fix round (2026-12-16), not run on the phone: retry dialog (new folder retried, Keep-both
+      folder listed "not retried"), picker never adds to Recent, opening a favourite scrolls to the real
+      folder, "Select in <folder>" title + "Nothing in <folder> matches", checksum on a symlink/FIFO refused,
+      checksum stops when the screen is destroyed mid-run.
 - [ ] Round 2 (2026-12-16), not run on the phone: Advanced fields other than folder exclude (patterns,
       RegEx switch refusal, size, max age, hidden, several sources, mirror); Duplicate / Undo delete;
       Import (incl. refused rules); min-age wake-up on arrival; journal prune; two-source Delete rule with

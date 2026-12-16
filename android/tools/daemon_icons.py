@@ -70,6 +70,8 @@ SOURCES = {
     "resume": "actions/media-playback-start.svg",
     "replace": "actions/edit-find-replace.svg",
     "share": "actions/document-share.svg",
+    "bookmark": "actions/bookmarks.svg",
+    "recent": "actions/document-open-recent.svg",
 }
 
 WHITE = "#FFFFFFFF"

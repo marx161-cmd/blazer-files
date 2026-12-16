@@ -142,4 +142,51 @@ class FileClipboardTest {
         assertFalse(FileClipboard.wouldNestInto(folderA))
         assertFalse(FileClipboard.wouldNestInto(PathBytes("/ab".toByteArray())))
     }
+
+    // -- MISSING §4: a cut pasted while the screen was stopped ---------------
+
+    @Test fun releaseStalePaste_clears_a_cut_whose_evicted_paste_ended_done() {
+        val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.markPasteSubmitted(21L, g)
+        assertTrue(FileClipboard.releaseStalePaste({ false }) { id -> if (id == 21L) JobSnapshot.STATE_DONE else null })
+        assertFalse(FileClipboard.hasPendingPaste())
+        assertTrue("the moved sources are gone: the cut must go too", FileClipboard.isEmpty())
+    }
+
+    @Test fun releaseStalePaste_keeps_a_copy_after_a_done_paste() {
+        val g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), false)
+        FileClipboard.markPasteSubmitted(22L, g)
+        FileClipboard.releaseStalePaste({ false }) { JobSnapshot.STATE_DONE }
+        assertFalse(FileClipboard.hasPendingPaste())
+        assertNotNull(FileClipboard.snapshot())
+    }
+
+    @Test fun releaseStalePaste_keeps_a_cut_after_a_failed_or_unknown_paste() {
+        var g = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.markPasteSubmitted(23L, g)
+        assertTrue(FileClipboard.releaseStalePaste({ false }) { JobSnapshot.STATE_FAILED })
+        assertNotNull(FileClipboard.snapshot())
+        g = FileClipboard.snapshot()!!.generation
+        FileClipboard.markPasteSubmitted(24L, g)
+        assertTrue(FileClipboard.releaseStalePaste({ false }) { null })
+        assertFalse(FileClipboard.hasPendingPaste())
+        assertNotNull(FileClipboard.snapshot())
+    }
+
+    @Test fun releaseStalePaste_done_of_an_older_cut_keeps_the_newer_clipboard() {
+        val old = FileClipboard.put(listOf(entry(folderA, "x")), listOf(byteArrayOf(1)), true)
+        FileClipboard.markPasteSubmitted(25L, old)
+        FileClipboard.put(listOf(entry(folderB, "y")), listOf(byteArrayOf(2)), true)
+        FileClipboard.releaseStalePaste({ false }) { JobSnapshot.STATE_DONE }
+        assertEquals("y", FileClipboard.snapshot()!!.entries[0].name)
+    }
+
+    @Test fun root_rows_at_one_path_have_their_own_identity() {
+        val device = dev.blazer.files.ui.RootItem("Device root", "/")
+        val root = dev.blazer.files.ui.RootItem("Root", "/", -1, null, 2)
+        val immich = dev.blazer.files.ui.RootItem("Immich", "/", -1, null, 3, 101)
+        val other = dev.blazer.files.ui.RootItem("Immich 2", "/", -1, null, 3, 102)
+        assertEquals(4, setOf(device.id, root.id, immich.id, other.id).size)
+        assertEquals(device.id, dev.blazer.files.ui.RootItem("again", "/").id)
+    }
 }

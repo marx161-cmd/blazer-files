@@ -174,6 +174,27 @@ object NativeBridge {
     external fun nativeJobCancel(ctx: Long, job: Long): Int
     external fun nativeJobResults(ctx: Long, job: Long): ByteArray?
     external fun nativeJobError(ctx: Long, job: Long): ByteArray?
+
+    /**
+     * 1 when the job's changed-path list ([nativeJobResults]) was cut at the
+     * core's cap, 0 when complete, -1 when it cannot tell: a closed context or
+     * a job the core does not know (`job_extras.rs`).  Only 0 lets a retry
+     * be derived from the list ([dev.blazer.files.logic.RetryRules]).
+     */
+    external fun nativeJobResultsTruncated(ctx: Long, job: Long): Int
+
+    // -- checksums on demand (rust-jni hashing.rs, round 3) -------------------
+
+    /** Starts BLAKE3 / SHA-256 ([dev.blazer.files.logic.PropertyFacts] bits) of [location]; id > 0 or a negative code. */
+    external fun nativeChecksumStart(ctx: Long, location: ByteArray, algos: Int): Long
+
+    /** The session's status record (`PropertyFacts.decodeStatus`), null for an unknown id. */
+    external fun nativeChecksumPoll(id: Long): ByteArray?
+
+    external fun nativeChecksumCancel(id: Long)
+
+    /** Cancels and forgets the session. */
+    external fun nativeChecksumFree(id: Long)
     external fun nativeJobForget(ctx: Long, job: Long): Int
 
     // archives as folders (location tag 4)

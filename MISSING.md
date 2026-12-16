@@ -148,6 +148,11 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 ## 4. Known defects
 
+- [ ] Recent list: `/sdcard` is labelled "0" (last path segment); the other pane's start folder is
+      listed first at app start. S
+- [ ] Row menu / toolbar "Pane" in dual mode did not go back to one pane on a tap at the hidden
+      display (not re-checked; may be a missed tap). S
+
 - [ ] Comrade test runs: 2 `ArchiveUiTest` + 2 rust-jni `archive_abi` tests fail while `/home` is over
       98 % full (fs-archive's free-space floor); they pass on tmpfs. Not a code defect.
 - [ ] Own-data guard: a hard link to a secret file placed elsewhere is not detected. S
@@ -212,14 +217,20 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 - [ ] Sorter: start after reboot with an active rule, 6 h catch-up, Copy rules
       on arrival, arrivals in subfolders.
 - [ ] Find shares with a typed password on a new place.
-- [ ] Round 1 (2026-12-16), not run on the phone: Open on Root / Termux / SFTP / SMB rows and on an
-      `.apk` (installer); Share of several files; "Open as archive" on an APK; scrollbar thumb drag on a
-      big folder; Select by pattern / Invert; picker single GET_CONTENT + All returns one file; a root-row
-      Open sends no write grant (unit-tested; provider refusal of own data IS phone-proven).
-- [ ] Round 3 fix round (2026-12-16), not run on the phone: retry dialog (new folder retried, Keep-both
-      folder listed "not retried"), picker never adds to Recent, opening a favourite scrolls to the real
-      folder, "Select in <folder>" title + "Nothing in <folder> matches", checksum on a symlink/FIFO refused,
-      checksum stops when the screen is destroyed mid-run.
+- [ ] Round 1 (2026-12-16), still not run on the phone: Open on a Root (uid 0) row file and on an SMB
+      file; Share of several files; picker single GET_CONTENT returning its one file to a real caller.
+      (PASS 12-16 19:55: Termux-home Open read-only, SFTP Open, APK tap -> installer chooser read-only,
+      "Open as archive" on an APK, scrollbar drag, Select by pattern, Invert, picker "All" refused.)
+- [ ] Round 3 (2026-12-16), not run on the phone: retry dialog (new folder retried, Keep-both folder
+      listed "not retried"); picker never adds to Recent; checksum on a symlink/FIFO refused and stopped
+      on destroy; EXIF + GPS tap-to-copy; favourites Move up/down/Remove and a greyed entry of a removed
+      place; Show in other pane on a FILE (highlight); cut cleared after a background paste; SFTP append
+      (`wa`) through the provider; SMB hidden flag and share list on DDRXT4; idle close + reconnect after
+      11 min; Immich year/month folder times (dual pane cut the text off); SMB append write test (then
+      lift the refusal in `rust-jni/src/doc.rs` + `DocumentOps.appendProblem`).
+      (PASS 12-16 20:45: Add to favourites + open scrolls to the real folder, case-only rename on
+      /sdcard, Properties SHA-256 == `sha256sum`, range tick + review list untick, Recent list,
+      "Select in <folder>" title, Show in other pane on a folder, Immich row expands alone.)
 - [ ] Round 2 (2026-12-16), not run on the phone: Advanced fields other than folder exclude (patterns,
       RegEx switch refusal, size, max age, hidden, several sources, mirror); Duplicate / Undo delete;
       Import (incl. refused rules); min-age wake-up on arrival; journal prune; two-source Delete rule with

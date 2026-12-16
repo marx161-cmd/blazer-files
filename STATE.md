@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-16 18:45 by Claude Code (rounds 1 + 2 installed). Before: 2026-12-16 17:45 (MISSING.md). Before: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
+Last updated: 2026-12-16 20:50 by Claude Code (round 3 installed). Before: 2026-12-16 18:45 (rounds 1 + 2 installed). Before: 2026-12-16 17:45 (MISSING.md). Before: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -23,6 +23,33 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Round 3 (2026-12-16 late evening, Claude Code + Opus agents) — INSTALLED, on `main`, NOT pushed
+
+Owner go 2026-12-16 ("go ahead"): phone checks, small defects batch, small browser additions.
+- **Installed build:** `6c21ef9`, vc 3700, md5 `3d6dcd3f…`, 22,829,137 B, installed 20:30:26 as `/data` update.
+  Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-6c21ef9-3d6dcd3f.apk`. Way back: the round-2 build
+  `blazer-0.2-system-0238c01-5769e687.apk` (same folder). Next OTA must stage vc > 3700.
+- **Core (fs-net / fs-local / fs-backend):** case-only rename (local: verified, two-step through
+  `.blazer-case-<pid>-<seq>-<original>`, restored on the next listing if interrupted; SFTP: only when the
+  listing proves old == new file); SMB hidden flag; idle network connections closed after 10 min (never
+  blocks the caller: try_lock + drop on a detached thread); `.blazer-bak-*` leftovers settled
+  (`fs-net/src/leftovers.rs`; a superseded backup with a missing target is KEPT, never restored);
+  share discovery pages, incomplete list = error; SFTP append (`wa`), SMB + Immich append still refused
+  (core `rust-jni/src/doc.rs` and provider `DocumentOps.appendProblem(kind, proto)`); Immich folder times.
+- **Browser:** Favourites root row (long-press folder -> Add to favourites; Move up/down/Remove; store
+  `logic/SavedLocations.kt` = kind:placeId:path, no secrets); Recent (⋮ menu, 15, not in the picker);
+  Show in other pane; icon long-press = range tick; tap the count = review list; Retry unfinished
+  (`logic/RetryRules.kt`: only items it can redo exactly, rest listed "not retried"); Properties: tap to
+  copy, BLAKE3 / SHA-256 (`rust-jni/src/hashing.rs`, regular files only), EXIF with GPS on tap; root rows
+  open by their own identity; cut cleared after a finished paste; "Select in <folder>" dialog title.
+- **Reviews:** two read-only Opus reviews, 2 MUST (idle SMB close could block any call 30 s+; folder retry
+  could merge into the user's own folder) + 5 SHOULD, all fixed before merge.
+- **Tests:** rust workspace 496 pass / 0 fail; rust-jni 85 pass; gradle `:app:testDevDebugUnitTest` 442
+  run, 0 fail, 1 skipped; `assembleSystemRelease` + `lintSystemRelease` exit 0.
+- **Phone (hidden display), PASS:** see MISSING.md §5 (two PASS lines). 0 crash-log entries.
+- **Open:** MISSING.md §5 "Round 3 … not run on the phone", §4 (retry of renamed folders needs a per-item
+  result from the core; kept backups not shown in the UI).
 
 ## Rounds 1 + 2 (2026-12-16 evening, Claude Code + Opus agents) — INSTALLED, on `main`, not pushed
 

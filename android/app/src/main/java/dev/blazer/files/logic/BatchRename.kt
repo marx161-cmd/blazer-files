@@ -170,7 +170,8 @@ object BatchRename {
         return Result.Preview(lines)
     }
 
-    private val TOKEN = Regex("\\{[^{}]*}")
+    // Android's ICU regex rejects an unescaped `}` or `{` (the JVM accepts it): escape every brace.
+    private val TOKEN = Regex("\\{[^\\{\\}]*\\}")
     private val KNOWN = setOf("{name}", "{ext}", "{n}")
 
     private fun unknownToken(pattern: String): String? =

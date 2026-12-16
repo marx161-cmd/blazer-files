@@ -52,6 +52,7 @@ import dev.blazer.files.logic.Place
 import dev.blazer.files.logic.PlaceError
 import dev.blazer.files.logic.PlaceField
 import dev.blazer.files.logic.PlaceStore
+import dev.blazer.files.logic.PropertyFacts
 import dev.blazer.files.logic.Proto
 import dev.blazer.files.logic.RetryRules
 import dev.blazer.files.logic.SavedLocation
@@ -1966,61 +1967,283 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         recreate()
     }
 
+    /**
+     * The Properties / Info card: one line per value — a tap copies the value
+     * (toast) — then, for a file, checksums on demand (BLAKE3 / SHA-256 through
+     * the file's own backend, progress, cancelled when the card closes) and,
+     * for a local image, the EXIF basics (GPS coordinates only after a tap).
+     */
     private fun showProperties(source: PaneFragment, target: SelectionEntry) {
-        val view = LayoutInflater.from(this).inflate(android.R.layout.simple_list_item_1, null) as TextView
-        view.setPadding(48, 32, 48, 16)
-        view.text = getString(R.string.props_computing)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(12), dp(24), dp(4))
+        }
+        val facts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(facts)
+        facts.addView(propLine(getString(R.string.props_computing)))
+        val scroll = android.widget.ScrollView(this).apply { addView(box) }
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.props_title)
-            .setView(view)
+            .setView(scroll)
             .setPositiveButton(R.string.action_ok, null)
             .create()
+        val checksum = ChecksumRun(dialog)
+        dialog.setOnDismissListener { checksum.stop() }
         dialog.show()
 
-        fun describe(record: PropertiesRecord?): String {
-            if (record == null) return getString(R.string.error_generic)
-            val sb = StringBuilder()
-            sb.append(getString(R.string.props_name)).append(": ").append(record.name).append('\n')
-            sb.append(getString(R.string.props_path)).append(": ").append(target.displayPath).append('\n')
-            sb.append(getString(R.string.props_type)).append(": ")
-                .append(Format.typeLabel(record.entry.effectiveKind)).append('\n')
+        fun rows(record: PropertiesRecord): List<Pair<String, String>> {
+            val out = ArrayList<Pair<String, String>>()
+            out.add(getString(R.string.props_name) to record.name)
+            out.add(getString(R.string.props_path) to target.displayPath)
+            out.add(getString(R.string.props_type) to Format.typeLabel(record.entry.effectiveKind))
             if (record.isDir) {
                 if (record.isRecursive) {
-                    sb.append(getString(R.string.props_contains)).append(": ")
-                        .append(record.files).append(" files, ").append(record.dirs).append(" folders\n")
-                    sb.append(getString(R.string.props_recursive_size)).append(": ")
-                        .append(Format.size(record.apparent)).append(" (").append(Format.size(record.allocated))
-                        .append(" on disk)\n")
+                    out.add(getString(R.string.props_contains) to "${record.files} files, ${record.dirs} folders")
+                    out.add(
+                        getString(R.string.props_recursive_size) to
+                            "${Format.size(record.apparent)} (${Format.size(record.allocated)} on disk)"
+                    )
                 }
             } else {
-                sb.append(getString(R.string.props_size)).append(": ")
-                    .append(Format.size(record.entry.size)).append('\n')
-                record.entry.mtimeNs?.let {
-                    sb.append(getString(R.string.props_modified)).append(": ")
-                        .append(Format.date(it)).append('\n')
-                }
-                record.entry.btimeNs?.let {
-                    sb.append(getString(R.string.props_created)).append(": ")
-                        .append(Format.date(it)).append('\n')
-                }
-                record.entry.atimeNs?.let {
-                    sb.append(getString(R.string.props_accessed)).append(": ")
-                        .append(Format.date(it)).append('\n')
-                }
+                out.add(getString(R.string.props_size) to Format.size(record.entry.size))
+                record.entry.mtimeNs?.let { out.add(getString(R.string.props_modified) to Format.date(it)) }
+                record.entry.btimeNs?.let { out.add(getString(R.string.props_created) to Format.date(it)) }
+                record.entry.atimeNs?.let { out.add(getString(R.string.props_accessed) to Format.date(it)) }
             }
-            record.entry.mode?.let {
-                sb.append(getString(R.string.props_mode)).append(": ").append(Format.octal(it)).append(' ')
-                    .append(Format.mode(it)).append('\n')
-            }
-            record.entry.uid?.let { uid ->
-                sb.append(getString(R.string.props_owner)).append(": ").append(uid)
-                    .append(':').append(record.entry.gid ?: 0).append('\n')
-            }
-            return sb.toString()
+            record.entry.mode?.let { out.add(getString(R.string.props_mode) to "${Format.octal(it)} ${Format.mode(it)}") }
+            record.entry.uid?.let { uid -> out.add(getString(R.string.props_owner) to "$uid:${record.entry.gid ?: 0}") }
+            return out
         }
 
         source.loadProperties(target, true) { record ->
-            if (!isFinishing) view.text = describe(record)
+            if (isFinishing || !dialog.isShowing) return@loadProperties
+            facts.removeAllViews()
+            if (record == null) {
+                facts.addView(propLine(getString(R.string.error_generic)))
+                return@loadProperties
+            }
+            for ((label, value) in rows(record)) facts.addView(propLine(label, value))
+            if (record.isDir) return@loadProperties
+            source.checksumLocation(target)?.let { loc -> box.addView(checksum.panel(target.kind, loc)) }
+            if (target.kind == Core.KIND_LOCAL && PropertyFacts.isExifImage(target.name)) addExif(box, target, dialog)
+        }
+    }
+
+    /**
+     * One line of the card.  With a [value] it copies the value on a tap; with
+     * a [secret] the first tap shows it (GPS coordinates) and the next copies it.
+     */
+    private fun propLine(label: String, value: String? = null, secret: String? = null): TextView {
+        val tv = TextView(this)
+        tv.textSize = 14f
+        tv.setPadding(0, dp(3), 0, dp(3))
+        tv.setTextColor(themeColor(R.attr.blazerText))
+        tv.text = if (value == null) label else "$label: $value"
+        if (value == null) return tv
+        val ripple = android.util.TypedValue()
+        theme.resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)
+        tv.setBackgroundResource(ripple.resourceId)
+        var shown = secret == null
+        tv.setOnClickListener {
+            if (!shown) {
+                shown = true
+                tv.text = "$label: $secret"
+                return@setOnClickListener
+            }
+            copyValue(label, secret ?: value, sensitive = secret != null)
+        }
+        return tv
+    }
+
+    private fun copyValue(label: String, value: String, sensitive: Boolean) {
+        val cm = getSystemService(android.content.ClipboardManager::class.java) ?: return
+        val clip = ClipData.newPlainText(label, value)
+        if (sensitive) {
+            clip.description.extras = android.os.PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        cm.setPrimaryClip(clip)
+        toast(getString(R.string.props_copied, label))
+    }
+
+    /** EXIF basics of a local image (ExifInterface; read off the main thread). */
+    private fun addExif(box: LinearLayout, target: SelectionEntry, dialog: AlertDialog) {
+        val path = target.pathBytes.display
+        // A name that is not UTF-8 has no java.io path.
+        if (!path.toByteArray(Charsets.UTF_8).contentEquals(target.pathBytes.bytes)) return
+        val labels = PropertyFacts.Labels(
+            getString(R.string.exif_date),
+            getString(R.string.exif_camera),
+            getString(R.string.exif_dimensions),
+            getString(R.string.exif_gps),
+            getString(R.string.exif_gps_hidden),
+            getString(R.string.exif_gps_none),
+        )
+        Core.io {
+            val facts = runCatching {
+                val exif = android.media.ExifInterface(path)
+                var w = exif.getAttributeInt(android.media.ExifInterface.TAG_IMAGE_WIDTH, 0)
+                var h = exif.getAttributeInt(android.media.ExifInterface.TAG_IMAGE_LENGTH, 0)
+                if (w <= 0 || h <= 0) {
+                    val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFile(path, o)
+                    w = o.outWidth
+                    h = o.outHeight
+                }
+                PropertyFacts.exifFacts(
+                    exif.getAttribute(android.media.ExifInterface.TAG_DATETIME_ORIGINAL)
+                        ?: exif.getAttribute(android.media.ExifInterface.TAG_DATETIME),
+                    exif.getAttribute(android.media.ExifInterface.TAG_MAKE),
+                    exif.getAttribute(android.media.ExifInterface.TAG_MODEL),
+                    w,
+                    h,
+                    FloatArray(2).let { ll ->
+                        if (exif.getLatLong(ll)) doubleArrayOf(ll[0].toDouble(), ll[1].toDouble()) else null
+                    },
+                    labels,
+                )
+            }.getOrNull()
+            Core.main {
+                if (facts == null || isFinishing || !dialog.isShowing) return@main
+                box.addView(sectionTitle(getString(R.string.exif_title)))
+                for (f in facts) box.addView(propLine(f.label, f.value, f.secret))
+            }
+        }
+    }
+
+    private fun sectionTitle(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 12f
+        setPadding(0, dp(12), 0, dp(2))
+        setTextColor(themeColor(R.attr.blazerIcon))
+    }
+
+    /**
+     * One checksum run of the card (rust-jni `hashing.rs`): at most one at a
+     * time, polled every 200 ms, cancelled and freed when the card closes.
+     */
+    private inner class ChecksumRun(private val dialog: AlertDialog) {
+        private var session = 0L
+        private var stopped = false
+        private lateinit var bar: ProgressBar
+        private lateinit var status: TextView
+        private lateinit var results: LinearLayout
+        private val buttons = ArrayList<Button>()
+
+        private val tick = object : Runnable {
+            override fun run() {
+                val id = session
+                if (id <= 0 || stopped) return
+                val st = PropertyFacts.decodeStatus(NativeBridge.nativeChecksumPoll(id))
+                if (st == null) {
+                    finish(getString(R.string.error_generic))
+                    return
+                }
+                if (st.permille >= 0) {
+                    bar.isIndeterminate = false
+                    bar.progress = st.permille
+                }
+                status.text = getString(R.string.props_checksum_progress, Format.size(st.done), Format.size(st.total))
+                if (!st.finished) {
+                    main.postDelayed(this, 200)
+                    return
+                }
+                when (st.state) {
+                    PropertyFacts.STATE_DONE -> {
+                        for ((algo, hex) in st.results()) results.addView(propLine(algo, hex))
+                        finish(null)
+                    }
+                    PropertyFacts.STATE_CANCELLED -> finish(getString(R.string.transfer_cancelled))
+                    else -> finish(st.text.ifEmpty { getString(R.string.error_generic) })
+                }
+            }
+        }
+
+        fun panel(kind: Int, location: ByteArray): View {
+            val box = LinearLayout(this@PaneActivity).apply { orientation = LinearLayout.VERTICAL }
+            box.addView(sectionTitle(getString(R.string.props_checksum)))
+            val row = LinearLayout(this@PaneActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            for ((label, algo) in listOf(
+                "BLAKE3" to PropertyFacts.ALGO_BLAKE3,
+                "SHA-256" to PropertyFacts.ALGO_SHA256,
+            )) {
+                val b = Button(this@PaneActivity, null, android.R.attr.borderlessButtonStyle).apply {
+                    text = label
+                    isAllCaps = false
+                    setTextColor(themeColor(R.attr.blazerIcon))
+                    setOnClickListener { start(kind, location, algo) }
+                }
+                buttons.add(b)
+                row.addView(b)
+            }
+            box.addView(row)
+            bar = ProgressBar(this@PaneActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000
+                isIndeterminate = true
+                visibility = View.GONE
+            }
+            box.addView(bar)
+            status = TextView(this@PaneActivity).apply {
+                textSize = 12f
+                setTextColor(themeColor(R.attr.blazerTextSecondary))
+                visibility = View.GONE
+            }
+            box.addView(status)
+            results = LinearLayout(this@PaneActivity).apply { orientation = LinearLayout.VERTICAL }
+            box.addView(results)
+            return box
+        }
+
+        private fun start(kind: Int, location: ByteArray, algo: Int) {
+            if (session != 0L || stopped) return
+            session = -1 // starting
+            for (b in buttons) b.isEnabled = false
+            bar.visibility = View.VISIBLE
+            bar.isIndeterminate = true
+            status.visibility = View.VISIBLE
+            status.text = getString(R.string.props_computing)
+            val app = applicationContext
+            Core.at(kind) {
+                // The root daemon and a place must be set up before a read
+                // (the listing path does the same).
+                if (kind == Core.KIND_ROOT) RootSupport.configure(app)
+                if (kind == Core.KIND_NET) NetSession.configure()
+                val id = NativeBridge.nativeChecksumStart(Core.ctx, location, algo)
+                val error = if (id <= 0) Core.lastError() else null
+                Core.main {
+                    if (stopped || isFinishing || !dialog.isShowing) {
+                        if (id > 0) Core.io { NativeBridge.nativeChecksumFree(id) }
+                        return@main
+                    }
+                    if (id <= 0) {
+                        session = 0
+                        finish(error ?: getString(R.string.error_generic))
+                        return@main
+                    }
+                    session = id
+                    main.post(tick)
+                }
+            }
+        }
+
+        private fun finish(error: String?) {
+            val id = session
+            session = 0
+            if (id > 0) NativeBridge.nativeChecksumFree(id)
+            main.removeCallbacks(tick)
+            bar.visibility = View.GONE
+            if (error == null) status.visibility = View.GONE else status.text = error
+            for (b in buttons) b.isEnabled = true
+        }
+
+        /** The card closed: cancel the reader and forget the session. */
+        fun stop() {
+            stopped = true
+            main.removeCallbacks(tick)
+            val id = session
+            session = 0
+            if (id > 0) Core.io { NativeBridge.nativeChecksumFree(id) }
         }
     }
 

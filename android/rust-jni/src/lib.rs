@@ -19,6 +19,7 @@ pub mod ctx;
 pub mod doc;
 pub mod fsop;
 pub mod handles;
+pub mod hashing;
 pub mod job_extras;
 pub mod jni_bridge;
 pub mod listing;

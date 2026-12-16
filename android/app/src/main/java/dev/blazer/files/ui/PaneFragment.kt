@@ -2609,6 +2609,15 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     // ------------------------------------------------------------------
     // properties
 
+    /**
+     * The bridge location a checksum reads [target] from (its own backend),
+     * or null where the bridge cannot read it (a SAF host tree).
+     */
+    fun checksumLocation(target: SelectionEntry): ByteArray? {
+        if (target.isDir || hostTreeOf(target.pathBytes) >= 0 || target.kind == Core.KIND_HOST) return null
+        return runCatching { locationFor(target.kind, target.pathBytes) }.getOrNull()
+    }
+
     fun loadProperties(target: SelectionEntry, recursive: Boolean, done: (PropertiesRecord?) -> Unit) {
         if (hostTreeOf(target.pathBytes) >= 0) {
             done(null)

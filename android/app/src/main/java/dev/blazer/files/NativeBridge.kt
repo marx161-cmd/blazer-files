@@ -180,6 +180,19 @@ object NativeBridge {
      * core's cap, 0 when complete, -1 for a closed context (`job_extras.rs`).
      */
     external fun nativeJobResultsTruncated(ctx: Long, job: Long): Int
+
+    // -- checksums on demand (rust-jni hashing.rs, round 3) -------------------
+
+    /** Starts BLAKE3 / SHA-256 ([dev.blazer.files.logic.PropertyFacts] bits) of [location]; id > 0 or a negative code. */
+    external fun nativeChecksumStart(ctx: Long, location: ByteArray, algos: Int): Long
+
+    /** The session's status record (`PropertyFacts.decodeStatus`), null for an unknown id. */
+    external fun nativeChecksumPoll(id: Long): ByteArray?
+
+    external fun nativeChecksumCancel(id: Long)
+
+    /** Cancels and forgets the session. */
+    external fun nativeChecksumFree(id: Long)
     external fun nativeJobForget(ctx: Long, job: Long): Int
 
     // archives as folders (location tag 4)

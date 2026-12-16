@@ -54,11 +54,14 @@ class PathBytes(val bytes: ByteArray) {
 
     val isRoot: Boolean get() = bytes.size == 1 && bytes[0] == SLASH
 
-    /** True when this path is `other` or below it, segment-wise. */
+    /**
+     * True when this path is `other` or below it, segment-wise.  `/` is `/`
+     * too: the root used to be the one path that was not "itself", so every
+     * rule built on this (the root row of a saved `/`, the kind opened at `/`)
+     * missed the file system root (round 4, Recent -> Device root did nothing).
+     */
     fun startsWith(other: PathBytes): Boolean {
-        if (!other.isRoot && bytes.size == other.bytes.size &&
-            bytes.contentEquals(other.bytes)
-        ) return true
+        if (bytes.size == other.bytes.size && bytes.contentEquals(other.bytes)) return true
         if (bytes.size <= other.bytes.size) return false
         if (!bytes.copyOfRange(0, other.bytes.size).contentEquals(other.bytes)) return false
         return other.isRoot || bytes[other.bytes.size] == SLASH

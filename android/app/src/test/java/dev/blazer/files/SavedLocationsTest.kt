@@ -140,4 +140,73 @@ class SavedLocationsTest {
         assertEquals(-1, dev.blazer.files.ui.Row.indexOfPath(rows.take(2), dcim, dirOnly = true))
         assertEquals(-1, dev.blazer.files.ui.Row.indexOfPath(rows, PathBytes.of("//favourites"), dirOnly = false))
     }
+
+    // ---- round 4: which root row a saved folder belongs to, and its labels
+
+    private val roots = listOf(
+        dev.blazer.files.ui.RootItem("Internal storage", "/storage/emulated/0"),
+        dev.blazer.files.ui.RootItem("Termux home", "/data/data/com.termux/files/home", -1, null, 2),
+        dev.blazer.files.ui.RootItem("Device root", "/"),
+        dev.blazer.files.ui.RootItem("Root (uid 0)", "/", -1, null, 2),
+        dev.blazer.files.ui.RootItem("Apps", "/data/data", -1, null, 2),
+        dev.blazer.files.ui.RootItem("comrade", "/home/comrade", -1, null, 3, 1),
+        dev.blazer.files.ui.RootItem("Immich", "/", -1, null, 3, 101),
+        dev.blazer.files.ui.RootItem("ddrxt4", "/ddrxt4", -1, null, 3, 102),
+    )
+
+    @Test fun the_file_system_root_is_itself() {
+        assertTrue(PathBytes.ROOT.startsWith(PathBytes.ROOT))
+        assertTrue(PathBytes.of("/a").startsWith(PathBytes.ROOT))
+        assertTrue(PathBytes.of("/a").startsWith(PathBytes.of("/a")))
+        assertFalse(PathBytes.ROOT.startsWith(PathBytes.of("/a")))
+        assertFalse(PathBytes.of("/ab").startsWith(PathBytes.of("/a")))
+    }
+
+    @Test fun a_saved_root_folder_resolves_to_its_own_root_row() {
+        // The phone bug: Recent -> "Device root" (/) found no row and did nothing.
+        assertEquals("Device root", SavedLocations.rootFor(roots, local("/"))!!.label)
+        assertEquals("Root (uid 0)", SavedLocations.rootFor(roots, root("/"))!!.label)
+        assertEquals("Immich", SavedLocations.rootFor(roots, net(101, "/"))!!.label)
+        assertEquals("comrade", SavedLocations.rootFor(roots, net(1, "/home/comrade"))!!.label)
+        assertEquals("ddrxt4", SavedLocations.rootFor(roots, net(102, "/ddrxt4"))!!.label)
+        // The longest row of the same kind wins; the path itself counts.
+        assertEquals("Internal storage", SavedLocations.rootFor(roots, local("/storage/emulated/0"))!!.label)
+        assertEquals("Internal storage", SavedLocations.rootFor(roots, local("/storage/emulated/0/DCIM"))!!.label)
+        assertEquals("Device root", SavedLocations.rootFor(roots, local("/storage"))!!.label)
+        assertEquals("Termux home", SavedLocations.rootFor(roots, root("/data/data/com.termux/files/home"))!!.label)
+        assertEquals("Apps", SavedLocations.rootFor(roots, root("/data/data/x"))!!.label)
+        assertEquals("Root (uid 0)", SavedLocations.rootFor(roots, root("/system"))!!.label)
+        // A removed place has no row.
+        assertNull(SavedLocations.rootFor(roots, net(999, "/")))
+    }
+
+    @Test fun a_root_rows_own_folder_is_called_like_the_row() {
+        fun t(loc: SavedLocation) = SavedLocations.title(loc, SavedLocations.rootFor(roots, loc))
+        assertEquals("Internal storage", t(local("/storage/emulated/0")))
+        assertEquals("Device root", t(local("/")))
+        assertEquals("Root (uid 0)", t(root("/")))
+        assertEquals("Termux home", t(root("/data/data/com.termux/files/home")))
+        assertEquals("Immich", t(net(101, "/")))
+        assertEquals("comrade", t(net(1, "/home/comrade")))
+        // Below the top: the folder's own name.
+        assertEquals("DCIM", t(local("/storage/emulated/0/DCIM")))
+        assertEquals("Albums", t(net(101, "/Albums")))
+        // No row (removed place): the name, "/" for a root.
+        assertEquals("/", t(net(999, "/")))
+    }
+
+    @Test fun the_second_line_never_lets_two_roots_look_alike() {
+        fun w(loc: SavedLocation, place: String?) = SavedLocations.where(
+            loc, SavedLocations.rootFor(roots, loc), place,
+            { if (it == "/storage/emulated/0") "/sdcard" else it }, { "removed: $it" },
+        )
+        assertEquals("/sdcard", w(local("/storage/emulated/0"), null))
+        assertEquals("/", w(local("/"), null))
+        assertEquals("Root (uid 0) · /", w(root("/"), null))
+        assertEquals("Immich · /", w(net(101, "/"), "Immich"))
+        assertEquals("Termux home · /data/data/com.termux/files/home/x", w(root("/data/data/com.termux/files/home/x"), null))
+        assertEquals("removed: /", w(net(999, "/"), null))
+        val all = listOf(w(local("/"), null), w(root("/"), null), w(net(101, "/"), "Immich"))
+        assertEquals(3, all.toSet().size)
+    }
 }

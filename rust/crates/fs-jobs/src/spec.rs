@@ -240,6 +240,60 @@ impl Answer {
     }
 }
 
+/// Sticky "apply to all" answers as bits: what a job ended with
+/// ([`crate::outcome::ItemReport::policy`]) and what a job may start with
+/// ([`JobOptions::policy`]).  Error answers ("Skip all errors") are never part
+/// of it: a retry exists to try the errors again.
+pub mod policy {
+    /// File onto file: Replace all.
+    pub const REPLACE_ALL: u32 = 1;
+    /// File onto file: Skip all.
+    pub const SKIP_REPLACE_ALL: u32 = 2;
+    /// Folder onto folder: Merge all.
+    pub const MERGE_ALL: u32 = 4;
+    /// Folder onto folder: Skip all.
+    pub const SKIP_MERGE_ALL: u32 = 8;
+    /// Any conflict: Keep both, all.  Inherited by a job at submit it answers
+    /// FILE conflicts only: a folder is never split into `dir (1)` by an
+    /// answer the user gave somewhere else.
+    pub const KEEP_BOTH_ALL: u32 = 16;
+    /// A copy/move into itself: Skip all.
+    pub const SKIP_INTO_ITSELF: u32 = 32;
+    pub const ALL: u32 = 63;
+}
+
+/// One source's exact destination for a copy/move submitted with
+/// [`JobOptions::targets`] (a retry): `path` is on the target folder's
+/// backend.  `replace`: the user already answered Replace (file) / Merge
+/// (folder) for this very item, so a conflict at `path` is not asked again.
+///
+/// The conflict of an item WITH an exact target is never pre-answered by the
+/// inherited [`JobOptions::policy`]: its destination was decided by the first
+/// run (a folder it created, a name it chose), so it is either `replace` or
+/// asked again.  The policy only answers conflicts the retry meets for the
+/// first time (inside a folder, or an item without an exact target).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetOverride {
+    pub path: fs_types::BPath,
+    pub replace: bool,
+}
+
+/// Submit-time options of a copy/move.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobOptions {
+    /// [`policy`] bits the job starts with.
+    pub policy: u32,
+    /// Empty, or one entry per source: `None` = target folder + the source's
+    /// name (as a plain submit), `Some` = that exact destination.
+    pub targets: Vec<Option<TargetOverride>>,
+    /// A move only (a retry): source folders to remove after the transfer IF
+    /// they are then empty, in the order given (deepest first).  A plain
+    /// rmdir each, never recursive: a folder that still holds anything (an
+    /// item the user skipped) stays, silently.  Each must be a proper
+    /// ancestor of one of the job's sources on the same root, else ignored.
+    pub prune: Vec<fs_types::Location>,
+}
+
 /// The human label of a conflict answer for the job flags bookkeeping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictKind {

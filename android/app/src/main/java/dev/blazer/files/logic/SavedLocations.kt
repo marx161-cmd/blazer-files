@@ -148,4 +148,77 @@ object SavedLocations {
     /** Recent entries whose place was removed are dropped (favourites stay, greyed). */
     fun dropRemovedPlaces(list: List<SavedLocation>, livePlaceIds: Set<Int>): List<SavedLocation> =
         list.filter { placeExists(it, livePlaceIds) }
+
+    /**
+     * The root row that shows [path] read with [kind] (and, for a network
+     * location, the place [placeId]): the place's own row, else the root row
+     * of the same kind with the longest path containing [path] — the path
+     * itself included, so `/` resolves to "Device root" (kind 0) or "Root
+     * (uid 0)" (kind 2), never to nothing.  SAF host rows never match (a saved
+     * location is never inside one).  Null when the pane has no such row.
+     */
+    fun <R : RootRow> rootFor(roots: List<R>, kind: Int, placeId: Int?, path: PathBytes): R? {
+        if (kind == SavedLocation.KIND_NET) {
+            val id = placeId ?: return null
+            return roots.firstOrNull { it.kind == SavedLocation.KIND_NET && it.placeId == id && it.hostTree < 0 }
+        }
+        var best: R? = null
+        for (root in roots) {
+            if (root.hostTree >= 0 || root.isFavourites || root.kind != kind) continue
+            if (!path.startsWith(root.pathBytes)) continue
+            if (best == null || root.pathBytes.bytes.size > best.pathBytes.bytes.size) best = root
+        }
+        return best
+    }
+
+    fun <R : RootRow> rootFor(roots: List<R>, loc: SavedLocation): R? =
+        rootFor(roots, loc.kind, if (loc.isNet) loc.placeId else null, loc.path)
+
+    /**
+     * First line of a saved folder: a folder that IS a root row's own folder
+     * is called like that row ("Internal storage", "Device root", "Root (uid
+     * 0)", "Termux home", the place's name); below that its own name.
+     */
+    fun title(loc: SavedLocation, root: RootRow?): String =
+        if (root != null && root.pathBytes == loc.path) root.label else loc.label
+
+    /**
+     * Second line: where it is.  A plain phone folder shows its path
+     * ([displayPath]: `/sdcard/...`); every other kind shows its root row's
+     * label and the path, so two `/` (Device root, Root (uid 0), an Immich
+     * place) never look alike.  [placeLabel] = the place's name for a network
+     * location (null = the place was removed, [removed] says so).
+     */
+    fun where(
+        loc: SavedLocation,
+        root: RootRow?,
+        placeLabel: String?,
+        displayPath: (String) -> String,
+        removed: (String) -> String,
+    ): String {
+        val path = loc.path.display
+        return when (loc.kind) {
+            SavedLocation.KIND_NET ->
+                if (placeLabel == null) removed(path) else "$placeLabel · $path"
+            SavedLocation.KIND_ROOT -> "${root?.label ?: "root"} · $path"
+            else -> displayPath(path)
+        }
+    }
+}
+
+/**
+ * What the saved-location rules need to know of a root row of the tree (the
+ * UI's `ui.RootItem` implements it): the logic layer never depends on ui.
+ */
+interface RootRow {
+    val label: String
+    val pathBytes: PathBytes
+    /** 0 = local, 2 = the root daemon (uid 0), 3 = a network place. */
+    val kind: Int
+    /** Only for kind 3: which place this row opens. */
+    val placeId: Int?
+    /** A SAF host tree's id, -1 for every other row. */
+    val hostTree: Int
+    /** The "Favourites" header row or one favourite under it. */
+    val isFavourites: Boolean
 }

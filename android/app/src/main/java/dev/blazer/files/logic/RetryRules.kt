@@ -1,48 +1,96 @@
 package dev.blazer.files.logic
 
-import dev.blazer.files.wire.ChangedPaths
 import dev.blazer.files.wire.JobSnapshot
-import dev.blazer.files.wire.PathChange
 
 /**
- * "Retry these" after a copy or move that left items out (round 3).
+ * "Retry these" after a copy or move that left items out (round 3, made
+ * exact in round 4).
  *
- * The core records, per job, the paths it changed (`record_change`: a
- * `Created` destination per copied file or created folder, a `Removed`
- * source per moved item) — up to 10,000 of them, with a truncation flag.  It
- * does **not** record which top-level source finished: there is no per-item
- * outcome.  So the unfinished items are derived from the change list, and a
- * retry is offered **only for an item it can redo exactly** (lead's
- * decision, fix round 2026-12-16).  Everything else is listed as "not
- * retried: copy it again by hand".
+ * The core records a per-item outcome for every copy/move (`fs-jobs`
+ * `outcome.rs`, read through `nativeJobOutcomes`, decoded by [decode]): for
+ * every top-level source where it went (after a "Keep both" rename or a
+ * merge), how it ended, and for a folder whether every child completed; for
+ * every child that did not complete its own record with its own destination.
+ * Nothing is guessed from names any more.
  *
- * - **Move, a file: exact.**  Done when its own `Removed` record exists
- *   (full source path, so same names from different folders never mix).
- * - **Copy, a file: exact up to renames.**  Done when a `Created` record lands
- *   directly in the destination under its name, or under a "Keep both" name
- *   derived from it (`name (1).ext`).  When two or more sources of the job
- *   could produce the same destination name (the same name from different
- *   folders, or `a.jpg` next to `a (1).jpg`), a record cannot be pinned on
- *   one of them: that whole group is "cannot tell" -> not retried.
- * - **A folder (copy or move).**  A failed child leaves no trace, so a
- *   folder is never proven complete by its records except by a clean run to
- *   the end (copy) or its own `Removed` record (move).  An unfinished folder
- *   is retried only when the retry merges into a folder **the first run
- *   created**: it arrived under its own name (or not at all) in a destination
- *   that did not hold that name before the run ([Spec.preexisting], probed at
- *   submit).  A folder that arrived under a "Keep both" name, or whose name
- *   the destination already held (a Merge / Replace answer, or unknown), is
- *   not retried: re-submitting it would ask DirOntoDir against the user's own
- *   folder, and redoing only its missing children needs their names, which
- *   the change list never has (MISSING.md: needs a per-item result).
+ * A retry re-submits exactly the unfinished items, each to its recorded
+ * destination ([RetryItem.target]), with the sticky "apply to all" answers
+ * of the first run ([Outcome.Plan.policy]):
+ *
+ * - **Never started** (the job stopped before it): as originally asked.
+ * - **A file that failed / was cancelled**: to the destination the first run
+ *   used (`photo (1).jpg` after a "Keep both"); `replace` ONLY when the user
+ *   had answered Replace for this very item.  Something else at that name
+ *   (even a copy the first run itself finished) is asked again.
+ * - **A folder (copy OR move) that did not complete**: only its unfinished
+ *   children, each to its recorded destination (a failed child of `dir (1)`
+ *   goes into `dir (1)`, never into the user's own `dir`).  A folder whose
+ *   children were never read goes again as a whole, merged into the folder
+ *   the first run made.  A move also lists the source folders to remove
+ *   afterwards IF they are empty then ([Outcome.Plan.prune], a plain rmdir,
+ *   deepest first): a folder still holding an item the user skipped stays.
+ * - Items skipped by the user's own answer (a conflict Skip, a copy into
+ *   itself) are never retried and never deleted from the source; they are
+ *   counted ([Outcome.Plan.yourSkips]).  Items that already were in place are
+ *   finished.  A folder loop is never retried ([Outcome.Plan.loops]).
+ * - A retry that may contain a whole folder never carries Replace all /
+ *   Merge all / Keep both all: inside a folder those would answer conflicts
+ *   the user never saw.  The core itself never lets the inherited answers
+ *   touch an item with a recorded destination (`fs_jobs::TargetOverride`).
+ *
+ * Only what truly cannot be known is listed "copy it again by hand": a
+ * folder whose child list hit the core's cap (for a MOVE any cut list: no
+ * partial list is ever followed by a source deletion), a source the bridge
+ * cannot re-address.  A job the core forgot cannot tell anything
+ * ([Outcome.CannotTell]).  A presence the core could not check ("unknown")
+ * is never treated as safe: it neither marks a source gone nor pre-answers
+ * a conflict.
  */
 object RetryRules {
 
-    /** [plan]'s list status: what `nativeJobResultsTruncated` reported. */
-    const val LIST_COMPLETE = 0
-    const val LIST_TRUNCATED = 1
-    /** The core does not know the job (forgotten) or the context is closed. */
+    /** [Outcome.CannotTell] reason: the core does not know the job (forgotten) or the record is unreadable. */
     const val LIST_UNKNOWN = -1
+
+    // Wire values (`rust-jni/src/job_extras.rs`).
+    const val MAGIC = 0x314F4C42 // "BLO1" little endian
+    const val REPORT_RECORDED = 1
+    const val REPORT_TRUNCATED = 2
+    const val REPORT_FINISHED = 4
+    const val ITEM_TOP_LEVEL = 1
+    const val ITEM_KIND_KNOWN = 2
+    const val ITEM_IS_DIR = 4
+    const val ITEM_COMPLETE = 8
+    const val ITEM_HAS_DST = 16
+    const val ITEM_CHILDREN_WALKED = 32
+
+    const val DONE = 0
+    const val FAILED = 1
+    const val SKIPPED = 2
+    const val CANCELLED = 3
+    const val NOT_STARTED = 4
+
+    const val WHY_USER = 1
+    const val WHY_CONFLICT = 2
+    const val WHY_ALREADY_THERE = 3
+
+    const val RES_PLANNED = 0
+    const val RES_NEW = 1
+    const val RES_EXISTING = 2
+    const val RES_RENAMED = 3
+
+    const val ABSENT = 1
+    const val PRESENT = 2
+
+    /** `FsErrorKind::Loop.code()`: a folder loop, never retried. */
+    const val ERR_LOOP = 10
+
+    // `fs_jobs::policy` bits.
+    const val POLICY_REPLACE_ALL = 1
+    const val POLICY_MERGE_ALL = 4
+    const val POLICY_KEEP_BOTH_ALL = 16
+
+    /** Sticky answers a retry that may hold a whole folder never carries. */
+    const val POLICY_NOT_FOR_FOLDERS = POLICY_REPLACE_ALL or POLICY_MERGE_ALL or POLICY_KEEP_BOTH_ALL
 
     /** What a copy/move was submitted with, kept on the job for a retry. */
     class Spec(
@@ -55,26 +103,76 @@ object RetryRules {
         val targetPath: PathBytes,
         /** The clipboard generation of a paste (a retried cut clears it when done). */
         val clipGeneration: Long? = null,
-        /**
-         * Per source: true when the destination held the source's name before
-         * the run **or that is not known** (probe failed / not probed).  Only
-         * false lets an unfinished folder be retried.  Ignored for files.
-         */
-        val preexisting: List<Boolean> = List(sources.size) { true },
     ) {
         init {
             require(sources.size == isDir.size) { "one isDir per source" }
-            require(sources.size == preexisting.size) { "one preexisting per source" }
         }
     }
 
+    /** One record of the core's report. */
+    class Item(
+        val top: Int,
+        val outcome: Int,
+        val why: Int,
+        val resolution: Int,
+        val bits: Int,
+        val srcState: Int,
+        val dstState: Int,
+        val errorCode: Int,
+        val unfinished: Long,
+        val src: ByteArray,
+        val dst: ByteArray?,
+        val message: String,
+    ) {
+        val topLevel: Boolean get() = bits and ITEM_TOP_LEVEL != 0
+        /** null when the core never looked (a child the job did not reach). */
+        val isDir: Boolean? get() = if (bits and ITEM_KIND_KNOWN != 0) bits and ITEM_IS_DIR != 0 else null
+        val complete: Boolean get() = bits and ITEM_COMPLETE != 0
+        val childrenWalked: Boolean get() = bits and ITEM_CHILDREN_WALKED != 0
+    }
+
+    class Report(
+        val flags: Int,
+        val policy: Int,
+        val items: List<Item>,
+        val descendants: List<Item>,
+    ) {
+        val recorded: Boolean get() = flags and REPORT_RECORDED != 0
+        val truncated: Boolean get() = flags and REPORT_TRUNCATED != 0
+        val finished: Boolean get() = flags and REPORT_FINISHED != 0
+    }
+
+    /** One item of a retry job: [target] is a path on the destination's backend, empty = folder + name. */
+    class RetryItem(
+        val source: ByteArray,
+        val target: ByteArray,
+        val replace: Boolean,
+        val isDir: Boolean,
+        val label: String,
+    )
+
     sealed class Outcome {
-        /** The change list cannot tell anything ([reason]: LIST_TRUNCATED / LIST_UNKNOWN). */
+        /** The core cannot tell anything ([reason] = [LIST_UNKNOWN]). */
         data class CannotTell(val reason: Int) : Outcome()
 
-        /** [retry]: sources to resubmit as they are; [byHand]: unfinished, not retried. */
-        data class Plan(val retry: List<Int>, val byHand: List<Int>) : Outcome() {
-            val isEmpty: Boolean get() = retry.isEmpty() && byHand.isEmpty()
+        /**
+         * [retry]: one retry job, submitted with [policy]; [byHand]: labels of
+         * unfinished items that cannot be redone exactly; [gone]: unfinished
+         * items no longer in the source; [yourSkips]: items the user skipped
+         * on purpose (not retried); [prune]: a move's source folders (bridge
+         * locations, deepest first) the core removes after the retry IF they
+         * are empty then; [loops]: folder loops, never retried.
+         */
+        class Plan(
+            val retry: List<RetryItem>,
+            val byHand: List<String>,
+            val gone: List<String>,
+            val yourSkips: Int,
+            val policy: Int,
+            val prune: List<ByteArray> = emptyList(),
+            val loops: List<String> = emptyList(),
+        ) : Outcome() {
+            val isEmpty: Boolean get() = retry.isEmpty() && byHand.isEmpty() && gone.isEmpty() && loops.isEmpty()
         }
     }
 
@@ -86,143 +184,216 @@ object RetryRules {
     fun worthOffering(state: Int, errors: Long): Boolean =
         state == JobSnapshot.STATE_FAILED || (state == JobSnapshot.STATE_DONE && errors > 0)
 
+    /** Decodes the core's outcome record; null for null / malformed bytes. */
+    fun decode(bytes: ByteArray?): Report? {
+        if (bytes == null) return null
+        return runCatching {
+            val r = Reader(bytes)
+            if (r.u32() != MAGIC) return null
+            val flags = r.u8()
+            val policy = r.u32()
+            val nTop = r.u32()
+            val nDesc = r.u32()
+            if (nTop < 0 || nDesc < 0) return null
+            val all = ArrayList<Item>(minOf(nTop + nDesc, 20_000))
+            repeat(nTop + nDesc) {
+                val top = r.u32()
+                val outcome = r.u8()
+                val why = r.u8()
+                val res = r.u8()
+                val bits = r.u8()
+                val srcState = r.u8()
+                val dstState = r.u8()
+                val code = r.u32()
+                val unfinished = r.u64()
+                val src = r.blob()
+                val dst = r.blob()
+                val msg = String(r.blob(), Charsets.UTF_8)
+                all.add(
+                    Item(top, outcome, why, res, bits, srcState, dstState, code, unfinished, src,
+                        if (bits and ITEM_HAS_DST != 0) dst else null, msg),
+                )
+            }
+            if (!r.atEnd()) return null
+            Report(flags, policy, all.subList(0, nTop).toList(), all.subList(nTop, all.size).toList())
+        }.getOrNull()
+    }
+
     /**
-     * The unfinished sources of [spec], split into what a retry redoes exactly
-     * and what it must leave to the user.  [listStatus] is the core's flag for
-     * [changes] (only [LIST_COMPLETE] can be read); [finished] = the job ran
-     * to its end (state DONE); [errors] = the snapshot's error count.
-     *
-     * Linear in sources + changes: the lookups are built once (10k changes
-     * cost a few ms, so this runs on the main thread).
+     * The unfinished items of [spec] by the core's [report]: what one retry
+     * job redoes exactly, and what it must leave to the user.  Null report
+     * (forgotten job) or a report that does not match the spec = cannot tell.
      */
-    fun plan(
-        spec: Spec,
-        changes: List<PathChange>,
-        listStatus: Int,
-        finished: Boolean,
-        errors: Long,
-    ): Outcome {
-        if (listStatus != LIST_COMPLETE) {
-            return Outcome.CannotTell(if (listStatus == LIST_TRUNCATED) LIST_TRUNCATED else LIST_UNKNOWN)
+    fun plan(spec: Spec, report: Report?): Outcome {
+        if (report == null || !report.recorded || report.items.size != spec.sources.size) {
+            return Outcome.CannotTell(LIST_UNKNOWN)
         }
-        val n = spec.sources.size
-        val paths = spec.sources.map { pathOf(it) }
-        val names = paths.map { it?.name }
-
-        // Names created directly in the destination: exact, and by the name a
-        // "Keep both" record was derived from.
-        val target = spec.targetPath.display.trimEnd('/')
-        val createdExact = HashSet<String>()
-        val createdKeptBoth = HashSet<String>()
-        var removed: HashSet<String>? = null
-        if (spec.move) removed = HashSet()
-        for (c in changes) {
-            when (c.kind) {
-                ChangedPaths.CREATED -> {
-                    val name = directChildName(target, c.path) ?: continue
-                    createdExact.add(name)
-                    keptBothBase(name)?.let { createdKeptBoth.add(it) }
-                }
-                ChangedPaths.REMOVED -> removed?.add(c.path)
-            }
-        }
-
-        // Sources whose destination names can be confused with another source's.
-        val confusable = confusableSources(names)
-        val foldersProven = finished && errors == 0L
-        val retry = ArrayList<Int>()
-        val byHand = ArrayList<Int>()
-        for (i in 0 until n) {
-            val p = paths[i]
-            val name = names[i]
-            if (p == null || name == null) {
-                // No path to match: a file is resubmitted (the copy asks about
-                // an existing one), a folder cannot be placed.
-                if (spec.isDir[i]) byHand.add(i) else retry.add(i)
-                continue
-            }
-            if (spec.move) {
-                // Moving onto its own folder (same backend, same place) is a
-                // no-op, never "unfinished".
-                if (p.parent == spec.targetPath && sameBackend(spec.sources[i], spec.target)) continue
-                if (p.display in removed!!) continue
-                if (!spec.isDir[i]) {
-                    retry.add(i)
+        val byTop = HashMap<Int, MutableList<Item>>()
+        for (d in report.descendants) byTop.getOrPut(d.top) { ArrayList() }.add(d)
+        val retry = ArrayList<RetryItem>()
+        val byHand = ArrayList<String>()
+        val gone = ArrayList<String>()
+        val loops = ArrayList<String>()
+        // A move's source folders to rmdir afterwards, by path, with their location.
+        val prune = LinkedHashMap<PathBytes, ByteArray>()
+        var mayHoldFolder = false
+        var yourSkips = 0
+        for ((i, item) in report.items.withIndex()) {
+            val location = spec.sources[i]
+            val dir = item.isDir ?: spec.isDir[i]
+            val label = labelOf(item.src, null, dir)
+            when (item.outcome) {
+                DONE -> if (item.complete) continue
+                SKIPPED -> {
+                    if (item.why != WHY_ALREADY_THERE) yourSkips++
                     continue
                 }
-            } else if (!spec.isDir[i]) {
-                when {
-                    confusable[i] -> byHand.add(i)
-                    name in createdExact || name in createdKeptBoth -> {}
-                    else -> retry.add(i)
+                NOT_STARTED -> {
+                    retry.add(RetryItem(location, ByteArray(0), false, dir, label))
+                    if (dir) mayHoldFolder = true
+                    continue
                 }
+            }
+            if (isLoop(item)) {
+                loops.add(label)
                 continue
             }
-            // A folder, not proven done by a Removed record (move).
-            if (confusable[i]) {
-                byHand.add(i)
+            // Failed, cancelled, or a folder that arrived incomplete.
+            if (item.srcState == ABSENT) {
+                // Nothing left to copy or move (a move's source folder that
+                // is gone has nothing left in it either).
+                if (!(spec.move && dir)) gone.add(label)
                 continue
             }
-            val arrivedExact = name in createdExact
-            val arrivedRenamed = name in createdKeptBoth
-            if (!spec.move && foldersProven && (arrivedExact || arrivedRenamed)) continue
-            when {
-                arrivedRenamed -> byHand.add(i)
-                spec.preexisting[i] -> byHand.add(i)
-                // New in the destination: a retry merges into the folder the
-                // first run created (or creates it).
-                else -> retry.add(i)
+            if (!dir) {
+                retry.add(RetryItem(location, targetOf(item), replaceFor(item), false, label))
+                continue
+            }
+            if (!item.childrenWalked) {
+                // Its children were never read: the whole folder again (none
+                // of them was answered or skipped by the user).
+                retry.add(RetryItem(location, targetOf(item), replaceFor(item), true, label))
+                mayHoldFolder = true
+                continue
+            }
+            val children = byTop[i].orEmpty()
+            if (children.size.toLong() != item.unfinished || (spec.move && report.truncated)) {
+                // The core's list was cut at its cap: not every child is
+                // known.  A move is never retried from a partial list.
+                byHand.add(label)
+                continue
+            }
+            val topPath = PathBytes.of(item.src)
+            val topParent = topPath.parent
+            for (c in children) {
+                val cDir = c.isDir
+                val cLabel = labelOf(c.src, topParent, cDir ?: false)
+                when (c.outcome) {
+                    DONE -> continue
+                    SKIPPED -> {
+                        // The user's own answer: never retried, never deleted.
+                        if (c.why != WHY_ALREADY_THERE) yourSkips++
+                        continue
+                    }
+                }
+                if (isLoop(c)) {
+                    loops.add(cLabel)
+                    continue
+                }
+                if (cDir == true && c.childrenWalked) {
+                    // A folder whose children were walked: every unfinished
+                    // one has its own record.  A move's emptied folder (its
+                    // removal failed or was cancelled) is only pruned.
+                    if (spec.move) addPrune(prune, location, PathBytes.of(c.src), topPath)
+                    continue
+                }
+                if (c.srcState == ABSENT) {
+                    gone.add(cLabel)
+                    continue
+                }
+                val source = withPath(location, c.src)
+                val dst = c.dst
+                if (source == null || dst == null) {
+                    byHand.add(cLabel)
+                    continue
+                }
+                retry.add(RetryItem(source, dst, replaceFor(c), cDir ?: false, cLabel))
+                if (cDir != false) mayHoldFolder = true
+                if (spec.move) PathBytes.of(c.src).parent?.let { addPrune(prune, location, it, topPath) }
             }
         }
-        return Outcome.Plan(retry, byHand)
+        val policy = if (mayHoldFolder) report.policy and POLICY_NOT_FOR_FOLDERS.inv() else report.policy
+        val pruneList = if (retry.isEmpty()) {
+            emptyList()
+        } else {
+            prune.entries.sortedByDescending { depthOf(it.key) }.map { it.value }
+        }
+        return Outcome.Plan(retry, byHand, gone, yourSkips, policy, pruneList, loops)
     }
 
     /**
-     * Per source: true when another source of the job could produce the same
-     * destination name — the same name, or one is a "Keep both" form of the
-     * other (`a.jpg` / `a (1).jpg`).  Linear: counts by name and by base.
+     * A retry's sources as the copy/move gate sees a selection (PaneActivity
+     * `transferGate`, review 4 nit 5d): a root source (tag 2) keeps its root
+     * kind, so a move retry gets the same Delete-grade dialogs as the first
+     * submit.
      */
-    fun confusableSources(names: List<String?>): BooleanArray {
-        val count = HashMap<String, Int>()
-        val baseCount = HashMap<String, Int>()
-        for (nm in names) {
-            if (nm == null) continue
-            count[nm] = (count[nm] ?: 0) + 1
-            keptBothBase(nm)?.let { baseCount[it] = (baseCount[it] ?: 0) + 1 }
-        }
-        return BooleanArray(names.size) { i ->
-            val nm = names[i] ?: return@BooleanArray false
-            (count[nm] ?: 0) > 1 ||
-                (baseCount[nm] ?: 0) > 0 ||
-                keptBothBase(nm)?.let { (count[it] ?: 0) > 0 } == true
+    fun gateSources(plan: Outcome.Plan): List<SelectionEntry> = plan.retry.mapNotNull { item ->
+        val path = pathOf(item.source) ?: return@mapNotNull null
+        val parent = path.parent ?: return@mapNotNull null
+        SelectionEntry(parent, path.nameBytes, item.isDir, kind = if (item.source[0].toInt() == 2) 2 else 0)
+    }
+
+    /** The retry's destination folder for the gate's system-path check. */
+    fun gateDestination(spec: Spec): PaneLocation {
+        val tag = spec.target.firstOrNull()?.toInt() ?: 0
+        return PaneLocation(if (tag == 2 || tag == 3) tag else 0, spec.targetPath)
+    }
+
+    private fun isLoop(item: Item): Boolean = item.outcome == FAILED && item.errorCode == ERR_LOOP
+
+    /** [from] and its parents up to and including [top], as locations on [location]'s backend. */
+    private fun addPrune(out: MutableMap<PathBytes, ByteArray>, location: ByteArray, from: PathBytes, top: PathBytes) {
+        var p: PathBytes? = from
+        while (p != null && p.startsWith(top)) {
+            val cur: PathBytes = p
+            if (!out.containsKey(cur)) withPath(location, cur.bytes)?.let { out[cur] = it }
+            if (cur == top) break
+            p = cur.parent
         }
     }
 
-    /** `photo (1).jpg` / `photo (12).jpg` / `dir (2)` for `photo.jpg` / `dir`. */
-    fun keptBothName(original: String, candidate: String): Boolean {
-        if (candidate == original) return false
-        val dot = original.lastIndexOf('.')
-        val stem = if (dot > 0) original.substring(0, dot) else original
-        val ext = if (dot > 0) original.substring(dot) else ""
-        if (!candidate.startsWith(stem) || !candidate.endsWith(ext)) return false
-        if (candidate.length < stem.length + ext.length) return false
-        val middle = candidate.substring(stem.length, candidate.length - ext.length)
-        // fs-jobs `dupname`: "stem (n).ext"
-        return KEEP_BOTH_SUFFIX.matches(middle)
-    }
+    private fun depthOf(p: PathBytes): Int = p.bytes.count { it == '/'.code.toByte() }
+
+    /** The exact destination of a record, or empty (= folder + name) when it was never decided. */
+    private fun targetOf(item: Item): ByteArray =
+        if (item.resolution == RES_PLANNED || item.dst == null) ByteArray(0) else item.dst
 
     /**
-     * The name a "Keep both" [candidate] was derived from (`photo (1).jpg` ->
-     * `photo.jpg`), or null when it is not of that form.  Inverse of
-     * [keptBothName]: `keptBothName(keptBothBase(c)!!, c)` holds.
+     * True when a conflict at the recorded destination is already answered:
+     * the user said Replace / Merge for this very item, or it is a folder the
+     * first run created itself and saw there (merging into it adds only).
+     * Never because "a file is there": the core publishes every file under a
+     * temporary name and renames it into place, so the first run never
+     * leaves a partial file at the recorded name — whatever is there now is
+     * the user's or a finished copy, and either is asked about again.  An
+     * unknown presence answers nothing.
      */
-    fun keptBothBase(candidate: String): String? {
-        val dot = candidate.lastIndexOf('.')
-        val stem = if (dot > 0) candidate.substring(0, dot) else candidate
-        val ext = if (dot > 0) candidate.substring(dot) else ""
-        val m = KEEP_BOTH_TAIL.find(stem) ?: return null
-        val base = stem.substring(0, m.range.first) + ext
-        return base.takeIf { it.isNotEmpty() && keptBothName(it, candidate) }
+    fun replaceFor(item: Item): Boolean {
+        if (item.resolution == RES_PLANNED || item.dst == null) return false
+        if (item.resolution == RES_EXISTING) return true
+        return item.isDir == true && item.dstState == PRESENT
+    }
+
+    /** `dir/sub/b.txt` for a child (relative to its top source's folder), the name for a top item. */
+    private fun labelOf(src: ByteArray, topParent: PathBytes?, dir: Boolean): String {
+        val path = PathBytes.of(src)
+        val text = if (topParent == null) {
+            path.name
+        } else {
+            val base = topParent.display.trimEnd('/')
+            path.display.removePrefix("$base/")
+        }
+        return if (dir) "$text/" else text
     }
 
     /**
@@ -242,6 +413,16 @@ object RetryRules {
         }
     }
 
+    /** Length of everything before the path: 1 for tags 0 / 2, tag + length + spec for 3 / 4; null otherwise. */
+    private fun pathStart(location: ByteArray): Int? {
+        if (location.isEmpty()) return null
+        return when (location[0].toInt()) {
+            0, 2 -> 1
+            3, 4 -> prefixLen(location)
+            else -> null
+        }
+    }
+
     /** Tag + length + spec bytes of a tag 3 / 4 location, or null when malformed. */
     private fun prefixLen(location: ByteArray): Int? {
         if (location.size < 3) return null
@@ -255,30 +436,37 @@ object RetryRules {
      * the path).  Null for anything else.
      */
     fun pathOf(location: ByteArray): PathBytes? {
-        if (location.isEmpty()) return null
-        return when (location[0].toInt()) {
-            0, 2 -> PathBytes.of(location.copyOfRange(1, location.size))
-            3, 4 -> {
-                val start = prefixLen(location) ?: return null
-                PathBytes.of(location.copyOfRange(start, location.size))
-            }
-            else -> null
-        }?.takeIf { it.bytes.isNotEmpty() }
+        val start = pathStart(location) ?: return null
+        return PathBytes.of(location.copyOfRange(start, location.size)).takeIf { it.bytes.isNotEmpty() }
     }
 
-    /**
-     * The name of [path] when it sits directly in [dir] (given without a
-     * trailing slash; "" for `/`), else null.  No substring per non-match.
-     */
-    private fun directChildName(dir: String, path: String): String? {
-        val end = if (path.endsWith('/')) path.trimEnd('/').length else path.length
-        if (end <= dir.length + 1) return null
-        if (!path.startsWith(dir) || path[dir.length] != '/') return null
-        val start = dir.length + 1
-        if (path.indexOf('/', start).let { it in 0 until end }) return null
-        return path.substring(start, end)
+    /** [location] with its path replaced by [path] (same backend and place); null for a tag it cannot address. */
+    fun withPath(location: ByteArray, path: ByteArray): ByteArray? {
+        val start = pathStart(location) ?: return null
+        if (path.isEmpty() || path[0] != '/'.code.toByte()) return null
+        return location.copyOfRange(0, start) + path
     }
 
-    private val KEEP_BOTH_SUFFIX = Regex(""" \(\d+\)""")
-    private val KEEP_BOTH_TAIL = Regex(""" \(\d+\)$""")
+    private class Reader(val b: ByteArray) {
+        var o = 0
+        fun u8(): Int = b[o++].toInt() and 0xFF
+        fun u32(): Int {
+            require(o + 4 <= b.size)
+            val v = (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8) or
+                ((b[o + 2].toInt() and 0xFF) shl 16) or ((b[o + 3].toInt() and 0xFF) shl 24)
+            o += 4
+            return v
+        }
+        fun u64(): Long {
+            val lo = u32().toLong() and 0xFFFFFFFFL
+            val hi = u32().toLong() and 0xFFFFFFFFL
+            return lo or (hi shl 32)
+        }
+        fun blob(): ByteArray {
+            val n = u32()
+            require(n >= 0 && o + n <= b.size)
+            return b.copyOfRange(o, o + n).also { o += n }
+        }
+        fun atEnd(): Boolean = o == b.size
+    }
 }

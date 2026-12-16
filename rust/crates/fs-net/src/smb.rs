@@ -10,7 +10,8 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fs_backend::{
@@ -131,6 +132,34 @@ pub(crate) fn map_err(err: smb::Error) -> FsError {
         smb::Error::ConnectionStopped => {
             FsError::with_message(FsErrorKind::Disconnected, "SMB connection stopped")
         }
+        // 2026-12-16 phone regression: these fell through to `Protocol`, which
+        // `is_transport` did not count, so a dead connection stayed cached and
+        // every later call waited the whole op timeout again.
+        smb::Error::OperationTimeout(_, took) => FsError::with_message(
+            FsErrorKind::Timeout,
+            format!("the SMB server did not answer within {}s", took.as_secs()),
+        ),
+        smb::Error::TransportError(t) => match t {
+            smb::transport::TransportError::IoError(e) => FsError::from_io(&e, None),
+            smb::transport::TransportError::Timeout(_) => {
+                FsError::with_message(FsErrorKind::Timeout, "SMB connect timed out")
+            }
+            smb::transport::TransportError::NotConnected => {
+                FsError::with_message(FsErrorKind::Disconnected, "SMB connection closed")
+            }
+            other => FsError::with_message(
+                FsErrorKind::Protocol(other.to_string()),
+                "SMB transport error",
+            ),
+        },
+        // The worker's send loop or a reply channel is gone: the connection
+        // is dead (smb 0.12 reports it as a message-processing failure).
+        smb::Error::MessageProcessingError(m)
+            if m.starts_with("Failed to send message to worker")
+                || m.starts_with("Failed to receive message") =>
+        {
+            FsError::with_message(FsErrorKind::Disconnected, "SMB connection closed")
+        }
         smb::Error::SspiError(e) => {
             let text = e.to_string();
             if text.contains("SSPI authentication completed") {
@@ -161,10 +190,24 @@ fn is_transport(err: &FsError) -> bool {
         FsErrorKind::Io { errno } => matches!(errno, 9 | 32 | 104 | 107 | 110 | 111 | 113),
         FsErrorKind::Protocol(ref m) => {
             let m = m.to_ascii_lowercase();
-            m.contains("connection stopped") || m.contains("connection reset")
+            m.contains("connection stopped")
+                || m.contains("connection reset")
+                || m.contains("not connected")
+                || m.contains("timed out")
         }
         _ => false,
     }
+}
+
+/// A read/write handle's error: a transport failure marks the session the
+/// handle was opened on as broken, so the next backend call replaces it
+/// instead of queueing on the same dead connection.
+fn handle_err(e: smb::Error, broken: &AtomicBool) -> std::io::Error {
+    let mapped = map_err(e);
+    if is_transport(&mapped) {
+        broken.store(true, Ordering::SeqCst);
+    }
+    std::io::Error::other(mapped.to_string())
 }
 
 /// The entry flags an SMB attribute word carries.  `FILE_ATTRIBUTE_HIDDEN`
@@ -312,6 +355,67 @@ impl Open {
     }
 }
 
+/// One cached SMB client and what is known about it.
+///
+/// The connected-share set lives *with* its client (it used to be a field of
+/// the backend), so a replaced client can never inherit another client's
+/// "already connected".
+struct SmbSession {
+    /// Always `Some` until `Drop`, which moves it to a detached thread.
+    client: Option<Client>,
+    shares: Mutex<HashSet<String>>,
+    /// The client's TCP connection, recorded after the first share connect.
+    conn: OnceLock<Arc<smb::Connection>>,
+    /// Set when a request on this session failed like a dead link (also by
+    /// an open read/write handle); the next call replaces the session.
+    broken: Arc<AtomicBool>,
+}
+
+impl SmbSession {
+    fn new(client: Client) -> Self {
+        SmbSession {
+            client: Some(client),
+            shares: Mutex::new(HashSet::new()),
+            conn: OnceLock::new(),
+            broken: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether a request may be sent on this session.  `false` once the
+    /// connection is known to be gone: the server closed or reset it (the
+    /// vendored smb marks the worker stopped, see vendor/smb/PATCH.md), or a
+    /// request on it failed like a dead link.  Checked before every call, so
+    /// nothing, idempotent or not, is ever sent on a known-dead connection.
+    fn usable(&self) -> bool {
+        !self.broken.load(Ordering::SeqCst) && self.conn.get().is_none_or(|c| c.is_alive())
+    }
+}
+
+impl std::ops::Deref for SmbSession {
+    type Target = Client;
+    fn deref(&self) -> &Client {
+        self.client.as_ref().expect("smb client")
+    }
+}
+
+impl Drop for SmbSession {
+    /// smb 0.12's `Drop` is NOT free: with `multi_threaded` every
+    /// `TreeMessageHandler` drop sends a blocking TREE DISCONNECT (smb
+    /// tree.rs) and the `SessionMessageHandler` drop a blocking LOGOFF
+    /// (session.rs), each waiting up to the receive timeout (op_timeout) on
+    /// a silent link.  Whoever drops the last reference (the idle sweep
+    /// inside another call's `Registry::get`, a failing call, a call that
+    /// still held a clone) must not wait for that, so the client always
+    /// closes on a detached thread.  It owns nothing the backend uses: a new
+    /// session never waits for an old one's close.
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            let conn = self.conn.take();
+            crate::drop_detached((client, conn), "smb");
+        }
+    }
+}
+
 pub struct SmbBackend {
     spec: RootSpec,
     host: String,
@@ -319,8 +423,7 @@ pub struct SmbBackend {
     user: String,
     creds: Arc<dyn CredentialProvider>,
     config: NetConfig,
-    client: Mutex<Option<Arc<Client>>>,
-    shares: Mutex<HashSet<String>>,
+    client: Mutex<Option<Arc<SmbSession>>>,
     last_used: Mutex<Instant>,
     /// Open read/write handles.  smb-rs file handles live on the client's
     /// connection, so the session must not be closed under one.
@@ -365,7 +468,6 @@ impl SmbBackend {
             creds,
             config,
             client: Mutex::new(None),
-            shares: Mutex::new(HashSet::new()),
             last_used: Mutex::new(Instant::now()),
             open_handles: Arc::new(AtomicUsize::new(0)),
         })
@@ -381,35 +483,33 @@ impl SmbBackend {
             return false;
         }
         // Never waits: a busy slot (a call connecting holds it across
-        // `probe_tcp`) is skipped, and the client is dropped on a detached
-        // thread, because smb 0.12's `Drop` is NOT free: with
-        // `multi_threaded` every `TreeMessageHandler` drop sends a blocking
-        // TREE DISCONNECT (smb tree.rs) and the `SessionMessageHandler` drop
-        // a blocking LOGOFF (session.rs), each waiting up to the receive
-        // timeout (op_timeout) on a dead link.  This runs inside another
-        // call's `Registry::get`; that call must not wait for it.
-        let closed = crate::take_unused(&self.client, || {
-            self.shares.lock().unwrap().clear();
-        });
-        let was = closed.is_some();
-        if let Some(c) = closed {
-            crate::drop_detached(c, "smb");
-        }
-        was
+        // `probe_tcp`) is skipped, and the session closes on a detached
+        // thread (`SmbSession`'s `Drop`).  This runs inside another call's
+        // `Registry::get`; that call must not wait for it.
+        crate::take_unused(&self.client, || ()).is_some()
     }
 
-    /// Drop the cached client and share connections; the next call reconnects.
+    /// Drop the cached session; the next call connects a new one.
     ///
-    /// Called after a transport failure, i.e. usually on a dead link: the
-    /// client is dropped on a detached thread (see [`Self::close_if_idle`]
-    /// for why smb's drop blocks), so the failing call does not wait another
-    /// op_timeout per share for the TREE DISCONNECT / LOGOFF.  A call still
-    /// holding a clone drops its own clone when it finishes.
+    /// Called after a transport failure, i.e. usually on a dead link.  The
+    /// session's own `Drop` closes it on a detached thread, so the failing
+    /// call does not wait another op_timeout per share for the TREE
+    /// DISCONNECT / LOGOFF; a call still holding a clone finishes on the old
+    /// connection and its last drop is detached too.
     pub fn disconnect(&self) {
         let old = self.client.lock().unwrap().take();
-        self.shares.lock().unwrap().clear();
-        if let Some(c) = old {
-            crate::drop_detached(c, "smb");
+        if let Some(s) = old {
+            s.broken.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Drop `session` if it is still the cached one (a concurrent call may
+    /// already have replaced it with a fresh session, which must stay).
+    fn discard(&self, session: &Arc<SmbSession>) {
+        session.broken.store(true, Ordering::SeqCst);
+        let mut guard = self.client.lock().unwrap();
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, session)) {
+            guard.take();
         }
     }
 
@@ -462,9 +562,16 @@ impl SmbBackend {
         Ok((share, rest.join("\\")))
     }
 
-    fn client_for(&self, share: &str) -> Result<Arc<Client>, FsError> {
-        let client = {
+    fn client_for(&self, share: &str) -> Result<Arc<SmbSession>, FsError> {
+        let session = {
             let mut guard = self.client.lock().unwrap();
+            // A session whose connection is known to be gone is replaced
+            // before anything is sent on it (2026-12-16: the server had
+            // closed the connection; every call then waited op_timeout on it
+            // and the cache never let go).
+            if guard.as_ref().is_some_and(|s| !s.usable()) {
+                guard.take();
+            }
             if guard.is_none() {
                 // The TCP connect is bounded by connect_timeout; the client's
                 // own request timeout is the operation timeout.
@@ -478,11 +585,11 @@ impl SmbBackend {
                     connection: connection_config(&self.config, self.port),
                     ..Default::default()
                 };
-                *guard = Some(Arc::new(Client::new(cfg)));
+                *guard = Some(Arc::new(SmbSession::new(Client::new(cfg))));
             }
             guard.clone().expect("client")
         };
-        let already = self.shares.lock().unwrap().contains(share);
+        let already = session.shares.lock().unwrap().contains(share);
         if !already {
             let creds = self.creds.credentials(&self.spec)?;
             let password = match creds.secret {
@@ -503,20 +610,25 @@ impl SmbBackend {
                 .map_err(map_err)?
                 .with_share(share)
                 .map_err(map_err)?;
-            match client.share_connect(&unc, &username, password) {
+            match session.share_connect(&unc, &username, password) {
                 Ok(()) => {
-                    self.shares.lock().unwrap().insert(share.to_string());
+                    session.shares.lock().unwrap().insert(share.to_string());
+                    if session.conn.get().is_none() {
+                        if let Ok(conn) = session.get_connection(&self.host) {
+                            let _ = session.conn.set(conn);
+                        }
+                    }
                 }
                 Err(e) => {
                     let mapped = map_err(e);
                     if is_transport(&mapped) {
-                        self.disconnect();
+                        self.discard(&session);
                     }
                     return Err(mapped);
                 }
             }
         }
-        Ok(client)
+        Ok(session)
     }
 
     /// Poll until `p` is really gone.  A delete-pending name is *not* gone: it
@@ -814,6 +926,7 @@ impl Backend for SmbBackend {
                 file: Some(file),
                 size,
                 pos: 0,
+                broken: Arc::clone(&client.broken),
                 _open: HandleCount::new(&b.open_handles),
             }) as Box<dyn ReadHandle>)
         })
@@ -860,6 +973,7 @@ impl Backend for SmbBackend {
             Ok(Box::new(SmbWrite {
                 file: Some(file),
                 pos,
+                broken: Arc::clone(&client.broken),
                 _open: HandleCount::new(&b.open_handles),
             }) as Box<dyn WriteHandle>)
         })
@@ -1033,6 +1147,8 @@ struct SmbRead {
     file: Option<FileGuard>,
     size: u64,
     pos: u64,
+    /// The session's broken flag: a transport failure here retires it.
+    broken: Arc<AtomicBool>,
     _open: HandleCount,
 }
 
@@ -1046,7 +1162,7 @@ impl std::io::Read for SmbRead {
         let n = file
             .get()
             .read_at(&mut buf[..len], self.pos)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            .map_err(|e| handle_err(e, &self.broken))?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -1062,13 +1178,15 @@ impl ReadHandle for SmbRead {
         let len = chunk_limit(buf.len());
         file.get()
             .read_at(&mut buf[..len], offset)
-            .map_err(|e| std::io::Error::other(e.to_string()))
+            .map_err(|e| handle_err(e, &self.broken))
     }
 }
 
 struct SmbWrite {
     file: Option<FileGuard>,
     pos: u64,
+    /// The session's broken flag: a transport failure here retires it.
+    broken: Arc<AtomicBool>,
     _open: HandleCount,
 }
 
@@ -1079,7 +1197,7 @@ impl std::io::Write for SmbWrite {
         let n = file
             .get()
             .write_at(&buf[..len], self.pos)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            .map_err(|e| handle_err(e, &self.broken))?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -1096,13 +1214,18 @@ impl WriteHandle for SmbWrite {
         // The SMB WRITE request carries its own offset; `pos` stays put.
         file.get()
             .write_at(&buf[..len], offset)
-            .map_err(|e| std::io::Error::other(e.to_string()))
+            .map_err(|e| handle_err(e, &self.broken))
     }
 
     fn finish(mut self: Box<Self>) -> Result<(), FsError> {
         if let Some(guard) = self.file.take() {
             guard.get().flush().map_err(|e| FsError::from_io(&e, None))?;
-            guard.close()?;
+            if let Err(e) = guard.close() {
+                if is_transport(&e) {
+                    self.broken.store(true, Ordering::SeqCst);
+                }
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1164,6 +1287,53 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_connection_is_a_transport_failure() {
+        // 2026-12-16 phone regression: the receive timeout was mapped to
+        // `Protocol` and not counted as a transport failure, so the dead
+        // client stayed cached and every later call waited op_timeout again.
+        let t = map_err(smb::Error::OperationTimeout(
+            smb::error::TimedOutTask::ReceiveNextMessage,
+            Duration::from_secs(30),
+        ));
+        assert_eq!(t.kind, FsErrorKind::Timeout);
+        assert!(is_transport(&t));
+        let nc = map_err(smb::Error::TransportError(smb::transport::TransportError::NotConnected));
+        assert_eq!(nc.kind, FsErrorKind::Disconnected);
+        assert!(is_transport(&nc));
+        let gone = map_err(smb::Error::MessageProcessingError(
+            "Failed to send message to worker!".into(),
+        ));
+        assert!(is_transport(&gone));
+        assert!(is_transport(&map_err(smb::Error::ConnectionStopped)));
+        // A server refusal is not.
+        assert!(!is_transport(&map_err(smb::Error::UnexpectedMessageStatus(0xC000_0022))));
+    }
+
+    #[test]
+    fn a_broken_session_is_replaced_before_the_next_request() {
+        let s = SmbSession::new(Client::new(ClientConfig::default()));
+        assert!(s.usable(), "a session that has not connected yet is usable");
+        let broken = std::io::Error::from(handle_err(
+            smb::Error::OperationTimeout(smb::error::TimedOutTask::ReceiveNextMessage, Duration::from_secs(1)),
+            &s.broken,
+        ));
+        assert!(broken.to_string().contains("did not answer"));
+        assert!(!s.usable(), "a handle's transport failure retires the session");
+        // A non-transport handle error does not.
+        let fine = SmbSession::new(Client::new(ClientConfig::default()));
+        let _ = handle_err(smb::Error::UnexpectedMessageStatus(0xC000_0022), &fine.broken);
+        assert!(fine.usable());
+    }
+
+    #[test]
+    fn dropping_a_session_never_blocks() {
+        // The session's Drop moves the client to a detached thread.
+        let t = Instant::now();
+        drop(SmbSession::new(Client::new(ClientConfig::default())));
+        assert!(t.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
     fn a_successful_probe_means_the_object_is_still_present() {
         // L-smb1: an open that succeeds proves the name is still there; only
         // NotFound means gone, and DELETE_PENDING stays pending.
@@ -1215,9 +1385,8 @@ mod tests {
         // cached one (Client::new does not dial).
         let backend = test_backend();
         assert!(!backend.close_idle_session(Duration::ZERO), "no session, nothing to close");
-        let cached = || Some(Arc::new(Client::new(ClientConfig::default())));
+        let cached = || Some(Arc::new(SmbSession::new(Client::new(ClientConfig::default()))));
         *backend.client.lock().unwrap() = cached();
-        backend.shares.lock().unwrap().insert("share".into());
         // Recently used: kept.
         assert!(!backend.close_idle_session(Duration::from_secs(3600)));
         // An open handle: kept (its CLOSE needs the connection).
@@ -1246,11 +1415,10 @@ mod tests {
             assert!(t.elapsed() < Duration::from_millis(200), "the sweep waited for a busy lock");
             release_tx.send(()).unwrap();
         });
-        // Idle and unused: closed, shares forgotten so the next call
-        // reconnects them.
+        // Idle and unused: closed (its share set goes with it), so the next
+        // call connects a new session.
         assert!(backend.close_idle_session(Duration::ZERO));
         assert!(backend.client.lock().unwrap().is_none());
-        assert!(backend.shares.lock().unwrap().is_empty());
     }
 
     #[test]

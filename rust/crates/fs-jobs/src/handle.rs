@@ -9,7 +9,8 @@ use fs_backend::{CancelToken, Preserve};
 use fs_types::wire::*;
 use fs_types::{BPath, EntryRecord, FsError, FsErrorKind, Location, QuestionRecord, Stat};
 
-use crate::spec::{Answer, JobId, JobSpec, QuestionId};
+use crate::outcome::{ItemRecord, ItemReport};
+use crate::spec::{Answer, JobId, JobOptions, JobSpec, QuestionId};
 
 /// Lock a mutex even if an earlier panic poisoned it.  A panic in one job must
 /// not take down `snapshot()` for every other job.
@@ -160,6 +161,8 @@ pub struct JobHandle {
     pub id: JobId,
     pub kind: u8,
     pub spec: JobSpec,
+    /// Submit-time options (copy/move): starting policy, exact targets.
+    pub options: JobOptions,
     pub cancel: CancelToken,
     progress: Mutex<ProgressState>,
     current_name: Mutex<Vec<u8>>,
@@ -176,14 +179,20 @@ pub struct JobHandle {
     warnings: AtomicU64,
     warning_log: Mutex<Vec<String>>,
     final_error: Mutex<Option<FsError>>,
+    report: Mutex<ItemReport>,
 }
 
 impl JobHandle {
     pub fn new(id: JobId, spec: JobSpec) -> Self {
+        Self::with_options(id, spec, JobOptions::default())
+    }
+
+    pub fn with_options(id: JobId, spec: JobSpec, options: JobOptions) -> Self {
         JobHandle {
             id,
             kind: spec.kind(),
             spec,
+            options,
             cancel: CancelToken::new(),
             progress: Mutex::new(ProgressState::new()),
             current_name: Mutex::new(Vec::new()),
@@ -203,6 +212,7 @@ impl JobHandle {
             warnings: AtomicU64::new(0),
             warning_log: Mutex::new(Vec::new()),
             final_error: Mutex::new(None),
+            report: Mutex::new(ItemReport::default()),
         }
     }
 
@@ -587,6 +597,30 @@ impl JobHandle {
 
     pub fn results_len(&self) -> usize {
         self.results.lock_ok().len()
+    }
+
+    // -- per-item outcomes (copy/move) -----------------------------------
+
+    pub fn init_items(&self, items: Vec<ItemRecord>) {
+        self.report.lock_ok().init(items);
+    }
+
+    pub fn set_top_item(&self, i: usize, rec: ItemRecord) {
+        self.report.lock_ok().set_top(i, rec);
+    }
+
+    pub fn push_descendant(&self, rec: ItemRecord) {
+        self.report.lock_ok().push_descendant(rec);
+    }
+
+    pub fn set_policy(&self, bits: u32) {
+        self.report.lock_ok().policy = bits;
+    }
+
+    /// A copy of the per-item report (empty, `recorded == false`, for a job
+    /// that is not a copy/move).
+    pub fn item_report(&self) -> ItemReport {
+        self.report.lock_ok().clone()
     }
 
     // -- finishing -----------------------------------------------------

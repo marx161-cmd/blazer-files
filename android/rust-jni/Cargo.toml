@@ -28,6 +28,8 @@ serde_json = "1"
 sha2 = "0.10"
 blake3 = "1.8"
 jni = "0.21"
+# RegEx batch rename (batch_rename.rs): linear time, the version fs-sort uses.
+regex = "1"
 # The shipped root daemon enters init's mount namespace at startup (Android
 # only, uid 0 only); see src/bin/blazer_rootd.rs.
 libc = "0.2"
@@ -35,6 +37,13 @@ libc = "0.2"
 [[bin]]
 name = "blazer-rootd"
 path = "src/bin/blazer_rootd.rs"
+
+# The vendored crates must be patched here too: a `[patch]` only applies from
+# the workspace being built, and this is the APK's own workspace (the one in
+# rust/Cargo.toml never reached the APK before 2026-12-16).
+[patch.crates-io]
+smb = { path = "../../rust/vendor/smb" }
+smb-transport = { path = "../../rust/vendor/smb-transport" }
 
 [profile.release]
 debug = 1

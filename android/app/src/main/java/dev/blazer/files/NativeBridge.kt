@@ -183,6 +183,46 @@ object NativeBridge {
      */
     external fun nativeJobResultsTruncated(ctx: Long, job: Long): Int
 
+    // -- round 4: exact "Retry these" + planned size (rust-jni job_extras.rs) --
+
+    /**
+     * The per-item outcomes of a copy/move ('BLO1', decoded by
+     * [dev.blazer.files.logic.RetryRules.decode]); null for a closed context
+     * or a job the core does not know (cannot tell).
+     */
+    external fun nativeJobOutcomes(ctx: Long, job: Long): ByteArray?
+
+    /**
+     * A copy/move ([kind]) like [nativeJobSubmit], plus [policy] (the sticky
+     * "apply to all" bits of `fs_jobs::policy`) and, when [targets] is not
+     * null, one exact destination path per source on the target folder's
+     * backend (an empty entry = folder + name) with one [replace] flag each
+     * (the user already answered Replace / Merge for it).  [prune] (a move
+     * retry only, null = none): bridge locations of source folders the core
+     * removes afterwards IF they are then empty, deepest first; a plain
+     * rmdir each, never recursive.  Job id or a negative error code.
+     */
+    external fun nativeJobSubmitEx(
+        ctx: Long,
+        kind: Int,
+        target: ByteArray,
+        sources: Array<ByteArray>,
+        targets: Array<ByteArray>?,
+        replace: BooleanArray?,
+        policy: Int,
+        prune: Array<ByteArray>?,
+        extra: ByteArray?,
+    ): Long
+
+    /** Counts files / folders / bytes of [sources] on a core thread (0 = default limits); id > 0 or a negative code. */
+    external fun nativePrescanStart(ctx: Long, sources: Array<ByteArray>, maxEntries: Long, maxMillis: Long): Long
+
+    /** `state u8 | complete u8 | files | dirs | bytes | unreadable` (u64 LE); null for an unknown id. */
+    external fun nativePrescanPoll(id: Long): ByteArray?
+
+    /** Cancels and forgets the pre-scan. */
+    external fun nativePrescanFree(id: Long)
+
     // -- checksums on demand (rust-jni hashing.rs, round 3) -------------------
 
     /** Starts BLAKE3 / SHA-256 ([dev.blazer.files.logic.PropertyFacts] bits) of [location]; id > 0 or a negative code. */
@@ -195,6 +235,35 @@ object NativeBridge {
 
     /** Cancels and forgets the session. */
     external fun nativeChecksumFree(id: Long)
+
+    // -- batch rename RegEx (rust-jni batch_rename.rs, round 4 fix) ----------
+
+    /**
+     * Every match of [pattern] in each of the [count] NUL-joined [names]
+     * replaced by [replacement], in the linear-time `regex` crate (never
+     * hangs); answer decoded by [dev.blazer.files.logic.RegexRename.decode].
+     * Pure CPU, no context.
+     */
+    external fun nativeRegexRename(names: ByteArray, count: Int, pattern: ByteArray, replacement: ByteArray): ByteArray?
+
+    // -- folder row counts (rust-jni counts.rs, round 4 fix) ----------------
+
+    /** A new cancel token for [nativeCountEntries] (> 0). */
+    external fun nativeCountToken(): Long
+
+    /** Stops a running count at its next entry. */
+    external fun nativeCountCancel(token: Long)
+
+    /** Cancels and forgets the token. */
+    external fun nativeCountFree(token: Long)
+
+    /**
+     * The entries of the folder at [location] (dot-names only when [hidden]),
+     * names only, no listing built; stops past [cap] (a result above it =
+     * "more").  Phone storage, or the root daemon only when it already runs;
+     * negative code otherwise.  Blocking: off the main thread.
+     */
+    external fun nativeCountEntries(ctx: Long, token: Long, location: ByteArray, hidden: Boolean, cap: Long): Long
     external fun nativeJobForget(ctx: Long, job: Long): Int
 
     // archives as folders (location tag 4)

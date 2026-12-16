@@ -274,3 +274,44 @@ fn two_spellings_of_one_trash_root_are_one_root() {
     std::fs::write(&journal, lines.join("\n") + "\n").unwrap();
     assert_eq!(trash_roots_from_journal(&journal), vec![vol.join(TRASH_DIR)]);
 }
+
+/// Pattern lines keep their spaces (`^ ` = a name starting with a space);
+/// only the line terminator goes and fully empty RegEx lines are skipped.
+/// A line of spaces only, or a folder line naming no folder (`/`, blank), is
+/// an error at save, never ignored.
+#[test]
+fn pattern_lines_keep_their_spaces_and_blank_lines_are_errors() {
+    let now = SystemTime::now();
+    let f = |name: &str| FileFacts { name: name.into(), rel_path: name.into(), size: 1, mtime: now, hidden_path: false };
+    let m = Matcher { name: Some(NamePattern::Regexes(vec!["^ ".into(), "".into(), "x\r\n".into()])), ..Default::default() };
+    let cm = compile(&m).unwrap();
+    assert_eq!(matches(&cm, &f(" lead.txt"), now), MatchVerdict::Match);
+    assert_eq!(matches(&cm, &f("box.txt"), now), MatchVerdict::Match, "terminator stripped, `x` kept");
+    assert_eq!(matches(&cm, &f("lead.pdf"), now), MatchVerdict::Reject(RejectReason::Name), "`^ ` was trimmed to `^`");
+    // an exclude regex `^ ` excludes only names starting with a space
+    let m = Matcher { exclude: vec![NamePattern::Regexes(vec!["^ ".into()])], ..Default::default() };
+    let cm = compile(&m).unwrap();
+    assert_eq!(matches(&cm, &f("a.txt"), now), MatchVerdict::Match);
+    assert_eq!(matches(&cm, &f(" a.txt"), now), MatchVerdict::Reject(RejectReason::Excluded));
+    // spaces-only lines: errors in every box
+    for m in [
+        Matcher { name: Some(NamePattern::Regexes(vec!["a".into(), "  ".into()])), ..Default::default() },
+        Matcher { name: Some(NamePattern::Globs(vec![" ".into()])), ..Default::default() },
+        Matcher { exclude: vec![NamePattern::Globs(vec!["".into()])], ..Default::default() },
+        Matcher { exclude: vec![NamePattern::Regexes(vec!["\t".into()])], ..Default::default() },
+        Matcher { exclude_dirs: vec![NamePattern::Globs(vec!["".into()])], ..Default::default() },
+        Matcher { exclude_dirs: vec![NamePattern::Globs(vec!["/".into()])], ..Default::default() },
+        Matcher { exclude_dirs: vec![NamePattern::Regexes(vec!["//".into()])], ..Default::default() },
+        Matcher { exclude_dirs: vec![NamePattern::Globs(vec!["  ".into()])], ..Default::default() },
+    ] {
+        assert!(compile(&m).is_err(), "{m:?}");
+        let mut r = rule_with_sources(&[("/storage/emulated/0/Download", false)]);
+        r.matcher = m;
+        assert!(has(&validate(&r), "pattern"), "a blank line passed validation");
+    }
+    // a folder line keeps inner and outer spaces: ` cache` is not `cache`
+    let m = Matcher { exclude_dirs: vec![NamePattern::Globs(vec![" cache".into()])], ..Default::default() };
+    let cm = compile(&m).unwrap();
+    assert!(cm.excludes_dir(" cache"));
+    assert!(!cm.excludes_dir("cache"));
+}

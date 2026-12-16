@@ -54,7 +54,7 @@ fn wait(engine: &JobEngine, id: u64) -> u8 {
 #[test]
 fn regex_lists_match_any_line_and_the_old_single_regex_still_reads() {
     let m = Matcher {
-        name: Some(NamePattern::Regexes(vec!["^IMG_".into(), " ".into(), "screenshot".into()])),
+        name: Some(NamePattern::Regexes(vec!["^IMG_".into(), "".into(), "screenshot".into()])),
         ..Default::default()
     };
     let cm = compile(&m).unwrap();
@@ -101,7 +101,7 @@ fn excludes_mix_globs_and_regexes() {
 #[test]
 fn folder_patterns_follow_filepipe() {
     let globs = Matcher {
-        exclude_dirs: vec![NamePattern::Globs(vec!["cache".into(), "/top".into(), "a/b*".into(), "  ".into()])],
+        exclude_dirs: vec![NamePattern::Globs(vec!["cache".into(), "/top".into(), "a/b*".into()])],
         ..Default::default()
     };
     let cm = compile(&globs).unwrap();

@@ -292,11 +292,13 @@ impl DirPattern {
 }
 
 fn compile_dir_pattern(raw: &str, regex: bool) -> Result<Option<DirPattern>, MatchError> {
-    let p = raw.trim().trim_end_matches('/');
+    // Only the line terminator goes; spaces are part of the pattern.  A line
+    // that names no folder (blank, or only `/`) is an error, never ignored.
+    let p = pattern_line(raw).trim_end_matches('/');
     let anchored = p.starts_with('/');
     let body = p.trim_start_matches('/');
-    if body.is_empty() {
-        return Ok(None);
+    if body.trim().is_empty() {
+        return Err(MatchError(format!("a folder line names no folder: {raw:?}")));
     }
     let relative = anchored || body.contains('/');
     Ok(Some(if regex {
@@ -378,17 +380,47 @@ fn compile_regex(p: &str) -> Result<regex::Regex, MatchError> {
         .map_err(|e| MatchError(e.to_string()))
 }
 
+/// A pattern line without its line terminator; nothing else is trimmed
+/// (`^ ` stays `^ `: a name starting with a space).
+fn pattern_line(raw: &str) -> &str {
+    raw.trim_end_matches(['\r', '\n'])
+}
+
+/// A line of spaces only cannot be told from an empty one in the editor,
+/// and as a pattern it would quietly match (or exclude) every name holding a
+/// space: refused.
+fn blank_line_error(raw: &str) -> MatchError {
+    MatchError(format!("a pattern line holds only spaces: {raw:?}"))
+}
+
 fn compile_pattern(
     p: Option<&NamePattern>,
 ) -> Result<(Vec<String>, Vec<regex::Regex>), MatchError> {
     match p {
         None => Ok((Vec::new(), Vec::new())),
-        Some(NamePattern::Globs(g)) => Ok((g.clone(), Vec::new())),
+        Some(NamePattern::Globs(g)) => {
+            let mut out = Vec::new();
+            for raw in g {
+                let line = pattern_line(raw);
+                if line.trim().is_empty() {
+                    return Err(blank_line_error(raw));
+                }
+                out.push(line.to_string());
+            }
+            Ok((out, Vec::new()))
+        }
         Some(NamePattern::Regex(r)) => Ok((Vec::new(), vec![compile_regex(r)?])),
         Some(NamePattern::Regexes(rs)) => {
             let mut out = Vec::new();
-            for r in rs.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
-                out.push(compile_regex(r)?);
+            for raw in rs {
+                let line = pattern_line(raw);
+                if line.is_empty() {
+                    continue;
+                }
+                if line.trim().is_empty() {
+                    return Err(blank_line_error(raw));
+                }
+                out.push(compile_regex(line)?);
             }
             Ok((Vec::new(), out))
         }

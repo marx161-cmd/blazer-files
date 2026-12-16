@@ -741,7 +741,8 @@ class SorterUi(
             orientation = LinearLayout.VERTICAL
             addView(header)
             if (items.isNotEmpty()) {
-                val rowsHeight = dp(26) * items.size
+                // Phone check 2026-12-16: a row is ~44dp with the app font; 26dp cut a 3-row list to 2.
+                val rowsHeight = dp(46) * items.size + dp(8)
                 val cap = (activity.resources.displayMetrics.heightPixels * 0.55).toInt()
                 addView(
                     ListView(activity).apply {

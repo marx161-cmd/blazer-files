@@ -1896,13 +1896,16 @@ pub const OUTCOME_COPIED_SOURCE_KEPT: &str = "copied-source-kept";
 /// `KeptBack.state`: the kept file is back under its name.
 pub const KEPT_RESTORED: &str = "restored";
 /// `KeptBack.state`: it stays in the trash (`why`: "name taken", an error);
-/// counted in the run's summary, never removed by the trash expiry.
+/// counted in the run's summary and listed in History with Restore / Delete
+/// ([`kept_files`]); the trash expiry removes it after [`KEPT_LEFT_MAX_AGE`].
 pub const KEPT_LEFT: &str = "left";
 /// `KeptBack.state`: the keep-aside rename itself failed; nothing was kept.
 pub const KEPT_NOT_MOVED: &str = "not-moved";
-/// `KeptBack.state`: an interrupted move had in fact completed; the kept file
-/// is the replaced one (undo puts it back).
+/// `KeptBack.state`: an interrupted move or copy had in fact completed; the
+/// kept file is the replaced one (undo puts it back).
 pub const KEPT_REPLACED: &str = "replaced";
+/// `KeptBack.state`: a left file the user deleted from History.
+pub const KEPT_DELETED: &str = "deleted";
 
 /// Renames `from` to `to` only while `to` is free.  ONE implementation:
 /// fs-local's no-replace rename (renameat2 NOREPLACE -> link + unlink with
@@ -1966,10 +1969,9 @@ pub struct Recovered {
 /// kept aside for an item that never completed (the process died between
 /// the keep-aside and the move, or before the item's done line) goes back
 /// to its name ([`put_back`]).  Runs still going in this process are left to
-/// their own run.  An interrupted move that did complete (the source gone,
+/// their own run.  An interrupted move or copy that did complete ([`replace_finished`]:
 /// a different file at the name) is journalled as [`KEPT_REPLACED`].
 pub fn recover_kept(journal: &Path) -> Result<Recovered, FsError> {
-    use std::os::unix::fs::MetadataExt;
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let text = match std::fs::read_to_string(journal) {
@@ -1995,29 +1997,21 @@ pub fn recover_kept(journal: &Path) -> Result<Recovered, FsError> {
     if todo.is_empty() {
         return Ok(out);
     }
-    let file = OpenOptions::new().read(true).append(true).open(journal).map_err(|e| FsError::from_io(&e, None))?;
-    let writer = JournalWriter { file: Mutex::new(file), line_lock: journal_lock(journal), path: journal.to_path_buf() };
-    ensure_newline(&writer)?;
+    let writer = open_writer(journal)?;
     for ((run_id, src), (op, k)) in todo {
-        if !st.done.contains_key(&(*run_id, src.clone())) && op == "move" {
-            let src_gone = std::fs::symlink_metadata(src).is_err();
-            let other_at_dst = std::fs::symlink_metadata(&k.dst)
-                .map(|m| k.key != Some((m.dev(), m.ino())))
-                .unwrap_or(false);
-            if src_gone && other_at_dst && std::fs::symlink_metadata(&k.path).is_ok() {
-                write_line(
-                    &writer,
-                    &JournalLine::KeptBack {
-                        run_id: *run_id,
-                        src: src.clone(),
-                        kept: k.path.clone(),
-                        dst: k.dst.clone(),
-                        state: KEPT_REPLACED.into(),
-                        why: None,
-                    },
-                )?;
-                continue;
-            }
+        if replace_finished(&st, *run_id, src, op, k) {
+            write_line(
+                &writer,
+                &JournalLine::KeptBack {
+                    run_id: *run_id,
+                    src: src.clone(),
+                    kept: k.path.clone(),
+                    dst: k.dst.clone(),
+                    state: KEPT_REPLACED.into(),
+                    why: None,
+                },
+            )?;
+            continue;
         }
         match put_back(&writer, *run_id, src, k)? {
             KEPT_RESTORED => out.restored += 1,
@@ -2026,6 +2020,48 @@ pub fn recover_kept(journal: &Path) -> Result<Recovered, FsError> {
         }
     }
     Ok(out)
+}
+
+/// True when an interrupted item whose old destination file was kept aside
+/// had in fact REPLACED it (the process died after the publish, before the
+/// item's done line): a different file than the kept one stands at the
+/// name, the kept file is still there, and
+/// - the journal shows the publish (a done line saying the copy is complete
+///   with the source kept), or
+/// - a move: its source is gone (moved), or
+/// - a copy: its source still exists and the file at the name has the
+///   source's size and mtime (the copy keeps the mtime).
+///
+/// Then the kept file is the replaced one (journalled "replaced", normal
+/// trash expiry, undo puts it back); putting it "back" would fail on the
+/// taken name and leave it "left" forever.
+fn replace_finished(st: &KeptStates, run_id: u64, src: &str, op: &str, k: &Kept) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let key = (run_id, src.to_string());
+    let journal_publish = match st.done.get(&key).map(String::as_str) {
+        None => false,
+        Some(OUTCOME_COPIED_SOURCE_KEPT) => true,
+        // any other done line: the item ended without completing
+        Some(_) => return false,
+    };
+    let Ok(at_dst) = std::fs::symlink_metadata(&k.dst) else { return false };
+    let other_at_dst = k.key != Some((at_dst.dev(), at_dst.ino()));
+    if !other_at_dst || std::fs::symlink_metadata(&k.path).is_err() {
+        return false;
+    }
+    if journal_publish {
+        return true;
+    }
+    let src_now = std::fs::symlink_metadata(src);
+    match op {
+        "move" => src_now.is_err(),
+        "copy" => src_now.is_ok_and(|s| {
+            s.is_file()
+                && s.len() == at_dst.len()
+                && (s.mtime(), s.mtime_nsec()) == (at_dst.mtime(), at_dst.mtime_nsec())
+        }),
+        _ => false,
+    }
 }
 
 /// The kept-aside bookkeeping of a journal: per `(run id, src)` the kept
@@ -2076,7 +2112,10 @@ pub fn runs_holding_kept(journal: &Path) -> HashSet<u64> {
         if st.done.get(key).map(String::as_str) == Some("done") {
             continue;
         }
-        if matches!(st.back.get(key).map(String::as_str), Some(KEPT_RESTORED | KEPT_NOT_MOVED | KEPT_REPLACED)) {
+        if matches!(
+            st.back.get(key).map(String::as_str),
+            Some(KEPT_RESTORED | KEPT_NOT_MOVED | KEPT_REPLACED | KEPT_DELETED)
+        ) {
             continue;
         }
         if std::fs::symlink_metadata(&k.path).is_ok() {
@@ -2088,13 +2127,177 @@ pub fn runs_holding_kept(journal: &Path) -> HashSet<u64> {
 
 /// The trash expiry for a journal's trash ([`expire_trash`] over
 /// [`trash_roots_from_journal`]): first puts interrupted runs' kept files
-/// back ([`recover_kept`]), then never removes a run folder that still
-/// holds a kept file of an item that did not complete ([`runs_holding_kept`]).
+/// back ([`recover_kept`]), then keeps a run folder that still holds a kept
+/// file of an item that did not complete ([`runs_holding_kept`], listed in
+/// History with Restore / Delete, [`kept_files`]) for
+/// [`KEPT_LEFT_MAX_AGE`] instead of `max_age`; after that it expires too.
 pub fn expire_journal_trash(journal: &Path, now: SystemTime, max_age: Duration) -> usize {
     let _ = recover_kept(journal);
     let roots = trash_roots_from_journal(journal);
-    let keep = runs_holding_kept(journal);
+    let now_ms = now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let left_ms = KEPT_LEFT_MAX_AGE.as_millis() as u64;
+    let keep: HashSet<u64> =
+        runs_holding_kept(journal).into_iter().filter(|run_ms| now_ms.saturating_sub(*run_ms) <= left_ms).collect();
     expire_trash_except(&roots, now, Some(max_age), &keep)
+}
+
+/// How long a file kept aside and NOT put back ("left": the name was taken)
+/// stays in the trash before the expiry removes it: 90 days, three times the
+/// normal trash age, while History lists it with Restore / Delete and counts
+/// it in its header.
+pub const KEPT_LEFT_MAX_AGE: Duration = Duration::from_secs(90 * 24 * 3600);
+
+/// A file kept aside for an item that did not complete and that is still in
+/// the trash, not put back ([`KEPT_LEFT`]): shown in History per run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeptFile {
+    pub run_id: u64,
+    /// The item's source (identifies the item in the journal).
+    pub src: String,
+    /// Where it is now (in the trash).
+    pub kept: String,
+    /// The name it stood at (where Restore puts it).
+    pub dst: String,
+    /// Why it was not put back ("name taken", an error).
+    pub why: Option<String>,
+}
+
+/// Every [`KeptFile`] of `journal` that still exists, oldest run first.
+pub fn kept_files(journal: &Path) -> Vec<KeptFile> {
+    let Ok(text) = std::fs::read_to_string(journal) else { return Vec::new() };
+    kept_files_in(&text)
+}
+
+fn kept_files_in(text: &str) -> Vec<KeptFile> {
+    // the last KeptBack line per item decides; an undo that put it back
+    // writes an Undone line of kind "kept"
+    let mut last: HashMap<(u64, String), (String, String, String, Option<String>)> = HashMap::new();
+    let mut undone: HashSet<(u64, String)> = HashSet::new();
+    for line in text.lines() {
+        match serde_json::from_str::<JournalLine>(line) {
+            Ok(JournalLine::KeptBack { run_id, src, kept, dst, state, why }) => {
+                last.insert((run_id, src), (state, kept, dst, why));
+            }
+            Ok(JournalLine::Undone { run_id, src, kind }) if kind == KEPT_UNDONE => {
+                undone.insert((run_id, src));
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<KeptFile> = last
+        .into_iter()
+        .filter(|(key, (state, kept, _, _))| {
+            state == KEPT_LEFT && !undone.contains(key) && std::fs::symlink_metadata(kept).is_ok()
+        })
+        .map(|((run_id, src), (_, kept, dst, why))| KeptFile { run_id, src, kept, dst, why })
+        .collect();
+    out.sort_by(|a, b| (a.run_id, &a.kept).cmp(&(b.run_id, &b.kept)));
+    out
+}
+
+/// What [`restore_kept_file`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptRestore {
+    /// Back under this name.
+    Restored(String),
+    /// The name is taken (never replaced): `suggest` is a free name next to
+    /// it (`name (1)`) for "Restore as".
+    NameTaken { suggest: String },
+}
+
+/// The [`KeptFile`] of `run_id` at `kept`, with its recorded (dev, ino).
+fn find_left(journal: &Path, run_id: u64, kept: &str) -> Result<(KeptFile, Option<(u64, u64)>), FsError> {
+    let text = std::fs::read_to_string(journal).map_err(|e| FsError::from_io(&e, None))?;
+    let f = kept_files_in(&text)
+        .into_iter()
+        .find(|f| f.run_id == run_id && f.kept == kept)
+        .ok_or_else(|| FsError::with_message(fs_types::FsErrorKind::NotFound, "this kept file is no longer listed"))?;
+    let key = kept_states(&text).kept.get(&(run_id, f.src.clone())).and_then(|(_, k)| k.key);
+    Ok((f, key))
+}
+
+/// The file at `kept` must still be the very file kept (same dev + inode).
+fn still_the_kept_file(kept: &str, key: Option<(u64, u64)>) -> Result<(), FsError> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(kept).map_err(|e| FsError::from_io(&e, None))?;
+    if key.is_some_and(|k| k != (m.dev(), m.ino())) {
+        return Err(FsError::with_message(
+            fs_types::FsErrorKind::Busy,
+            "another file has its place in the trash; nothing was changed",
+        ));
+    }
+    Ok(())
+}
+
+fn open_writer(journal: &Path) -> Result<JournalWriter, FsError> {
+    let file = OpenOptions::new().read(true).append(true).open(journal).map_err(|e| FsError::from_io(&e, None))?;
+    let writer = JournalWriter { file: Mutex::new(file), line_lock: journal_lock(journal), path: journal.to_path_buf() };
+    ensure_newline(&writer)?;
+    Ok(writer)
+}
+
+/// History's "Restore" for a [`KeptFile`]: a no-replace rename back to its
+/// name, or with `as_name` to that name in the same folder ("Restore as
+/// `name (1)`").  A taken name is never replaced: [`KeptRestore::NameTaken`]
+/// with a free name to offer.  Journalled as restored (with the name used).
+pub fn restore_kept_file(journal: &Path, run_id: u64, kept: &str, as_name: Option<&str>) -> Result<KeptRestore, FsError> {
+    let (f, key) = find_left(journal, run_id, kept)?;
+    still_the_kept_file(kept, key)?;
+    let dst = Path::new(&f.dst);
+    let target = match as_name {
+        None => dst.to_path_buf(),
+        Some(n) if n.is_empty() || n == "." || n == ".." || n.contains('/') || n.contains('\0') => {
+            return Err(FsError::invalid_name("not a file name"));
+        }
+        Some(n) => dst.parent().unwrap_or(Path::new("/")).join(n),
+    };
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| FsError::from_io(&e, None))?;
+    }
+    match rename_noreplace(Path::new(kept), &target) {
+        Ok(()) => {}
+        Err(e) if e.is_exists() => {
+            let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let free = free_in(target.parent().unwrap_or(Path::new("/")), &name);
+            let suggest = free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return Ok(KeptRestore::NameTaken { suggest });
+        }
+        Err(e) => return Err(e),
+    }
+    let target = target.to_string_lossy().into_owned();
+    let writer = open_writer(journal)?;
+    write_line(
+        &writer,
+        &JournalLine::KeptBack {
+            run_id,
+            src: f.src,
+            kept: f.kept,
+            dst: target.clone(),
+            state: KEPT_RESTORED.into(),
+            why: None,
+        },
+    )?;
+    Ok(KeptRestore::Restored(target))
+}
+
+/// History's "Delete" for a [`KeptFile`]: removes it for good (only the very
+/// file kept) and journals it as deleted.
+pub fn delete_kept_file(journal: &Path, run_id: u64, kept: &str) -> Result<(), FsError> {
+    let (f, key) = find_left(journal, run_id, kept)?;
+    still_the_kept_file(kept, key)?;
+    std::fs::remove_file(kept).map_err(|e| FsError::from_io(&e, None))?;
+    let writer = open_writer(journal)?;
+    write_line(
+        &writer,
+        &JournalLine::KeptBack {
+            run_id,
+            src: f.src,
+            kept: f.kept,
+            dst: f.dst,
+            state: KEPT_DELETED.into(),
+            why: None,
+        },
+    )
 }
 
 /// Append one journal line and fsync it: W2 requires the intent to be durable
@@ -2642,9 +2845,12 @@ pub struct RunSummary {
     /// Items that replaced a file (kept in the trash, undo puts it back).
     pub replaced: usize,
     /// M1: files kept aside for items that did not complete and NOT put back
-    /// (the name was taken by then, or an error): they wait in the trash
-    /// (never expired) and undo puts them back once the name is free.
+    /// (the name was taken by then, or an error) that are still in the trash:
+    /// listed in `kept_files` (History: Restore / Delete), expired after
+    /// [`KEPT_LEFT_MAX_AGE`]; undo puts them back once the name is free.
     pub kept_aside: usize,
+    /// Those files, one by one.
+    pub kept_files: Vec<KeptFile>,
     /// Replaced files whose kept copy is gone (trash expired or emptied):
     /// undo cannot put those back.
     pub kept_gone: usize,
@@ -2665,8 +2871,6 @@ pub fn journal_runs(journal: &Path) -> Result<Vec<RunSummary>, FsError> {
     let mut at: HashMap<u64, usize> = HashMap::new();
     let mut replaced_kept: Vec<(u64, String, String)> = Vec::new();
     let mut kept_undone: HashSet<(u64, String)> = HashSet::new();
-    // the LAST state per item (a later restore by undo is an Undone line)
-    let mut kept_back: HashMap<(u64, String), String> = HashMap::new();
     fn slot<'a>(runs: &'a mut Vec<RunSummary>, at: &mut HashMap<u64, usize>, id: u64) -> &'a mut RunSummary {
         let i = *at.entry(id).or_insert_with(|| {
             runs.push(RunSummary { run_id: id, ..Default::default() });
@@ -2707,16 +2911,15 @@ pub fn journal_runs(journal: &Path) -> Result<Vec<RunSummary>, FsError> {
                     kept_undone.insert((run_id, src));
                 }
             }
-            JournalLine::KeptBack { run_id, src, state, .. } => {
-                kept_back.insert((run_id, src), state);
-            }
-            JournalLine::Intent { .. } | JournalLine::Dir { .. } => {}
+            JournalLine::KeptBack { .. } | JournalLine::Intent { .. } | JournalLine::Dir { .. } => {}
         }
     }
-    for ((run_id, _), state) in &kept_back {
-        if state == KEPT_LEFT {
-            slot(&mut runs, &mut at, *run_id).kept_aside += 1;
-        }
+    // the LAST KeptBack state per item decides (a later restore by undo is
+    // an Undone line); only files still in the trash count
+    for f in kept_files_in(&text) {
+        let r = slot(&mut runs, &mut at, f.run_id);
+        r.kept_aside += 1;
+        r.kept_files.push(f);
     }
     for (run_id, src, k) in replaced_kept {
         if kept_undone.contains(&(run_id, src)) {

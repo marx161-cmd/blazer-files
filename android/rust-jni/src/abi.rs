@@ -1776,6 +1776,31 @@ pub extern "C" fn blazer_sort_trash(journal: *const u8, journal_len: usize, acti
     })
 }
 
+/// History's Restore (1) / Delete (2) of a file kept aside and left in the
+/// trash (`sorter::kept_json`).  `as_name` empty = its own name.  Blocking.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn blazer_sort_kept(
+    journal: *const u8,
+    journal_len: usize,
+    action: i32,
+    run_id: u64,
+    kept: *const u8,
+    kept_len: usize,
+    as_name: *const u8,
+    as_name_len: usize,
+) -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        let kept = String::from_utf8_lossy(bytes_in(kept, kept_len)).into_owned();
+        let as_name = String::from_utf8_lossy(bytes_in(as_name, as_name_len)).into_owned();
+        let as_name = (!as_name.is_empty()).then_some(as_name);
+        json_blob(path_of(bytes_in(journal, journal_len)).and_then(|j| {
+            crate::sorter::kept_json(&j, action, run_id, &kept, as_name.as_deref())
+        }))
+    })
+}
+
 /// Validation only, no listing: JSON `{"errors":[…]}` (empty = valid).
 #[no_mangle]
 pub extern "C" fn blazer_sort_validate(rule: *const u8, rule_len: usize) -> *mut Blob {

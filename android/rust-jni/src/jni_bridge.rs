@@ -1094,6 +1094,37 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortTrash(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortKept(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    journal: jbyteArray,
+    action: jint,
+    run_id: jlong,
+    kept: jbyteArray,
+    as_name: jbyteArray,
+) -> jbyteArray {
+    jguard(std::ptr::null_mut(), || {
+        let (Some(journal), Some(kept)) = (read_byte_array(&env, journal), read_byte_array(&env, kept)) else {
+            return glue_error(std::ptr::null_mut(), "could not read the journal or the kept path");
+        };
+        let as_name = read_byte_array(&env, as_name).unwrap_or_default();
+        to_jbytes(
+            &env,
+            blazer_sort_kept(
+                journal.as_ptr(),
+                journal.len(),
+                action,
+                run_id as u64,
+                kept.as_ptr(),
+                kept.len(),
+                as_name.as_ptr(),
+                as_name.len(),
+            ),
+        )
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortValidate(
     env: JNIEnv<'_>,
     _this: JObject<'_>,

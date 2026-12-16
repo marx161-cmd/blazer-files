@@ -587,6 +587,26 @@ pub fn watch_count() -> usize {
     watchers().lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
+/// History's actions on a file kept aside and left in the trash
+/// (`fs_sort::kept_files`, listed per run in the history JSON as
+/// `kept_files`): `action` 1 = Restore (no-replace; `as_name` = "Restore as"
+/// that name in the same folder), 2 = Delete.  JSON: `{"restored": path}`,
+/// `{"taken": true, "suggest": "name (1)"}` (nothing changed), or
+/// `{"deleted": true}`.
+pub fn kept_json(journal: &Path, action: i32, run_id: u64, kept: &str, as_name: Option<&str>) -> Result<Value, FsError> {
+    match action {
+        1 => Ok(match fs_sort::restore_kept_file(journal, run_id, kept, as_name)? {
+            fs_sort::KeptRestore::Restored(p) => json!({ "restored": p }),
+            fs_sort::KeptRestore::NameTaken { suggest } => json!({ "taken": true, "suggest": suggest }),
+        }),
+        2 => {
+            fs_sort::delete_kept_file(journal, run_id, kept)?;
+            Ok(json!({ "deleted": true }))
+        }
+        _ => Err(FsError::invalid_name("unknown kept-file action")),
+    }
+}
+
 /// Every run in the journal, newest first.
 pub fn history_json(journal: &Path) -> Result<Value, FsError> {
     let runs = fs_sort::journal_runs(journal)?;

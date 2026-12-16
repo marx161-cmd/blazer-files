@@ -1039,9 +1039,16 @@ class SorterUi(
             val failed = SorterSchedules.failures(ctx).map { (at, rule, why) ->
                 ctx.getString(R.string.sorter_history_sched_failed, Format.date(at * 1_000_000L), rule.ifEmpty { "schedule" }, why)
             }
+            // item 2 (review 5): files left in the trash are counted up front
+            val keptTotal = keptCount(runs)
             Core.main {
                 if (activity.isFinishing) return@main
-                val builder = AlertDialog.Builder(activity).setTitle(R.string.sorter_history)
+                val builder = AlertDialog.Builder(activity)
+                if (keptTotal > 0) {
+                    builder.setTitle(ctx.resources.getQuantityString(R.plurals.sorter_history_kept_count, keptTotal, keptTotal))
+                } else {
+                    builder.setTitle(R.string.sorter_history)
+                }
                 if (runs.isEmpty() && failed.isEmpty()) {
                     builder.setMessage(R.string.sorter_history_empty)
                 } else {
@@ -1070,7 +1077,11 @@ class SorterUi(
                         }
                     }
                     builder.setItems(labels.toTypedArray()) { _, which ->
-                        if (which < failed.size) clearScheduleFailures() else confirmUndo(runs[which - failed.size])
+                        when {
+                            which < failed.size -> clearScheduleFailures()
+                            keptFilesOf(runs[which - failed.size]).isNotEmpty() -> showKept(runs[which - failed.size])
+                            else -> confirmUndo(runs[which - failed.size])
+                        }
                     }
                 }
                 builder.setNeutralButton(R.string.sorter_trash) { _, _ -> showTrash() }
@@ -1085,6 +1096,81 @@ class SorterUi(
 
     /** Null = the source volume's own `.blazer-trash` (chosen in Rust). */
     private fun trashBytes(): ByteArray? = null
+
+    /**
+     * A run that left files in the trash (kept aside for an item that did
+     * not complete, their name taken): each file with Restore / Delete, and
+     * the run's Undo below them.
+     */
+    private fun showKept(run: Map<String, Any?>) {
+        val files = keptFilesOf(run)
+        val labels = files.map { f ->
+            ctx.getString(R.string.sorter_kept_item, f.name, f.why ?: ctx.getString(R.string.sorter_kept_why_unknown))
+        } + ctx.getString(R.string.sorter_kept_undo_item)
+        AlertDialog.Builder(activity)
+            .setTitle(MiniJson.str(run["rule_name"]).ifEmpty { "run" } + " · " + Format.date(MiniJson.long(run["run_id"]) * 1_000_000L))
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which < files.size) keptActions(files[which]) else confirmUndo(run)
+            }
+            .setNegativeButton(R.string.action_cancel) { _, _ -> showHistory() }
+            .setOnCancelListener { showHistory() }
+            .show()
+    }
+
+    private fun keptActions(f: KeptFile) {
+        AlertDialog.Builder(activity)
+            .setTitle(f.name)
+            .setMessage(ctx.getString(R.string.sorter_kept_info, f.kept, f.dst, f.why ?: ctx.getString(R.string.sorter_kept_why_unknown)))
+            .setPositiveButton(R.string.sorter_kept_restore) { _, _ -> restoreKept(f, null) }
+            .setNeutralButton(R.string.sorter_kept_delete) { _, _ ->
+                AlertDialog.Builder(activity)
+                    .setMessage(ctx.getString(R.string.sorter_kept_delete_confirm, f.name))
+                    .setPositiveButton(R.string.sorter_kept_delete) { _, _ -> keptAction(f, 2, null) }
+                    .setNegativeButton(R.string.action_cancel) { _, _ -> showHistory() }
+                    .show()
+            }
+            .setNegativeButton(R.string.action_cancel) { _, _ -> showHistory() }
+            .show()
+    }
+
+    /** Restore never replaces: a taken name offers "Restore as name (1)". */
+    private fun restoreKept(f: KeptFile, asName: String?) = keptAction(f, 1, asName)
+
+    private fun keptAction(f: KeptFile, action: Int, asName: String?) {
+        val journal = SorterStore.journal(ctx).absolutePath.toByteArray(Charsets.UTF_8)
+        Core.background {
+            val bytes = NativeBridge.nativeSortKept(
+                journal, action, f.runId, f.kept.toByteArray(Charsets.UTF_8), asName?.toByteArray(Charsets.UTF_8),
+            )
+            val error = if (bytes == null) Core.lastError() else null
+            val r = bytes?.let { runCatching { MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8))) }.getOrNull() }
+            Core.main {
+                if (activity.isFinishing) return@main
+                when {
+                    r == null -> {
+                        toast(error ?: ctx.getString(R.string.error_generic))
+                        showHistory()
+                    }
+                    r["taken"] == true -> {
+                        val suggest = MiniJson.str(r["suggest"])
+                        AlertDialog.Builder(activity)
+                            .setMessage(ctx.getString(R.string.sorter_kept_taken, asName ?: f.name, suggest))
+                            .setPositiveButton(ctx.getString(R.string.sorter_kept_restore_as, suggest)) { _, _ -> restoreKept(f, suggest) }
+                            .setNegativeButton(R.string.action_cancel) { _, _ -> showHistory() }
+                            .show()
+                    }
+                    r.containsKey("restored") -> {
+                        toast(ctx.getString(R.string.sorter_kept_restored, MiniJson.str(r["restored"])))
+                        showHistory()
+                    }
+                    else -> {
+                        toast(ctx.getString(R.string.sorter_kept_deleted))
+                        showHistory()
+                    }
+                }
+            }
+        }
+    }
 
     /** Tapping a "scheduled run could not start" note offers to clear the notes. */
     private fun clearScheduleFailures() {
@@ -1221,6 +1307,20 @@ class SorterUi(
         }
 
         private const val MB = 1_048_576L
+
+        /** One file a run left in the trash (`fs_sort::KeptFile`, a run's `kept_files`). */
+        data class KeptFile(val runId: Long, val kept: String, val dst: String, val why: String?) {
+            val name: String get() = kept.substringAfterLast('/')
+        }
+
+        /** The files [run] (a history JSON object) left in the trash. */
+        fun keptFilesOf(run: Map<String, Any?>): List<KeptFile> = MiniJson.arr(run["kept_files"]).map {
+            val o = MiniJson.obj(it)
+            KeptFile(MiniJson.long(o["run_id"]), MiniJson.str(o["kept"]), MiniJson.str(o["dst"]), o["why"] as? String)
+        }
+
+        /** History's header count: every file still left in the trash, all runs. */
+        fun keptCount(runs: List<Map<String, Any?>>): Int = runs.sumOf { keptFilesOf(it).size }
     }
 }
 

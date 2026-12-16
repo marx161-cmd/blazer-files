@@ -2,6 +2,7 @@ package dev.blazer.files
 
 import dev.blazer.files.logic.MiniJson
 import dev.blazer.files.logic.SortRuleSpec
+import dev.blazer.files.ui.SorterUi
 import dev.blazer.files.wire.JobSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -117,6 +118,62 @@ class SorterUiTest {
         val report = MiniJson.obj(MiniJson.parse(String(NativeBridge.nativeSortUndo(ctx, journal, MiniJson.long(run["run_id"]))!!)))
         assertEquals(2L, MiniJson.long(report["restored"]))
         assertEquals("bb", File(src, "sub/b.jpg").readText())
+    }
+
+    /**
+     * Review 5 item 2: a file kept aside and left in the trash (its name was
+     * taken) is listed with its run and counted for History's header;
+     * Restore never replaces the taken name and offers `name (1)`, "Restore
+     * as" puts it there, Delete removes it — through the host library.
+     */
+    @Test
+    fun leftFilesAreListedAndCanBeRestoredOrDeleted() {
+        HostTestSupport.requireLibrary()
+        val root = HostTestSupport.workDir("sorter-kept").absoluteFile
+        val run = 1_700_000_000_000L
+        val keptDir = File(root, "vol/.blazer-trash/$run").apply { mkdirs() }
+        val out = File(root, "out").apply { mkdirs() }
+        val keep1 = File(keptDir, "b.pdf").apply { writeText("old B") }
+        val keep2 = File(keptDir, "c.pdf").apply { writeText("old C") }
+        File(out, "b.pdf").writeText("an arrival, much longer")
+        File(out, "c.pdf").writeText("another arrival, much longer")
+        fun q(s: String) = SortRuleSpec.q(s)
+        val jf = File(root, "sorter/journal.jsonl").apply { parentFile!!.mkdirs() }
+        jf.writeText(buildString {
+            append("{\"Start\":{\"run_id\":$run,\"rule_id\":1,\"rule_name\":\"r\",\"dest_roots\":[${q(out.path)},${q(keptDir.path)}],\"created_dirs\":[]}}\n")
+            for (k in listOf(keep1, keep2)) {
+                append("{\"Intent\":{\"run_id\":$run,\"op\":\"copy\",\"src\":${q(File(root, "in/" + k.name).path)},")
+                append("\"dst\":${q(File(out, k.name).path)},\"replaced\":true,\"kept\":${q(k.path)}}}\n")
+            }
+        })
+        val journal = jf.absolutePath.toByteArray()
+        NativeBridge.nativeSortPrune(journal) // service start: recover -> both left (names taken)
+
+        fun runs() = MiniJson.arr(MiniJson.parse(String(NativeBridge.nativeSortHistory(journal)!!))).map { MiniJson.obj(it) }
+        val files = SorterUi.keptFilesOf(runs().single())
+        assertEquals(listOf("b.pdf", "c.pdf"), files.map { it.name })
+        assertEquals(2, SorterUi.keptCount(runs()))
+        assertEquals("name taken", files[0].why)
+
+        fun kept(action: Int, f: SorterUi.Companion.KeptFile, asName: String?) = MiniJson.obj(
+            MiniJson.parse(
+                String(
+                    NativeBridge.nativeSortKept(journal, action, f.runId, f.kept.toByteArray(), asName?.toByteArray())
+                        ?: error("kept: ${NativeBridge.nativeLastError()}"),
+                ),
+            ),
+        )
+        val taken = kept(1, files[0], null)
+        assertEquals(true, taken["taken"])
+        assertEquals("b (1).pdf", MiniJson.str(taken["suggest"]))
+        assertTrue(keep1.exists())
+        val restored = kept(1, files[0], "b (1).pdf")
+        assertEquals(File(out, "b (1).pdf").path, MiniJson.str(restored["restored"]))
+        assertEquals("old B", File(out, "b (1).pdf").readText())
+        assertEquals("an arrival, much longer", File(out, "b.pdf").readText())
+        assertEquals(true, kept(2, files[1], null)["deleted"])
+        assertFalse(keep2.exists())
+        assertEquals(0, SorterUi.keptCount(runs()))
     }
 
     // ---- step 5: Delete rules (into the trash), on/off, run on arrival

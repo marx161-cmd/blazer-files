@@ -374,7 +374,27 @@
     <string name="sorter_run_held">%1$d not replaced (needs the engine fix: a background run replaces only by a move on the same volume)</string>
     <string name="sorter_history_held">%1$d not replaced (background run: needs the engine fix)</string>
     <string name="sorter_run_kept_aside">%1$d old files kept aside in the trash, not put back: name taken</string>
-    <string name="sorter_history_kept_aside">%1$d kept aside in the trash, not put back (name taken; Undo puts them back once the name is free)</string>
+    <string name="sorter_history_kept_aside">%1$d kept aside in the trash, not put back (name taken): tap the run to restore or delete them</string>
+    <plurals name="sorter_history_kept_count">
+        <item quantity="one">History · %1$d kept file</item>
+        <item quantity="other">History · %1$d kept files</item>
+    </plurals>
+    <string name="sorter_kept_item">%1$s — %2$s</string>
+    <string name="sorter_kept_why_unknown">not put back</string>
+    <string name="sorter_kept_undo_item">Undo this run…</string>
+    <string name="sorter_kept_info">%1$s
+
+It stood at: %2$s
+Not put back: %3$s
+
+It stays in the trash for 90 days after the run, then it is removed.</string>
+    <string name="sorter_kept_restore">Restore</string>
+    <string name="sorter_kept_delete">Delete</string>
+    <string name="sorter_kept_restore_as">Restore as %1$s</string>
+    <string name="sorter_kept_taken">“%1$s” is taken by another file, which stays as it is. Restore the kept file as “%2$s”?</string>
+    <string name="sorter_kept_restored">Restored: %1$s</string>
+    <string name="sorter_kept_deleted">Deleted from the trash</string>
+    <string name="sorter_kept_delete_confirm">Delete “%1$s” from the trash for good?</string>
     <string name="sorter_history_kept_gone">%1$d replaced files can no longer come back (their kept copies expired or the trash was emptied)</string>
     <string name="sorter_undo_kept_gone">%1$d of the files this run replaced can no longer come back (their kept copies expired or the trash was emptied). Undo puts back what it can and lists the rest.</string>
     <string name="sorter_run_open_history">Tap for History (Undo)</string>

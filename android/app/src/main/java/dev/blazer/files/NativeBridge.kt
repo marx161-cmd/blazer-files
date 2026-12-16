@@ -303,6 +303,14 @@ object NativeBridge {
     /** The journal's runs, newest first (JSON array). */
     external fun nativeSortHistory(journal: ByteArray): ByteArray?
 
+    /**
+     * History's actions on a file kept aside and left in the trash (a run's
+     * `kept_files`): [action] 1 Restore ([asName] = "Restore as" that name,
+     * null = its own), 2 Delete.  JSON `{restored}`, `{taken, suggest}` or
+     * `{deleted}`; null on error.  Blocking: off the main thread.
+     */
+    external fun nativeSortKept(journal: ByteArray, action: Int, runId: Long, kept: ByteArray, asName: ByteArray?): ByteArray?
+
     /** Undoes one run; a JSON report.  Synchronous (off main). */
     external fun nativeSortUndo(ctx: Long, journal: ByteArray, runId: Long): ByteArray?
 

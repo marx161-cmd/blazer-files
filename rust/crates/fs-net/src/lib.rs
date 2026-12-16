@@ -12,6 +12,7 @@ pub mod sftp;
 pub mod srvsvc;
 
 mod known_hosts;
+mod leftovers;
 
 use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};

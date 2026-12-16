@@ -34,6 +34,7 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::known_hosts::{self, Verdict};
+use crate::leftovers::{Leftover, LeftoverBook, LeftoverKind, SettleIo};
 use crate::{CredentialProvider, NetConfig, Secret};
 
 fn map_sftp(err: russh_sftp::client::error::Error) -> FsError {
@@ -273,44 +274,10 @@ pub struct SftpBackend {
     session: SharedSession,
     host_key: Arc<Mutex<HostKeyState>>,
     last_used: Mutex<Instant>,
-    /// Backups a fallback replace could not clean up (round-3 item 5),
-    /// settled after the next successful call.
-    leftovers: Mutex<Vec<BackupLeftover>>,
-}
-
-/// A `.blazer-bak-*` that a fallback replace left on the server because the
-/// link dropped before its last step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BackupLeftover {
-    backup: String,
-    target: String,
-    /// The publish (`from` -> `target`) returned success, so the backup is
-    /// the superseded old version; only then may it be deleted.
-    superseded: bool,
-}
-
-/// What to do with one leftover, from what the server shows now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Settle {
-    /// The backup is gone already: nothing to do.
-    Forget,
-    /// The target is missing: the backup is the only copy, put it back.
-    Restore,
-    /// The publish succeeded and the target is there: the backup is the
-    /// superseded old version the replace was asked to drop.
-    Delete,
-    /// Both exist and it is not proven which is current (the publish's reply
-    /// was lost): keep the file, stop tracking it.
-    Keep,
-}
-
-fn settle_action(backup_exists: bool, target_exists: bool, superseded: bool) -> Settle {
-    match (backup_exists, target_exists) {
-        (false, _) => Settle::Forget,
-        (true, false) => Settle::Restore,
-        (true, true) if superseded => Settle::Delete,
-        (true, true) => Settle::Keep,
-    }
+    /// Files an interrupted fallback replace or case rename left on the
+    /// server (round-3 items 1 and 5), settled after the next successful call
+    /// (see [`crate::leftovers`]).
+    leftovers: LeftoverBook,
 }
 
 impl SftpBackend {
@@ -343,7 +310,7 @@ impl SftpBackend {
             session: Arc::new(Mutex::new(None)),
             host_key: Arc::new(Mutex::new(HostKeyState::default())),
             last_used: Mutex::new(Instant::now()),
-            leftovers: Mutex::new(Vec::new()),
+            leftovers: LeftoverBook::default(),
         })
     }
 
@@ -937,64 +904,71 @@ impl SftpBackend {
             })
             .ok_or_else(FsError::interrupted)
         };
+        // While the target is between its two renames no settle may act on
+        // it (an older backup of it would be restored into the gap).
+        let busy = self.leftovers.busy(&[&to, &backup]);
         let (result, left) = fallback_replace(&from, &to, &backup, rename, rename_cleanup, remove_cleanup);
+        drop(busy);
         if let Some(superseded) = left {
-            self.leftovers.lock().unwrap().push(BackupLeftover { backup, target: to, superseded });
+            self.leftovers.note(Leftover { file: backup, target: to, kind: LeftoverKind::Backup { superseded } });
         }
         result
     }
 
-    /// Round-3 item 5: resolve the backups an interrupted fallback replace
-    /// left behind, on a session that just served a call.  Runs with its own
-    /// cancel token (the user's cancel must not stop a restore).  A record
-    /// whose check or step fails stays for the next call.  Nothing is deleted
-    /// unless this process saw the publish succeed (see [`settle_action`]).
+    /// Round-3 item 5: resolve what an interrupted fallback replace or case
+    /// rename left behind, on a session that just served a call.  Runs with
+    /// its own cancel token (the user's cancel must not stop a restore).  The
+    /// rules are [`crate::leftovers`]'s.
     fn settle_leftovers(&self, conn: &Conn) {
-        let pending: Vec<BackupLeftover> = std::mem::take(&mut *self.leftovers.lock().unwrap());
-        if pending.is_empty() {
+        if self.leftovers.is_empty() {
             return;
         }
-        let exists = |p: &str| {
-            self.run_cleanup(async { conn.sftp.try_exists(p.to_string()).await.map_err(map_sftp) })
-        };
-        let mut keep = Vec::new();
-        for rec in pending {
-            let (Some(b), Some(t)) = (exists(&rec.backup), exists(&rec.target)) else {
-                keep.push(rec);
-                continue;
-            };
-            let done = match settle_action(b, t, rec.superseded) {
-                Settle::Forget | Settle::Keep => true,
-                Settle::Restore => self
-                    .run_cleanup(async {
-                        conn.sftp.rename(rec.backup.clone(), rec.target.clone()).await.map_err(map_sftp)
-                    })
-                    .is_some(),
-                Settle::Delete => self
-                    .run_cleanup(async { conn.sftp.remove_file(rec.backup.clone()).await.map_err(map_sftp) })
-                    .is_some(),
-            };
-            if !done {
-                keep.push(rec);
+        struct Io<'a> {
+            b: &'a SftpBackend,
+            conn: &'a Conn,
+        }
+        impl SettleIo for Io<'_> {
+            fn exists(&mut self, p: &str) -> Option<bool> {
+                let sftp = &self.conn.sftp;
+                self.b.run_cleanup(async { sftp.try_exists(p.to_string()).await.map_err(map_sftp) })
+            }
+            fn rename(&mut self, a: &str, b: &str) -> bool {
+                // Checked missing just before; posix-rename would replace, so
+                // the plain (link-based on OpenSSH) rename is used.
+                let sftp = &self.conn.sftp;
+                self.b
+                    .run_cleanup(async { sftp.rename(a.to_string(), b.to_string()).await.map_err(map_sftp) })
+                    .is_some()
+            }
+            fn remove(&mut self, p: &str) -> bool {
+                let sftp = &self.conn.sftp;
+                self.b.run_cleanup(async { sftp.remove_file(p.to_string()).await.map_err(map_sftp) }).is_some()
             }
         }
-        self.leftovers.lock().unwrap().extend(keep);
+        self.leftovers.settle(&mut Io { b: self, conn });
     }
 
-    /// Test hook: record a leftover as an interrupted fallback replace would
-    /// (the drop itself cannot be produced on demand against a real server).
+    /// Test hook: record a leftover backup as an interrupted fallback replace
+    /// would (the drop itself cannot be produced on demand against a real
+    /// server).
     #[doc(hidden)]
     pub fn note_backup_leftover_for_test(&self, backup: &str, target: &str, superseded: bool) {
-        self.leftovers.lock().unwrap().push(BackupLeftover {
-            backup: backup.to_string(),
+        self.leftovers.note(Leftover {
+            file: backup.to_string(),
             target: target.to_string(),
-            superseded,
+            kind: LeftoverKind::Backup { superseded },
         });
     }
 
-    /// The backups still waiting to be settled (tests, diagnostics).
+    /// The leftovers still waiting to be settled (tests, diagnostics).
     pub fn pending_backups(&self) -> Vec<String> {
-        self.leftovers.lock().unwrap().iter().map(|l| l.backup.clone()).collect()
+        self.leftovers.pending()
+    }
+
+    /// Leftover files a settle kept on the server on purpose because neither
+    /// restoring nor deleting them was provably right (tests, diagnostics).
+    pub fn kept_leftovers(&self) -> Vec<String> {
+        self.leftovers.kept()
     }
 
     /// Run cleanup work with a fresh token and deadline.
@@ -2244,21 +2218,6 @@ mod tests {
         let (r, left) = run_fallback_full(&log);
         assert!(r.is_err());
         assert_eq!(left, Some(false));
-    }
-
-    #[test]
-    fn a_leftover_is_deleted_only_when_provably_superseded() {
-        // Round-3 item 5, the safety table.  Never delete what may be the
-        // only copy.
-        assert_eq!(settle_action(false, true, true), Settle::Forget);
-        assert_eq!(settle_action(false, false, false), Settle::Forget);
-        // Target missing: the backup is the only copy -> put it back, also
-        // when the publish was seen to succeed (the target vanished since).
-        assert_eq!(settle_action(true, false, false), Settle::Restore);
-        assert_eq!(settle_action(true, false, true), Settle::Restore);
-        assert_eq!(settle_action(true, true, true), Settle::Delete);
-        // Both there and the publish's outcome unknown: keep the file.
-        assert_eq!(settle_action(true, true, false), Settle::Keep);
     }
 
     #[test]

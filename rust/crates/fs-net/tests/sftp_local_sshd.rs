@@ -232,6 +232,9 @@ fn a_leftover_backup_is_settled_by_the_next_successful_call() {
     // (2) The publish succeeded and the drop of the backup did not.
     std::fs::write(f.join("new.txt"), b"new version").unwrap();
     std::fs::write(f.join(".blazer-bak-2"), b"old version").unwrap();
+    // (4) The publish succeeded, the drop did not, and the new file was
+    //     deleted since: the old version must not come back (review fix).
+    std::fs::write(f.join(".blazer-bak-4"), b"stale version").unwrap();
     // (3) Both exist and the publish's reply was lost: not provable.
     std::fs::write(f.join("unsure.txt"), b"maybe new").unwrap();
     std::fs::write(f.join(".blazer-bak-3"), b"maybe old").unwrap();
@@ -240,6 +243,7 @@ fn a_leftover_backup_is_settled_by_the_next_successful_call() {
     b.note_backup_leftover_for_test(&path(".blazer-bak-1"), &path("restored.txt"), false);
     b.note_backup_leftover_for_test(&path(".blazer-bak-2"), &path("new.txt"), true);
     b.note_backup_leftover_for_test(&path(".blazer-bak-3"), &path("unsure.txt"), false);
+    b.note_backup_leftover_for_test(&path(".blazer-bak-4"), &path("deleted.txt"), true);
     let t = CancelToken::new();
     let cx = OpCtx::new(&t);
     b.stat(&s.remote("new.txt"), true, &cx).unwrap();
@@ -247,8 +251,12 @@ fn a_leftover_backup_is_settled_by_the_next_successful_call() {
     assert_eq!(std::fs::read(f.join("new.txt")).unwrap(), b"new version");
     assert_eq!(std::fs::read(f.join(".blazer-bak-3")).unwrap(), b"maybe old");
     assert_eq!(std::fs::read(f.join("unsure.txt")).unwrap(), b"maybe new");
-    assert_eq!(names(&f), [".blazer-bak-3", "new.txt", "restored.txt", "unsure.txt"]);
+    assert_eq!(std::fs::read(f.join(".blazer-bak-4")).unwrap(), b"stale version");
+    assert_eq!(names(&f), [".blazer-bak-3", ".blazer-bak-4", "new.txt", "restored.txt", "unsure.txt"]);
     assert!(b.pending_backups().is_empty(), "{:?}", b.pending_backups());
+    let mut kept = b.kept_leftovers();
+    kept.sort();
+    assert_eq!(kept, [path(".blazer-bak-3"), path(".blazer-bak-4")]);
 }
 
 #[test]

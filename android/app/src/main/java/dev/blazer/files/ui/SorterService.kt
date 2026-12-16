@@ -15,7 +15,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.os.PersistableBundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -66,7 +65,9 @@ import java.time.ZoneId
  * earliest next slot.  The alarm ([SorterAlarmReceiver]) does NOT depend on
  * this service: on Android 12+ an inexact alarm may not start a foreground
  * service from the background, so the receiver re-arms first and hands the
- * due rules to a JobScheduler job ([SorterScheduleJob]) that runs them.
+ * due rules to a JobScheduler job ([SorterScheduleJob]); that job hands them
+ * to this service when it runs or may be started, else runs them itself and
+ * cancels them cleanly (rescheduled) when the system stops it.
  *
  * All watcher bookkeeping happens on `Core.background` (one thread).
  */
@@ -444,40 +445,167 @@ class SorterBootReceiver : BroadcastReceiver() {
 }
 
 /**
- * Runs the scheduled rules an alarm found due (rule ids in the extras), as
- * background runs, and stays until their jobs end (at most [MAX_WAIT_MS]).
- * A rule that cannot start is recorded for the History.
+ * Runs the scheduled rules an alarm found due (review 5 item 3).
+ *
+ * What the Android documentation allows (targetSdk 36, checked 2026-12-16,
+ * developer.android.com "Restrictions on starting a foreground service from
+ * the background" and "User-initiated data transfer"): a JobService's
+ * `onStartJob` is NOT an exemption for starting a foreground service from
+ * the background (the list names visible activities, notifications /
+ * widgets, exact alarms for a user-requested action, boot / package
+ * replaced / time broadcasts, battery optimisation turned off, ...), and a
+ * user-initiated data transfer job can only be SCHEDULED while the app is
+ * visible or may start activities from the background — never from our
+ * inexact alarm.  So neither is a general answer.  What this job does:
+ *
+ * 1. If the sorter's foreground service already runs in this process, or
+ *    starting it is allowed right now (the app is exempt, e.g. battery
+ *    optimisation off — the start is TRIED, a refusal is caught), the runs
+ *    are started and the foreground service keeps the process alive: the
+ *    job ends at once, nothing waits for a job time limit.
+ * 2. Otherwise the runs go on inside this (regular / expedited) job, with no
+ *    own time cap.  When the system stops the job ([onStopJob]: its time
+ *    limit, a constraint, system health), the runs are cancelled through
+ *    their cancel tokens (the engine removes its temps, the sorter writes
+ *    the journal and puts kept files back), [onStopJob] waits up to
+ *    [STOP_WAIT_MS] for that, re-arms the next alarm and returns true: the
+ *    system reschedules the job, and the rules not finished stay pending
+ *    ([ScheduleQueue], persisted) for it.
+ *
+ * The rule ids live in [ScheduleQueue], not in the job's extras: an alarm
+ * while the job runs only adds ids there; the same JOB_ID is never
+ * re-scheduled while it runs (that would stop the running job).
  */
 class SorterScheduleJob : JobService() {
+    @Volatile
+    private var stopped = false
+
+    /** Engine job -> rule id of the runs this job waits for. */
+    private val running = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+
     override fun onStartJob(params: JobParameters): Boolean {
-        val ids = params.extras.getLongArray(EXTRA_RULES)?.toSet().orEmpty()
-        Thread({
-            try {
-                val rules = SorterStore.rules(this).filter { it.id in ids && it.scheduled }
-                val jobs = rules.mapNotNull { SorterSchedules.runNow(this, it).takeIf { j -> j > 0 } }
-                val t0 = System.currentTimeMillis()
-                while (jobs.any { running(it) } && System.currentTimeMillis() - t0 < MAX_WAIT_MS) Thread.sleep(1000)
-            } catch (e: Throwable) {
-                Log.w("blazer-sorter", "schedule job: $e")
-                SorterSchedules.recordFailure(this, null, e.toString())
-            } finally {
-                jobFinished(params, false)
-            }
-        }, "blazer-sort-schedule").start()
+        val q = SorterSchedules.queue(this)
+        q.start()
+        // ids an older build put in the extras
+        params.extras.getLongArray(EXTRA_RULES)?.let { q.offer(it.toList()) }
+        Thread({ work(params, q) }, "blazer-sort-schedule").start()
         return true
     }
 
-    /** The runs go on in the process; nothing to reschedule. */
-    override fun onStopJob(params: JobParameters): Boolean = false
+    private fun work(params: JobParameters, q: ScheduleQueue) {
+        try {
+            while (!stopped) {
+                val batch = q.next() ?: break
+                val rules = SorterStore.rules(this).filter { it.id in batch && it.scheduled }
+                q.done(batch - rules.map { it.id }.toSet()) // deleted or no longer scheduled
+                if (foregroundHolds()) {
+                    // the foreground service keeps the process: the runs go on there
+                    for (rule in rules) SorterSchedules.runNow(this, rule)
+                    q.done(rules.map { it.id })
+                    continue
+                }
+                for (rule in rules) {
+                    val job = SorterSchedules.runNow(this, rule)
+                    if (job > 0) running[job] = rule.id else q.done(listOf(rule.id))
+                }
+                while (!stopped && running.keys.any { isRunning(it) }) Thread.sleep(500)
+                if (stopped) return // onStopJob cancelled them; their ids stay pending
+                q.done(running.values.toList())
+                running.clear()
+            }
+        } catch (e: Throwable) {
+            Log.w("blazer-sorter", "schedule job: $e")
+            SorterSchedules.recordFailure(this, null, e.toString())
+            q.stopped()
+        } finally {
+            if (!stopped) jobFinished(params, false)
+        }
+    }
 
-    private fun running(job: Long): Boolean =
+    /** True when the sorter's foreground service runs, or may be started now. */
+    private fun foregroundHolds(): Boolean {
+        if (SorterService.instance != null) return true
+        return try {
+            startForegroundService(Intent(this, SorterService::class.java))
+            true
+        } catch (e: Exception) {
+            // ForegroundServiceStartNotAllowedException: not exempt right now
+            Log.i("blazer-sorter", "schedule job runs the rules itself: $e")
+            false
+        }
+    }
+
+    /**
+     * The system stops the job: cancel the runs cleanly, wait briefly for the
+     * engine to remove its temps and the sorter to write its journal, arm the
+     * next alarm, and ask to be rescheduled (the unfinished rules stay pending).
+     */
+    override fun onStopJob(params: JobParameters): Boolean {
+        stopped = true
+        val jobs = running.keys.toList()
+        for (job in jobs) runCatching { NativeBridge.nativeJobCancel(Core.ctx, job) }
+        val t0 = System.currentTimeMillis()
+        while (jobs.any { isRunning(it) } && System.currentTimeMillis() - t0 < STOP_WAIT_MS) Thread.sleep(50)
+        runCatching { SorterSchedules.tick(this, run = false) }.onFailure { Log.w("blazer-sorter", "re-arm: $it") }
+        SorterSchedules.queue(this).stopped()
+        return true
+    }
+
+    private fun isRunning(job: Long): Boolean =
         NativeBridge.nativeJobSnapshot(Core.ctx, job)?.let { JobSnapshot.decode(it) }?.isFinished == false
 
     companion object {
+        /** Older builds passed the rule ids here; read once, then [ScheduleQueue]. */
         const val EXTRA_RULES = "rules"
         const val JOB_ID = 0x50f8
-        private const val MAX_WAIT_MS = 9L * 60 * 1000
+
+        /** How long [onStopJob] waits for cancelled runs to clean up (it runs on the main thread). */
+        private const val STOP_WAIT_MS = 3_000L
     }
+}
+
+/**
+ * The scheduled rules waiting for [SorterScheduleJob] (pure, tested): ids are
+ * persisted through [load] / [save], removed only once their run finished
+ * (or cannot run), and [offer] says whether the job must be scheduled — never
+ * while one runs (re-scheduling the same job id would stop it).
+ */
+class ScheduleQueue(private val load: () -> Set<Long>, private val save: (Set<Long>) -> Unit) {
+    private val lock = Any()
+
+    @Volatile
+    var active = false
+        private set
+
+    /** Adds [ids]; true when the caller must schedule the job (none runs). */
+    fun offer(ids: Collection<Long>): Boolean = synchronized(lock) {
+        save(load() + ids)
+        !active
+    }
+
+    /** The job started. */
+    fun start() = synchronized(lock) { active = true }
+
+    /** The rules to run now, or null: nothing left, the job ends. */
+    fun next(): Set<Long>? = synchronized(lock) {
+        val p = load()
+        if (p.isEmpty()) {
+            active = false
+            null
+        } else {
+            p
+        }
+    }
+
+    /** These rules' runs finished (or cannot run): no longer pending. */
+    fun done(ids: Collection<Long>) = synchronized(lock) {
+        if (ids.isNotEmpty()) save(load() - ids.toSet())
+    }
+
+    /** The system stopped the job: the ids stay pending for its reschedule. */
+    fun stopped() = synchronized(lock) { active = false }
+
+    fun pending(): Set<Long> = synchronized(lock) { load() }
 }
 
 /**
@@ -578,24 +706,47 @@ object SorterSchedules {
         return job
     }
 
-    /** Hands [due] to the JobScheduler job (merged with one still pending). */
+    /** Rule ids waiting for [SorterScheduleJob]; survives the process. */
+    private const val PENDING_PREFS = "sorter_schedule_pending"
+
+    @Volatile
+    private var queueInstance: ScheduleQueue? = null
+
+    /** The one [ScheduleQueue] of the process. */
+    fun queue(context: Context): ScheduleQueue = queueInstance ?: synchronized(LOCK) {
+        queueInstance ?: run {
+            val prefs = context.applicationContext.getSharedPreferences(PENDING_PREFS, Context.MODE_PRIVATE)
+            ScheduleQueue(
+                load = { prefs.getString("ids", "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }.toSet() },
+                save = { ids -> prefs.edit().putString("ids", ids.joinToString(",")).commit() },
+            ).also { queueInstance = it }
+        }
+    }
+
+    /**
+     * Hands [due] to the JobScheduler job: the ids join the pending queue;
+     * the job is scheduled only when none runs (a running job picks them up
+     * itself — re-scheduling its id would stop it).
+     */
     fun enqueue(context: Context, due: List<SortRuleSpec>) {
+        if (!queue(context).offer(due.map { it.id })) {
+            Log.i(TAG, "scheduled rules queued for the running job: ${due.map { it.id }}")
+            return
+        }
         val js = context.getSystemService(JobScheduler::class.java)
-        val ids = (js.getPendingJob(SorterScheduleJob.JOB_ID)?.extras?.getLongArray(SorterScheduleJob.EXTRA_RULES)?.toList().orEmpty() +
-            due.map { it.id }).distinct().toLongArray()
-        val extras = PersistableBundle().apply { putLongArray(SorterScheduleJob.EXTRA_RULES, ids) }
         val component = ComponentName(context, SorterScheduleJob::class.java)
         // expedited first (runs at once); without quota a plain job with a deadline
-        val expedited = JobInfo.Builder(SorterScheduleJob.JOB_ID, component).setExtras(extras).setExpedited(true).build()
+        val expedited = JobInfo.Builder(SorterScheduleJob.JOB_ID, component).setExpedited(true).build()
         var result = runCatching { js.schedule(expedited) }.getOrDefault(JobScheduler.RESULT_FAILURE)
         if (result != JobScheduler.RESULT_SUCCESS) {
-            val plain = JobInfo.Builder(SorterScheduleJob.JOB_ID, component).setExtras(extras)
+            val plain = JobInfo.Builder(SorterScheduleJob.JOB_ID, component)
                 .setOverrideDeadline(10L * 60 * 1000).build()
             result = runCatching { js.schedule(plain) }
                 .onFailure { Log.w(TAG, "schedule job: $it") }
                 .getOrDefault(JobScheduler.RESULT_FAILURE)
         }
         if (result != JobScheduler.RESULT_SUCCESS) {
+            queue(context).done(due.map { it.id })
             for (rule in due) recordFailure(context, rule, "the system refused the job")
         }
     }

@@ -328,3 +328,39 @@ fn append_to_a_missing_file_with_create_never_is_not_found() {
     assert_eq!(e.kind, FsErrorKind::NotFound, "{e:?}");
     assert!(names(&s.files()).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Round-3 item 4: idle sessions
+
+#[test]
+fn an_idle_session_closes_and_the_next_call_reconnects() {
+    if !enabled("an_idle_session_closes_and_the_next_call_reconnects") {
+        return;
+    }
+    let s = Sshd::start();
+    std::fs::write(s.files().join("big.bin"), vec![7u8; 300_000]).unwrap();
+    let b = s.backend();
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    // Nothing connected yet: nothing to close.
+    assert!(!b.close_idle_session(Duration::ZERO));
+    b.stat(&s.remote("big.bin"), true, &cx).unwrap();
+    // Used just now: kept for a 10-minute limit.
+    assert!(!b.close_idle_session(Duration::from_secs(600)));
+    // An open read handle keeps it, and keeps working.
+    let mut r = b.open_read(&s.remote("big.bin"), &cx).unwrap();
+    assert!(!b.close_idle_session(Duration::ZERO), "a handle is using the session");
+    let mut buf = vec![0u8; 1000];
+    assert_eq!(r.read_at(200_000, &mut buf).unwrap(), 1000);
+    assert!(buf.iter().all(|&x| x == 7));
+    drop(r);
+    assert!(b.close_idle_session(Duration::ZERO), "idle and unused");
+    // A NON-idempotent first call after the close reconnects transparently.
+    b.mkdir(&s.remote("made"), None, &cx).unwrap();
+    assert!(s.files().join("made").is_dir());
+    assert!(b.close_idle_session(Duration::ZERO));
+    let mut w = b.open_write(&s.remote("made/new.txt"), WriteOpts { create: Create::Exclusive, ..Default::default() }, &cx).unwrap();
+    w.write_all(b"after reconnect").unwrap();
+    w.finish().unwrap();
+    assert_eq!(std::fs::read(s.files().join("made/new.txt")).unwrap(), b"after reconnect");
+}

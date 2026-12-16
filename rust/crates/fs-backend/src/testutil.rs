@@ -50,6 +50,8 @@ pub struct MemBackend {
     pub native_partial: AtomicUsize,
     /// stat() of this path reports NotFound once (models stat->open races).
     pub lie_once: Mutex<Option<BPath>>,
+    /// `close_idle_session` calls, and whether they report a closed session.
+    pub idle_closes: AtomicUsize,
 }
 
 impl Default for MemBackend {
@@ -86,6 +88,7 @@ impl MemBackend {
             fail_rename: AtomicBool::new(false),
             native_partial: AtomicUsize::new(0),
             lie_once: Mutex::new(None),
+            idle_closes: AtomicUsize::new(0),
         }
     }
 
@@ -237,6 +240,11 @@ fn resolve_target(link_path: &BPath, target: &[u8]) -> Result<BPath, FsError> {
 }
 
 impl Backend for MemBackend {
+    fn close_idle_session(&self, _idle_for: std::time::Duration) -> bool {
+        self.idle_closes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
     fn caps(&self, _at: &BPath) -> Caps {
         Caps::SYMLINKS
             | Caps::POSIX_MODE

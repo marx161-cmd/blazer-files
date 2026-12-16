@@ -574,11 +574,20 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
-    /// When this backend instance last served a call.  Used by
-    /// [`Registry::evict_idle`](crate::Registry::evict_idle) to drop idle
-    /// network connections.
+    /// When this backend instance last served a call (diagnostics; network
+    /// backends use it for [`Backend::close_idle_session`]).
     fn last_used(&self) -> Option<std::time::Instant> {
         None
+    }
+
+    /// Close this backend's cached network session when it has served nothing
+    /// for `idle_for` **and** nothing is using it (no call in flight, no open
+    /// handle).  The backend instance stays; its next call reconnects.
+    /// Returns `true` when a session was closed.  Called by
+    /// [`Registry::close_idle_sessions`](crate::Registry::close_idle_sessions);
+    /// the default has nothing to close.
+    fn close_idle_session(&self, _idle_for: std::time::Duration) -> bool {
+        false
     }
 
     /// Drop caches (archive index, SAF caches).  Called on explicit reload.

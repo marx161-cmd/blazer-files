@@ -1,11 +1,13 @@
 //! Backend registry: one backend instance per [`RootSpec`].
 //!
 //! Instances are created lazily through registered factories, or registered
-//! directly (tests, the local backend).  Network instance expiry is out of
-//! scope for this step; the map keeps every instance alive.
+//! directly (tests, the local backend).  The map keeps every instance alive;
+//! what expires is a network backend's *session* (round-3 item 4): see
+//! [`Registry::close_idle_sessions`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use fs_types::{BPath, FsError, FsErrorKind, Location, RootSpec};
 
@@ -26,6 +28,11 @@ impl Drop for CreateGuard<'_> {
     }
 }
 
+/// A network session that served nothing for this long is closed.
+pub const IDLE_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
+/// [`Registry::get`] looks for idle sessions at most this often.
+pub const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 pub struct Registry {
     backends: RwLock<HashMap<RootSpec, Arc<dyn Backend>>>,
@@ -34,6 +41,8 @@ pub struct Registry {
     /// not run the factory twice, while different specs still connect in
     /// parallel.
     creating: Mutex<HashMap<RootSpec, Arc<Mutex<()>>>>,
+    /// When `get` last swept for idle sessions (`None` = never).
+    last_sweep: Mutex<Option<Instant>>,
 }
 
 impl Registry {
@@ -56,7 +65,12 @@ impl Registry {
     }
 
     /// Look up (and lazily create) the backend for one root.
+    ///
+    /// Also the opportunistic point where idle network sessions are closed
+    /// (at most every [`IDLE_SWEEP_EVERY`], never the one being asked for):
+    /// no timer or thread of its own keeps the phone awake for it.
     pub fn get(&self, spec: &RootSpec) -> Option<Arc<dyn Backend>> {
+        self.sweep_idle_sessions(spec, Instant::now());
         if let Some(b) = self.backends.read().unwrap().get(spec) {
             return Some(Arc::clone(b));
         }
@@ -126,24 +140,44 @@ impl Registry {
         self.backends.read().unwrap().keys().cloned().collect()
     }
 
-    /// Drop instances whose backend reports it has been idle for `ttl`.
-    /// Returns the specs removed.  The local backend has no `last_used` and is
-    /// never evicted.
-    pub fn evict_idle(&self, ttl: std::time::Duration) -> Vec<RootSpec> {
-        let now = std::time::Instant::now();
-        let mut jobs = self.backends.write().unwrap();
-        let stale: Vec<RootSpec> = jobs
+    /// Close the network session of every backend (except `except`) that
+    /// served nothing for `ttl` and is not in use; see
+    /// [`Backend::close_idle_session`].  Returns the specs whose session was
+    /// closed.  The instances stay registered: a pending host-key offer, a
+    /// place's Weak handles and an in-flight job's `Arc` all stay valid, and
+    /// the next call reconnects.
+    ///
+    /// (Replaces `evict_idle`, which had no caller and would have dropped
+    /// whole instances: a second instance for the same place while a job still
+    /// held the first, a lost host-key offer, and the root daemon's backend,
+    /// which has its own idle stop, evicted too.)
+    pub fn close_idle_sessions(&self, ttl: Duration, except: Option<&RootSpec>) -> Vec<RootSpec> {
+        // Snapshot, then call without the map lock: closing a session may
+        // wait on the backend's own lock.
+        let all: Vec<(RootSpec, Arc<dyn Backend>)> = self
+            .backends
+            .read()
+            .unwrap()
             .iter()
-            .filter(|(_, b)| match b.last_used() {
-                Some(t) => now.duration_since(t) >= ttl,
-                None => false,
-            })
-            .map(|(s, _)| s.clone())
+            .filter(|(s, _)| Some(*s) != except)
+            .map(|(s, b)| (s.clone(), Arc::clone(b)))
             .collect();
-        for s in &stale {
-            jobs.remove(s);
+        all.into_iter()
+            .filter(|(_, b)| b.close_idle_session(ttl))
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    /// The throttled sweep `get` runs.
+    fn sweep_idle_sessions(&self, asked: &RootSpec, now: Instant) {
+        {
+            let mut last = self.last_sweep.lock().unwrap_or_else(|e| e.into_inner());
+            match *last {
+                Some(t) if now.saturating_duration_since(t) < IDLE_SWEEP_EVERY => return,
+                _ => *last = Some(now),
+            }
         }
-        stale
+        self.close_idle_sessions(IDLE_SESSION_TTL, Some(asked));
     }
 }
 
@@ -183,5 +217,36 @@ mod tests {
         assert!(reg.get(&spec).is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(reg.require(&RootSpec::Sftp { host: "h".into(), port: 22, user: "u".into() }).is_err());
+    }
+
+    #[test]
+    fn get_sweeps_idle_sessions_throttled_and_never_the_one_asked_for() {
+        // Round-3 item 4: idle sessions were never closed (`evict_idle` had no
+        // caller).  `get` is the opportunistic sweep point.
+        let reg = Registry::new();
+        let a = Arc::new(MemBackend::new());
+        let b = Arc::new(MemBackend::new());
+        let sa = RootSpec::Host { tree: 1 };
+        let sb = RootSpec::Host { tree: 2 };
+        reg.register(sa.clone(), a.clone());
+        reg.register(sb.clone(), b.clone());
+        // The first get sweeps every *other* backend.
+        assert!(reg.get(&sa).is_some());
+        assert_eq!(a.idle_closes.load(Ordering::SeqCst), 0, "the backend asked for is about to be used");
+        assert_eq!(b.idle_closes.load(Ordering::SeqCst), 1);
+        // Within the throttle window: no second sweep.
+        assert!(reg.get(&sb).is_some());
+        assert_eq!(a.idle_closes.load(Ordering::SeqCst), 0);
+        assert_eq!(b.idle_closes.load(Ordering::SeqCst), 1);
+        // A minute later it sweeps again.
+        let later = Instant::now() + IDLE_SWEEP_EVERY + Duration::from_secs(1);
+        reg.sweep_idle_sessions(&sb, later);
+        assert_eq!(a.idle_closes.load(Ordering::SeqCst), 1);
+        assert_eq!(b.idle_closes.load(Ordering::SeqCst), 1);
+        // The instances stay registered: a session closes, not the backend.
+        assert_eq!(reg.len(), 2);
+        assert!(std::ptr::addr_eq(Arc::as_ptr(&reg.get(&sa).unwrap()), Arc::as_ptr(&a)));
+        let closed = reg.close_idle_sessions(IDLE_SESSION_TTL, None);
+        assert_eq!(closed.len(), 2);
     }
 }

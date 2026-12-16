@@ -821,6 +821,23 @@ impl Backend for ImmichBackend {
         Some(*lock(&self.inner.last_used))
     }
 
+    /// Round-3 item 4: drop the HTTP client (and its pooled keep-alive
+    /// connections) when idle and unused; an open stream holds a clone of it.
+    /// Cached listings stay.
+    fn close_idle_session(&self, idle_for: std::time::Duration) -> bool {
+        if lock(&self.inner.last_used).elapsed() < idle_for {
+            return false;
+        }
+        let mut slot = lock(&self.inner.api);
+        match slot.as_ref() {
+            Some((_, api)) if Arc::strong_count(api) == 1 => {
+                *slot = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn refresh(&self, dir: Option<&BPath>) {
         let mut dirs = lock(&self.inner.dirs);
         match dir {
@@ -1009,6 +1026,23 @@ mod tests {
 
     fn p(s: &str) -> BPath {
         BPath::parse(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn an_idle_unused_http_client_is_dropped_and_comes_back() {
+        // Round-3 item 4.
+        let b = backend();
+        let api = b.inner.api().unwrap();
+        // In use (a stream holds the Arc): kept.
+        assert!(!b.close_idle_session(std::time::Duration::ZERO));
+        drop(api);
+        // Not idle long enough: kept.
+        assert!(!b.close_idle_session(std::time::Duration::from_secs(3600)));
+        assert!(lock(&b.inner.api).is_some());
+        assert!(b.close_idle_session(std::time::Duration::ZERO));
+        assert!(lock(&b.inner.api).is_none());
+        // The next call builds a new one.
+        assert!(b.inner.api().is_ok());
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! transport failure drops the cached client so the next call reconnects.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -321,6 +322,25 @@ pub struct SmbBackend {
     client: Mutex<Option<Arc<Client>>>,
     shares: Mutex<HashSet<String>>,
     last_used: Mutex<Instant>,
+    /// Open read/write handles.  smb-rs file handles live on the client's
+    /// connection, so the session must not be closed under one.
+    open_handles: Arc<AtomicUsize>,
+}
+
+/// Counts one open handle for as long as it lives.
+struct HandleCount(Arc<AtomicUsize>);
+
+impl HandleCount {
+    fn new(n: &Arc<AtomicUsize>) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        HandleCount(Arc::clone(n))
+    }
+}
+
+impl Drop for HandleCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl SmbBackend {
@@ -347,7 +367,33 @@ impl SmbBackend {
             client: Mutex::new(None),
             shares: Mutex::new(HashSet::new()),
             last_used: Mutex::new(Instant::now()),
+            open_handles: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// See [`Backend::close_idle_session`]: idle for `idle_for`, no open
+    /// handle, and no call holding the client (a call clones the `Arc` from
+    /// under the same lock this takes).
+    fn close_if_idle(&self, idle_for: Duration) -> bool {
+        if self.last_used.lock().unwrap().elapsed() < idle_for
+            || self.open_handles.load(Ordering::SeqCst) != 0
+        {
+            return false;
+        }
+        let closed = {
+            let mut guard = self.client.lock().unwrap();
+            match guard.as_ref() {
+                Some(c) if Arc::strong_count(c) == 1 => {
+                    self.shares.lock().unwrap().clear();
+                    guard.take()
+                }
+                _ => None,
+            }
+        };
+        // Dropped like `disconnect` does, without a LOGOFF round trip: this
+        // runs inside another call's `Registry::get`, and a dead link must not
+        // make that call wait for a request timeout.
+        closed.is_some()
     }
 
     /// Drop the cached client and share connections; the next call reconnects.
@@ -757,6 +803,7 @@ impl Backend for SmbBackend {
                 file: Some(file),
                 size,
                 pos: 0,
+                _open: HandleCount::new(&b.open_handles),
             }) as Box<dyn ReadHandle>)
         })
     }
@@ -802,6 +849,7 @@ impl Backend for SmbBackend {
             Ok(Box::new(SmbWrite {
                 file: Some(file),
                 pos,
+                _open: HandleCount::new(&b.open_handles),
             }) as Box<dyn WriteHandle>)
         })
     }
@@ -962,12 +1010,19 @@ impl Backend for SmbBackend {
     fn last_used(&self) -> Option<Instant> {
         Some(*self.last_used.lock().unwrap())
     }
+
+    fn close_idle_session(&self, idle_for: Duration) -> bool {
+        self.close_if_idle(idle_for)
+    }
 }
 
+// Field order matters: `file` (its CLOSE) drops before the handle count, so
+// the session cannot be closed between the two.
 struct SmbRead {
     file: Option<FileGuard>,
     size: u64,
     pos: u64,
+    _open: HandleCount,
 }
 
 impl std::io::Read for SmbRead {
@@ -1003,6 +1058,7 @@ impl ReadHandle for SmbRead {
 struct SmbWrite {
     file: Option<FileGuard>,
     pos: u64,
+    _open: HandleCount,
 }
 
 impl std::io::Write for SmbWrite {
@@ -1140,6 +1196,33 @@ mod tests {
                 mime_hint: None,
             },
         )
+    }
+
+    #[test]
+    fn an_idle_session_closes_only_when_nothing_uses_it() {
+        // Round-3 item 4.  A client that never connected stands in for the
+        // cached one (Client::new does not dial).
+        let backend = test_backend();
+        assert!(!backend.close_idle_session(Duration::ZERO), "no session, nothing to close");
+        let cached = || Some(Arc::new(Client::new(ClientConfig::default())));
+        *backend.client.lock().unwrap() = cached();
+        backend.shares.lock().unwrap().insert("share".into());
+        // Recently used: kept.
+        assert!(!backend.close_idle_session(Duration::from_secs(3600)));
+        // An open handle: kept (its CLOSE needs the connection).
+        {
+            let _open = HandleCount::new(&backend.open_handles);
+            assert!(!backend.close_idle_session(Duration::ZERO));
+        }
+        // A call in flight holds the client: kept.
+        let in_flight = backend.client.lock().unwrap().clone();
+        assert!(!backend.close_idle_session(Duration::ZERO));
+        drop(in_flight);
+        // Idle and unused: closed, shares forgotten so the next call
+        // reconnects them.
+        assert!(backend.close_idle_session(Duration::ZERO));
+        assert!(backend.client.lock().unwrap().is_none());
+        assert!(backend.shares.lock().unwrap().is_empty());
     }
 
     #[test]

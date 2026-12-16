@@ -499,6 +499,27 @@ impl SftpBackend {
         *self.session.lock().unwrap() = None;
     }
 
+    /// See [`Backend::close_idle_session`].  "Not in use" is exact here:
+    /// every call and every open read/write handle holds a clone of the
+    /// connection's `Arc`, so a count of one (the cache's own) means nobody.
+    /// The check and the take happen under the cache lock, which every call
+    /// also takes to clone the `Arc`.
+    fn close_if_idle(&self, idle_for: Duration) -> bool {
+        if self.last_used.lock().unwrap().elapsed() < idle_for {
+            return false;
+        }
+        let closed = {
+            let mut slot = self.session.lock().unwrap();
+            match slot.as_ref() {
+                Some(conn) if Arc::strong_count(conn) == 1 => slot.take(),
+                _ => None,
+            }
+        };
+        // Dropped outside the lock: the SSH handle's drop only signals its
+        // task, but nothing else needs to wait for it.
+        closed.is_some()
+    }
+
     fn ensure(&self, cx: &OpCtx<'_>) -> Result<(), FsError> {
         // Fast path: an existing session is enough.  Connecting happens
         // outside the lock so a slow handshake does not block other readers.
@@ -728,8 +749,10 @@ impl SftpBackend {
             let conn = self.session.lock().unwrap().clone();
             let Some(conn) = conn else {
                 // Another thread dropped the session between `ensure` and the
-                // clone; an idempotent call simply reconnects.
-                if idempotent && !retried {
+                // clone (a transport failure elsewhere, or the idle close of
+                // round-3 item 4).  `f` has not run, so nothing was sent:
+                // reconnecting is safe for every call, idempotent or not.
+                if !retried {
                     retried = true;
                     continue;
                 }
@@ -1590,6 +1613,10 @@ impl Backend for SftpBackend {
 
     fn last_used(&self) -> Option<Instant> {
         Some(*self.last_used.lock().unwrap())
+    }
+
+    fn close_idle_session(&self, idle_for: Duration) -> bool {
+        self.close_if_idle(idle_for)
     }
 }
 

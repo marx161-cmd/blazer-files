@@ -3216,6 +3216,9 @@ pub fn undo(
 struct Candidate {
     last_event: SystemTime,
     first_stat: Option<(u64, Option<i64>, Option<fs_types::FileKey>, SystemTime)>,
+    /// A zero-byte file is "not ready": looked at again at `.1` (backoff
+    /// `.2`), given up at `empty_max` after `.0` (the catch-up covers it).
+    empty: Option<(SystemTime, SystemTime, Duration)>,
 }
 
 #[derive(Debug)]
@@ -3225,7 +3228,12 @@ pub struct ArrivalTracker {
     pub allow_empty: bool,
     candidates: HashMap<String, Candidate>,
     pub suppressed: HashSet<String>,
+    /// How long a zero-byte file is waited for (then left to the catch-up).
+    pub empty_max: Duration,
 }
+
+/// Default [`ArrivalTracker::empty_max`].
+pub const EMPTY_MAX_WAIT: Duration = Duration::from_secs(30);
 
 impl ArrivalTracker {
     pub fn new(quiet: Duration, settle: Duration) -> Self {
@@ -3235,6 +3243,7 @@ impl ArrivalTracker {
             allow_empty: false,
             candidates: HashMap::new(),
             suppressed: HashSet::new(),
+            empty_max: EMPTY_MAX_WAIT,
         }
     }
 
@@ -3243,7 +3252,7 @@ impl ArrivalTracker {
             return false;
         }
         self.candidates
-            .insert(path.to_string(), Candidate { last_event: now, first_stat: None });
+            .insert(path.to_string(), Candidate { last_event: now, first_stat: None, empty: None });
         true
     }
 
@@ -3255,6 +3264,7 @@ impl ArrivalTracker {
                 now.duration_since(c.last_event)
                     .map(|d| d >= self.quiet)
                     .unwrap_or(false)
+                    && c.empty.is_none_or(|(_, at, _)| at <= now)
             })
             .map(|(p, _)| p.clone())
             .collect()
@@ -3270,12 +3280,25 @@ impl ArrivalTracker {
         mtime_ns: Option<i64>,
         key: Option<fs_types::FileKey>,
     ) -> bool {
-        if size == 0 && !self.allow_empty {
-            return false;
-        }
         let Some(c) = self.candidates.get_mut(path) else {
             return false;
         };
+        if size == 0 && !self.allow_empty {
+            // Not ready (still being created): looked at again with a
+            // growing backoff, never in the busy 150 ms loop, and it does
+            // not hold the batch up; past `empty_max` it is dropped (an
+            // event brings it back, else the catch-up sorts it).
+            let (since, _, step) = c.empty.unwrap_or((now, now, self.quiet / 2));
+            if now.duration_since(since).unwrap_or_default() >= self.empty_max {
+                self.candidates.remove(path);
+                return false;
+            }
+            let step = (step * 2).max(Duration::from_millis(100)).min(self.empty_max);
+            c.empty = Some((since, now + step, step));
+            c.first_stat = None;
+            return false;
+        }
+        c.empty = None;
         match c.first_stat {
             None => {
                 c.first_stat = Some((size, mtime_ns, key, now));
@@ -3306,9 +3329,16 @@ impl ArrivalTracker {
         self.candidates.remove(path);
     }
 
-    /// No file is waiting to settle: the watcher may sleep until the next event.
+    /// No file is waiting to settle (zero-byte files waiting on their
+    /// backoff do not count): the watcher may sleep until the next event or
+    /// [`ArrivalTracker::next_wake`], and a batch need not wait.
     pub fn is_idle(&self) -> bool {
-        self.candidates.is_empty()
+        self.candidates.values().all(|c| c.empty.is_some())
+    }
+
+    /// When the earliest zero-byte file is to be looked at again.
+    pub fn next_wake(&self) -> Option<SystemTime> {
+        self.candidates.values().filter_map(|c| c.empty.map(|(_, at, _)| at)).min()
     }
 
     pub fn suppress(&mut self, path: &str) {
@@ -3626,6 +3656,7 @@ pub fn watch_rule_with(
         .spawn(move || {
             let _tree = tree;
             let mut tracker = ArrivalTracker::new(quiet, settle);
+            tracker.empty_max = batch_max;
             // Each candidate's path below its source root (subfolders).
             let mut rels: HashMap<String, String> = HashMap::new();
             // NEW-7: content identity of the last sorted version.  A chmod
@@ -3757,6 +3788,9 @@ pub fn watch_rule_with(
                 let mut cap = |w: Duration| wait = Some(wait.map_or(w, |x| x.min(w)));
                 if !tracker.is_idle() {
                     cap(Duration::from_millis(150));
+                }
+                if let Some(at) = tracker.next_wake() {
+                    cap(at.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO));
                 }
                 if let Some(since) = batch_since {
                     let quiet_left = batch_quiet.saturating_sub(last_activity.elapsed());

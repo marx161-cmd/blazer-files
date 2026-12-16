@@ -426,3 +426,106 @@ fn execute_with_keep_unattended(e: &JobEngine, r: &SortRule, f: &Fx) -> u64 {
     assert!(held_for_engine_fix(r, &p.items[0], true) == false);
     execute_keep(e, r, &p, &f.journal, 70, Some(&f.keep)).unwrap()
 }
+
+// ---------------------------------------------------------------------------
+// Nit: zero-byte files; the reviewer's missing growing-file test
+
+/// A zero-byte file is "not ready": it is not due in the busy loop, does
+/// not keep the tracker busy, is looked at again with a growing backoff and
+/// dropped after the maximum wait; written to, it settles normally.
+#[test]
+fn nit_a_zero_byte_file_backs_off_and_is_dropped() {
+    let t0 = SystemTime::now();
+    let mut tr = ArrivalTracker::new(Duration::from_millis(400), Duration::from_millis(200));
+    tr.empty_max = Duration::from_secs(6);
+    assert!(tr.on_change("/x/empty.pdf", t0));
+    let mut at = t0 + Duration::from_millis(400);
+    let mut checks = 0;
+    let mut last_gap = Duration::ZERO;
+    while at < t0 + Duration::from_secs(10) {
+        if tr.due(at).is_empty() {
+            at += Duration::from_millis(50);
+            continue;
+        }
+        assert!(!tr.confirm("/x/empty.pdf", at, 0, Some(1), None));
+        checks += 1;
+        assert!(tr.is_idle(), "a zero-byte file does not hold a batch up");
+        if let Some(next) = tr.next_wake() {
+            let gap = next.duration_since(at).unwrap();
+            assert!(gap >= last_gap, "backoff grows");
+            last_gap = gap;
+        }
+        at += Duration::from_millis(50);
+    }
+    assert!(checks <= 8, "a few looks, not a 150 ms loop: {checks}");
+    assert!(tr.due(at).is_empty() && tr.next_wake().is_none(), "dropped after the maximum wait");
+    // the same file written to later is an ordinary arrival again
+    assert!(tr.on_change("/x/empty.pdf", at));
+    let t1 = at + Duration::from_millis(400);
+    assert!(!tr.confirm("/x/empty.pdf", t1, 5, Some(2), None));
+    assert!(tr.confirm("/x/empty.pdf", t1 + Duration::from_millis(250), 5, Some(2), None));
+}
+
+fn wait_for(p: &Path, secs: u64) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(secs) {
+        if p.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn arrival_rule(f: &Fx, quiet_ms: u32) -> (JobEngine, RuleWatcher) {
+    let mut r = rule(11, &s(&f.src), &s(&f.dest), false, ConflictPolicy::Skip);
+    r.triggers.on_arrival = Some(ArrivalCfg { quiet_ms, settle_checks: 2 });
+    let e = engine();
+    let w = watch_rule(e.clone(), r, f.journal.clone()).unwrap();
+    let t0 = Instant::now();
+    while !w.status().ready && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    (e, w)
+}
+
+/// An empty file lying in the source does not make the burst wait for the
+/// maximum (6 s here): the real file is sorted once the rule is quiet.
+#[test]
+fn nit_a_zero_byte_file_does_not_hold_the_batch_up() {
+    let f = fx();
+    let (_e, w) = arrival_rule(&f, 400);
+    std::fs::write(f.src.join("empty.pdf"), b"").unwrap();
+    let t0 = Instant::now();
+    std::fs::write(f.src.join("real.pdf"), b"content").unwrap();
+    assert!(wait_for(&f.dest.join("real.pdf"), 10));
+    let took = t0.elapsed();
+    drop(w);
+    assert!(took < Duration::from_millis(4000), "sorted after {took:?} (the 6 s maximum would mean held up)");
+    assert!(f.src.join("empty.pdf").exists(), "the empty file is left alone");
+}
+
+/// A writer that pauses for longer than the quiet time: the half-written
+/// file settles and is moved (a rename on one volume) while the writer
+/// waits; the writer's later bytes land in the moved file, so the sorted
+/// file ends up whole and nothing is left behind.  (A Copy rule or a
+/// cross-volume move would sort the half file — see MISSING.md, S1.)
+#[test]
+fn a_growing_file_with_a_multi_second_pause_ends_up_whole() {
+    use std::io::Write;
+    let f = fx();
+    let (_e, w) = arrival_rule(&f, 400);
+    let mut file = std::fs::File::create(f.src.join("slow.bin")).unwrap();
+    file.write_all(&[1u8; 4096]).unwrap();
+    file.sync_all().unwrap();
+    std::thread::sleep(Duration::from_millis(3000));
+    file.write_all(&[2u8; 4096]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::thread::sleep(Duration::from_millis(2500));
+    drop(w);
+    let got = std::fs::read(f.dest.join("slow.bin")).unwrap();
+    assert_eq!(got.len(), 8192, "whole");
+    assert!(got[..4096].iter().all(|b| *b == 1) && got[4096..].iter().all(|b| *b == 2));
+    assert!(!f.src.join("slow.bin").exists());
+}

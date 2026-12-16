@@ -7,6 +7,8 @@
 pub mod dupname;
 pub mod engine;
 pub mod handle;
+pub mod outcome;
+pub mod prescan;
 pub mod spec;
 
 pub use dupname::duplicate_name;
@@ -14,9 +16,11 @@ pub use engine::JobEngine;
 pub use handle::{
     ChangeKind, JobHandle, PathChange, Question, QuestionBuf,
 };
+pub use outcome::{ItemOutcome, ItemRecord, ItemReport, Presence, Resolution, SkipWhy, DESCENDANT_CAP};
+pub use prescan::{prescan, PrescanLimits, PrescanResult};
 pub use spec::{
-    Answer, ConflictKind, ExpectedFile, JobId, JobSpec, QuestionId, RunEvent, RunItem,
-    RunItemResult, RunOp, RunOutcome, RunSink, SortConflict,
+    policy, Answer, ConflictKind, ExpectedFile, JobId, JobOptions, JobSpec, QuestionId, RunEvent,
+    RunItem, RunItemResult, RunOp, RunOutcome, RunSink, SortConflict, TargetOverride,
 };
 
 #[cfg(test)]

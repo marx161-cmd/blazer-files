@@ -37,19 +37,51 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
 - [x] APK opens as an archive (new in twig). S (2026-12-16: row menu "Open as
       archive" for .apk/.apks/.xapk/.jar; fs-archive reads them as zip)
 - [x] "Retry unfinished items" after a failed transfer. S (2026-12-16:
-      `logic/RetryRules.kt`; move exact, copy files exact, conflicts asked
-      again — the engine has no submit-time policy. Fix round: a retry is
-      offered only for items it redoes exactly; same-name sources of one job
-      and a forgotten job's list = "cannot tell")
-- [ ] Retry cannot redo a folder exactly when it arrived under a "Keep both"
-      name or merged into a folder the destination already held (or the
-      submit-time probe could not tell): it is listed "not retried … by
-      hand". Redoing only its missing children needs a per-item result from
-      the core (the change list never names a child that failed). M, core
-- [ ] Retry: same-name sources of one copy (search hits `A/x.jpg`, `B/x.jpg`)
-      are never retried automatically, for the same reason. S once the core
-      reports per-item results
-- [ ] Copy confirm shows planned size. S
+      `logic/RetryRules.kt`. Round 4, branch `round4-jobs`: exact, from the
+      core's per-item outcomes, see the next two lines)
+- [x] Retry redoes a folder exactly when it arrived under a "Keep both" name
+      or merged into an existing folder. (2026-12-16 round 4: `fs-jobs`
+      `outcome.rs` records per top-level source the destination actually used
+      + outcome + "complete", and every unfinished child with its own
+      destination; a copy AND a move retry only the unfinished children, each
+      into its recorded folder (`dir (1)/…`, never the user's `dir`); a move
+      then rmdirs its emptied source folders (only if empty, never recursive).
+      One retry job, `nativeJobSubmitEx` with exact targets + the first run's
+      "apply to all" answers (new submit-time policy in the core). Also: a
+      move that fell back to copy + delete and failed between the two reports
+      what exists where.)
+- [x] 2026-12-16 round-4 review fixes (branch `round4-jobs`): DATA LOSS fixed —
+      a move retry re-moved the whole folder with the sticky Replace all and
+      overwrote a file the user had answered Skip for (and deleted its
+      source); now only unfinished children + rmdir-if-empty (`9bef962`).
+      Inherited "apply to all" never answers an item with a recorded target,
+      Keep both all inherited = files only, a retry that may hold a folder
+      drops Replace/Merge/Keep-both all; a move from a cut child list is not
+      retried. Presence stats: none after a cancel/timeout, 500 ms each, 2 s
+      per job, "unknown" never treated as safe (`42e3180`). Pre-scan stops
+      inside a listing, at most 3 count threads ("Size unknown" past that)
+      (`e74f70c`). A subfolder cancelled during its source rmdir is recorded
+      (`e3a50b7`); loops never retried (`b0b834b`); a retry pre-answers
+      Replace only for the user's own Replace (`7bb07f8`); Retry passes the
+      first submit's root / system-path gate (`286c38e`); Duplicate on SFTP /
+      key-less SMB names `x (1)` and can never replace its source
+      (`99e5599`).
+- [x] Retry: same-name sources of one copy (`A/x.jpg`, `B/x.jpg`) are each
+      retried exactly (2026-12-16 round 4: per-source records, no name matching)
+- [x] Copy confirm shows planned size (2026-12-16 round 4: files / folders /
+      bytes counted by the core off the main thread, stops at 50,000 entries
+      or 2 s and then says "More than N items, at least X"; also on Paste;
+      "1 item selected" plural fixed)
+- [ ] Round-4 limits (open): (a) items the user skipped by a conflict answer
+      (or a copy into itself) are counted, never retried — the user's own
+      decision; (b) a child list cut at 10,000 records lists that folder "copy
+      it again by hand" (a MOVE with any cut list offers no retry at all);
+      (c) a hung backend call itself cannot be interrupted: the count shows
+      "Counting…" until its time limit, a 4th stuck count shows "Size unknown";
+      (d) if the user renames/deletes the first run's destination folder
+      before tapping Retry, the retried children fail NotFound (asked as
+      errors); (e) a selection the job cannot use now closes the confirm
+      dialog with the toast before Copy is tapped (was: after). S
 - [x] Favourites (with reorder). M (2026-12-16: root row at the top,
       Move up/down/Remove, removed places greyed; read-only in the picker)
 - [ ] Grid view for media in the pane. M
@@ -166,6 +198,11 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       fs-jobs `engine.rs` keeps both only when the stat has a file key (network stats have none).
       Owned by the fs-jobs agent; until fixed the row menu hides Duplicate on network places
       (`ui/PaneFragment.kt`, Duplicate action). S
+- [x] 2026-12-16 (round 4, found while adding outcomes): answering Retry to a folder's mkdir or
+      listing error re-entered the folder's first step: its own loop guard reported a "folder loop" and
+      the folder was skipped (a copy arrived empty and said Done); after a listing error the folder
+      was also resolved again (a conflict about the folder the job had just made). Fixed in
+      `fs-jobs` `engine.rs` (`7d2c1ac`), two tests.
 - [ ] Row menu / toolbar "Pane" in dual mode did not go back to one pane on a tap at the hidden
       display (not re-checked; may be a missed tap). S
 
@@ -223,6 +260,40 @@ Known limits after the round-2 review fixes (2026-12-16, open):
   replace window.
 
 ## 5. Built, never tested on the phone
+
+- [ ] Round 4 (2026-12-16, branch `round4-jobs`), not run on the phone: exact retry and planned size.
+      (Host: rust workspace 514 pass, rust-jni 91 pass, gradle `:app:testDevDebugUnitTest` 435 run /
+      0 fail / 1 skipped, `:app:assembleSystemRelease` OK; not installed.)
+      Steps (failure source = a FIFO, which the engine refuses to copy): (1) root shell:
+      `mkdir -p /data/local/tmp/r4/src/dir && cd $_ && echo a > a.txt && echo b > b.txt && mkfifo pipe`
+      and `mkdir -p /sdcard/blazer-test/r4/dst/dir && echo mine > /sdcard/blazer-test/r4/dst/dir/own.txt`;
+      in Blazer open `/data/local/tmp/r4/src` through the Root row, copy `dir` to
+      `/sdcard/blazer-test/r4/dst`, answer "Keep both" + Apply to all, Skip the "special files" error ->
+      the dialog lists only `dir/pipe` "to …/dst"; root shell `rm pipe && echo p > pipe` (same folder);
+      tap Retry these -> `dst/dir (1)/pipe` appears, `dst/dir/` still holds only `own.txt`, no conflict
+      question; (2) same with Merge: retry asks nothing for the folder;
+      (3) search hits `A/x.jpg` + `B/x.jpg` copied with Keep both, one failing -> only that one retried,
+      to `x (1).jpg`; (4) a Move of a folder with a failing child, retry -> the rest moves into the
+      recorded folder, the source folder is gone; (5) copy confirm on a big folder (DCIM) shows
+      "Counting…" then "N files in M folders, X" or "More than 50,000 items…"; one file says
+      "1 item selected"; Cancel stops the count (no CPU after); (6) a "Retry" answer on a folder listing
+      error now lists again (was: the folder was skipped as a "loop").
+- [ ] Round-4 review fixes (2026-12-16, branch `round4-jobs`), not run on the phone. Host: rust
+      workspace 524 pass / 0 fail, rust-jni 90 pass / 2 fail (`archive_abi` extract, pre-existing:
+      fails the same at `c2a7448`), gradle `:app:testDevDebugUnitTest` 445 run / 2 fail (`ArchiveUiTest`
+      extract, same pre-existing cause) / 1 skipped. Steps: (7) DATA-LOSS case: `mkdir -p
+      /sdcard/blazer-test/r4b/src/dir/locked /sdcard/blazer-test/r4b/dst/dir`, `echo SRC-A >
+      src/dir/a.txt`, `echo X > src/dir/locked/x`, `echo SRC-B > src/b.txt`, `echo USER-A >
+      dst/dir/a.txt`, `echo USER-B > dst/b.txt`; root shell `chmod 000 src/dir/locked` (on /sdcard
+      use a root path under /data/local/tmp instead if FUSE ignores the mode); Move `dir` + `b.txt`
+      to `dst`: Merge `dir`, Skip (just this one) `a.txt`, Replace all on `b.txt`, Skip the locked
+      error; `chmod 755` locked; Retry these -> list shows only `dir/locked/` + "1 skipped by you";
+      after it: `dst/dir/a.txt` still USER-A, `src/dir/a.txt` still there, `dst/dir/locked/x` = X,
+      `src/dir/locked` gone. (8) Only skips: same without the locked folder -> no retry dialog.
+      (9) Duplicate a file and a folder on an SFTP place -> `x (1)` / `sub (1)`, no conflict question.
+      (10) Copy confirm while an SFTP place hangs (pull the network): "Counting…" ends at 2 s; open
+      the confirm 4 times -> "Size unknown". (11) Cancel a copy from a hung SFTP place: the job
+      ends at once. (12) A move retry of a root source asks the same root dialogs as the first move.
 
 - [ ] Photo grid: video tiles, long-press preview, "Files…" hand-over, away
       from the tailnet; PICK_IMAGES end to end from Cromite.

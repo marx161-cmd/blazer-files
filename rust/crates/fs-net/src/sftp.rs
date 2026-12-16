@@ -1392,6 +1392,13 @@ impl Backend for SftpBackend {
         // moved to the size the open handle reports: both kinds of server
         // append.  A server that does not report the size is refused rather
         // than guessed at.
+        //
+        // Limit: on a server that IGNORES `APPEND`, the end is read once at
+        // open and every write goes to an explicit offset from there, so two
+        // writers appending to the same file at the same time (two handles,
+        // two apps, two devices) write to the same offsets and overwrite each
+        // other's data.  Only a server honouring `APPEND` (OpenSSH:
+        // O_APPEND) makes concurrent appends safe.
         if o.append {
             flags |= OpenFlags::APPEND;
         }

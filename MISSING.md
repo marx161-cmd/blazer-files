@@ -113,7 +113,11 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 ## 3. Provider / picker contract
 
-- [ ] Append (`wa`) on network places (`rust-jni/src/doc.rs:176-181`). M
+- [~] Append (`wa`) on network places. 2026-12-16 round 3 (`0e59bde`): SFTP done in fs-net and the
+      core's refusal lifted for SFTP (proven against a throwaway OpenSSH). **Still to do:** the Kotlin
+      refusal `provider/DocumentOps.kt:368-373` `appendProblem` (refuses every `Kind.NETWORK`) must let
+      SFTP places through; SMB code is in but unproven, refusal stays in `rust-jni/src/doc.rs` and
+      Kotlin until a live DDRXT4 check. M
 - [ ] Move between two roots (`BlazerDocumentsProvider.kt:723-726`). M
 - [ ] Recents, search outside Immich, change notifications. M
 - [ ] `EXTRA_LOCAL_ONLY`, `EXTRA_EXCLUDE_SELF`, "other apps" list for
@@ -131,21 +135,33 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 - [ ] Immich root row shares pane path `/` with Device root / Root: chevrons
       open together (`ui/PaneFragment.kt:587-589`). S
-- [ ] Case-only rename over SFTP fails on case-insensitive servers
-      (`fs-net/src/sftp.rs:1241-1246`); local case-only rename is not checked
-      afterwards (`fs-local/src/local.rs:734-756`). S
-- [ ] SMB hidden flag never set (`fs-net/src/smb.rs:542,600,1108`). S
-- [ ] Idle network sessions never closed (`evict_idle` has no caller,
-      `fs-backend/src/registry.rs:132`). S
-- [ ] `.blazer-bak-*` leftover after a dropped SFTP fallback rename
-      (`fs-net/src/sftp.rs:864`). S
+- [x] 2026-12-16 (round 3, `e08776a`, `aeea505`): case-only rename over SFTP on case-insensitive
+      servers (listing + attrs prove target == source; posix-rename or two-step via temp); local
+      case-only rename verified by reading the folder, two-step repair with way back
+      (`fs_backend::caseren`). Needs phone/live proof: sticky FUSE on `/sdcard`, a case-insensitive
+      SFTP server.
+- [x] 2026-12-16 (round 3, `e6855d5`): SMB `FILE_ATTRIBUTE_HIDDEN` -> `StatFlags::HIDDEN` -> listing
+      hides it. Live check on DDRXT4 open.
+- [x] 2026-12-16 (round 3, `1583f56`): idle network sessions closed after 10 min unused
+      (`Registry::get` sweeps at most once a minute; `evict_idle` replaced by `close_idle_sessions`).
+      Not closed while the app makes no core call at all (no timer by design).
+- [x] 2026-12-16 (round 3, `2b044c8`): `.blazer-bak-*` leftover of an interrupted SFTP fallback replace
+      settled after the next successful call (restore if target missing, delete only if this process saw
+      the publish succeed). A leftover from an earlier process is not touched.
 - [ ] fsync per extracted file (slow, on purpose so far). S
-- [ ] Share discovery reads one 64 KiB reply. S
+- [x] 2026-12-16 (round 3, `5f9649a`): share discovery pages through `ERROR_MORE_DATA` + resume and
+      retries an overflowing reply once with 1 MiB. Limit: smb-rs gives no pipe READ, so a Samba list
+      over 1 MiB still fails (typed error, "type the share name").
 - [ ] A cut can survive a paste finished while the pane was stopped; alias
       paths compare bytes (`logic/FileClipboard.kt:129`). S
 - [ ] Network-places minors: `provider/ProviderIo.kt:191`,
       `ui/NetSession.kt:271-287`. S
-- [ ] Immich: folder times show 01:00; stalled stream fails after 30 s. S
+- [x] 2026-12-16 (round 3, `419df7b`): Immich Year/Month folder times = local midnight (show 00:00).
+- [ ] Immich: stalled stream fails after 30 s. S
+- [ ] Found in round 3: the SFTP "session vanished between ensure and clone" retry (now for every call)
+      has no direct test; the idle-close test only covers the reconnect in `ensure`. S
+- [ ] Found in round 3: `fs-net/tests/sftp_local_sshd.rs` (throwaway user sshd on 127.0.0.1, opt-in
+      `BLAZER_LOCAL_SSHD=1`) is the offline SFTP proof harness now; worth adding to the routine test run. S
 - Accepted risks (no plan): lost truncate reply (R1), narrow local rename
   replace window.
 

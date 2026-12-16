@@ -464,14 +464,14 @@ pub fn enumerate_shares(io: &mut dyn PipeIo, host: &str) -> Result<Vec<ShareInfo
                 0 => return Ok(shares),
                 WERR_MORE_DATA => match page.resume {
                     // A server that says "more" but gives no way on (no
-                    // handle, the same handle, an empty page): what we have
-                    // is all we can get.
+                    // handle, the same handle, an empty page): the list is
+                    // incomplete, and a partial list would silently hide
+                    // shares, so it is an error.
                     Some(r) if r != resume && got > 0 => {
                         resume = r;
                         call_id += 1;
                     }
-                    _ if !shares.is_empty() => return Ok(shares),
-                    _ => return Err(proto("NetrShareEnum: more data announced without a way to read it")),
+                    _ => return Err(incomplete(shares.len(), "the server announced more without a usable resume handle")),
                 },
                 WERR_ACCESS_DENIED => {
                     return Err(FsError::with_message(
@@ -482,8 +482,15 @@ pub fn enumerate_shares(io: &mut dyn PipeIo, host: &str) -> Result<Vec<ShareInfo
                 s => return Err(proto(format!("NetrShareEnum failed: WERROR {s}"))),
             }
         }
-        return Ok(shares);
+        return Err(incomplete(shares.len(), format!("still more after {MAX_PAGES} pages")));
     }
+}
+
+/// The share list could not be read to its end.
+fn incomplete(got: usize, why: impl std::fmt::Display) -> FsError {
+    proto(format!(
+        "the share list is incomplete ({got} shares read; {why}); type the share name"
+    ))
 }
 
 /// List the shares of `host:port` as `username` (already `domain\user` if a
@@ -894,22 +901,47 @@ mod tests {
         assert_eq!(io.reopens, 1);
     }
 
+    fn assert_incomplete(r: Result<Vec<ShareInfo>, FsError>) {
+        let e = r.expect_err("a partial share list must be an error");
+        assert!(matches!(e.kind, FsErrorKind::Protocol(_)), "{e:?}");
+        assert!(format!("{e:?}").contains("incomplete"), "{e:?}");
+    }
+
     #[test]
     fn a_server_that_never_moves_on_cannot_loop_us() {
-        // MORE_DATA with the same handle forever: stop, keep what we have,
-        // no duplicates.
+        // MORE_DATA with the same handle forever: stop at once.  Review fix:
+        // an ERROR saying the list is incomplete, never the partial list.
         let mut io = fake(|_, _| Ok(page_stub(&[("a", 0, "")], 9, Some(0), WERR_MORE_DATA)));
-        let got = enumerate_shares(&mut io, "srv").unwrap();
-        assert_eq!(names(&got), ["a"]);
+        assert_incomplete(enumerate_shares(&mut io, "srv"));
         assert_eq!(io.resumes.len(), 1);
-        // MORE_DATA with an empty page and nothing gathered is an error.
+        // MORE_DATA without any resume handle, after a good page.
+        let mut io = fake(|resume, _| {
+            Ok(match resume {
+                0 => page_stub(&[("a", 0, "")], 9, Some(1), WERR_MORE_DATA),
+                _ => page_stub(&[("b", 0, "")], 9, None, WERR_MORE_DATA),
+            })
+        });
+        assert_incomplete(enumerate_shares(&mut io, "srv"));
+        assert_eq!(io.resumes, [0, 1]);
+        // MORE_DATA with an empty page.
         let mut io = fake(|_, _| Ok(page_stub(&[], 9, Some(5), WERR_MORE_DATA)));
-        assert!(enumerate_shares(&mut io, "srv").is_err());
+        assert_incomplete(enumerate_shares(&mut io, "srv"));
         // Still too long with the big buffer: a typed error, not a hang.
         let mut io = fake(|_, _| Err(PipeError::Overflow));
         let e = enumerate_shares(&mut io, "srv").unwrap_err();
         assert!(format!("{e:?}").contains("longer than 1 MiB"), "{e:?}");
         assert_eq!(io.reopens, 1);
+    }
+
+    #[test]
+    fn the_page_cap_is_an_error_not_a_partial_list() {
+        // A server that keeps paging with fresh handles past MAX_PAGES.
+        let mut io = fake(|resume, _| {
+            let name = format!("s{resume}");
+            Ok(page_stub(&[(name.as_str(), 0, "")], u32::MAX, Some(resume + 1), WERR_MORE_DATA))
+        });
+        assert_incomplete(enumerate_shares(&mut io, "srv"));
+        assert_eq!(io.resumes.len(), MAX_PAGES);
     }
 
     #[test]

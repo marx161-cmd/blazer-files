@@ -26,6 +26,7 @@ import dev.blazer.files.R
 import dev.blazer.files.host.HostRegistry
 import dev.blazer.files.host.HostSource
 import dev.blazer.files.logic.ArchiveFormats
+import dev.blazer.files.logic.BackRules
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.ImmichRules
 import dev.blazer.files.logic.JobSources
@@ -1827,6 +1828,59 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         val parent = currentDir.parent ?: return false
         goTo(parent)
         return true
+    }
+
+    /**
+     * One system Back inside this pane ([BackRules]): close the search, else
+     * clear the ticks, else collapse the current folder and make its parent
+     * current (twig's Up), else collapse an open root row.  False when there
+     * is nothing left, so the activity leaves.
+     */
+    fun handleBack(): Boolean {
+        if (!ready()) return false
+        val atRoot = sources.any { it.pathBytes == currentDir } && !archives.containsKey(currentDir)
+        val step = BackRules.next(
+            destinationOpen = false,
+            searchOpen = isSearching(),
+            hasSelection = !selection.isEmpty,
+            atRootRow = atRoot,
+            rootExpanded = atRoot && expanded.contains(currentDir),
+            hasParent = currentDir.parent != null,
+        )
+        when (step) {
+            BackRules.Step.CLOSE_SEARCH -> cancelSearch()
+            BackRules.Step.CLEAR_SELECTION -> clearSelection()
+            BackRules.Step.COLLAPSE_ROOT -> {
+                expanded.removeAll { it.startsWith(currentDir) }
+                stopWatch(currentDir)
+                rebuildRows()
+                renderPath()
+                scrollToPath(currentDir)
+            }
+            BackRules.Step.UP -> collapseUp()
+            else -> return false
+        }
+        return true
+    }
+
+    /** Collapse the current folder (and everything open below it); its parent becomes current. */
+    private fun collapseUp() {
+        val leaving = currentDir
+        val parent = leaving.parent ?: return
+        if (archives.containsKey(leaving)) {
+            closeArchive(leaving)
+        } else {
+            for (p in expanded.filter { it.startsWith(leaving) }) stopWatch(p)
+            expanded.removeAll { it.startsWith(leaving) }
+        }
+        currentDir = parent
+        expanded.add(parent)
+        ensureDir(parent, force = false)
+        rebuildRows()
+        renderPath()
+        // Keep the folder just left in view: it is where the eye is.
+        val idx = rows.indexOfFirst { it.pathBytes == leaving }
+        if (idx >= 0) list.scrollToPosition(idx) else scrollToPath(parent)
     }
 
     fun refresh() {

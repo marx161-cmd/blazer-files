@@ -28,6 +28,7 @@ import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.Toolbar
 import dev.blazer.files.Core
@@ -180,6 +181,22 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         } else {
             ensureStorageAccess()
             ensureNotificationPermission()
+            // Back (BackRules): the destination bar, then the active pane
+            // (search, ticks, up the tree); at the top the framework's Back
+            // leaves.  The picker keeps the framework's Back (cancel the pick).
+            onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (destinationMode) {
+                        destinationMode = false
+                        renderDestinationBar()
+                        return
+                    }
+                    if (activeFragment().handleBack()) return
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    isEnabled = true
+                }
+            })
         }
     }
 

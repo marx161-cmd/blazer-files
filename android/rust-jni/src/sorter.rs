@@ -359,6 +359,22 @@ pub fn watch_stop(id: u64) -> bool {
     w.is_some()
 }
 
+/// Every running watcher: `[{id, folders, partial, ready}]` — `partial`:
+/// some folders could not be watched (limit), their arrivals wait for the
+/// catch-up run.
+pub fn watch_status_json() -> Value {
+    let map = watchers().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<Value> = map
+        .iter()
+        .map(|(id, w)| {
+            let st = w.status();
+            json!({ "id": id, "folders": st.folders, "partial": st.partial, "ready": st.ready })
+        })
+        .collect();
+    out.sort_by_key(|v| v["id"].as_u64());
+    Value::Array(out)
+}
+
 /// How many watchers run (diagnostics and tests).
 pub fn watch_count() -> usize {
     watchers().lock().unwrap_or_else(|e| e.into_inner()).len()

@@ -255,4 +255,7 @@ object NativeBridge {
 
     /** Drops journal runs older than 90 days (never one whose trash exists): count or negative code. */
     external fun nativeSortPrune(journal: ByteArray): Long
+
+    /** The running arrival watchers: JSON `[{id, folders, partial, ready}]` (partial = folder limit hit). */
+    external fun nativeSortWatchStatus(): ByteArray?
 }

@@ -265,3 +265,155 @@ fn names(dir: &Path) -> HashSet<String> {
         .map(|rd| rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default()
 }
+
+// ---------------------------------------------------------------------------
+// Item 2: the arrival watcher sees subfolders.
+
+fn arrival(r: &mut SortRule, quiet_ms: u32) {
+    r.triggers.on_arrival = Some(ArrivalCfg { quiet_ms, settle_checks: 2 });
+}
+
+fn wait_for(p: &Path, secs: u64) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(secs) {
+        if p.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
+fn wait_ready(w: &RuleWatcher) -> WatchStatus {
+    let t0 = Instant::now();
+    loop {
+        let st = w.status();
+        if st.ready || t0.elapsed() > Duration::from_secs(10) {
+            return st;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A recursive rule sorts files arriving in an existing subfolder, in a
+/// subfolder made after the watch started, and in a folder tree moved in;
+/// `{rel_dir}` (mirror) proves the path below the source is right.
+#[test]
+fn recursive_arrival_rule_sees_old_and_new_subfolders() {
+    let f = fx();
+    std::fs::create_dir_all(f.src.join("old/deep")).unwrap();
+    let mut r = move_rule(1, &s(&f.src), &s(&f.dest), ConflictPolicy::RenameSuffix);
+    r.sources[0].recursive = true;
+    if let Action::Move { dest } = &mut r.action {
+        dest.mirror_source_subdirs = true;
+    }
+    arrival(&mut r, 150);
+    let w = watch_rule(engine(), r, f.journal.clone()).unwrap();
+    let st = wait_ready(&w);
+    assert_eq!(st.folders, 3, "in, in/old, in/old/deep: {st:?}");
+    assert!(!st.partial);
+    std::fs::write(f.src.join("old/deep/a.pdf"), b"a").unwrap();
+    assert!(wait_for(&f.dest.join("old/deep/a.pdf"), 10), "file in an existing subfolder");
+    std::fs::create_dir_all(f.src.join("new/x/y")).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    std::fs::write(f.src.join("new/x/y/b.pdf"), b"b").unwrap();
+    assert!(wait_for(&f.dest.join("new/x/y/b.pdf"), 10), "file in a folder made after the start");
+    // a tree prepared elsewhere and moved in at once
+    let outside = f.dest.parent().unwrap().join("prepared");
+    std::fs::create_dir_all(outside.join("p/q")).unwrap();
+    std::fs::write(outside.join("p/q/c.pdf"), b"c").unwrap();
+    std::fs::rename(outside.join("p"), f.src.join("p")).unwrap();
+    assert!(wait_for(&f.dest.join("p/q/c.pdf"), 10), "file in a folder moved in");
+    drop(w);
+}
+
+/// Not recursive: a subfolder is not watched; excluded, hidden and trash
+/// folders are never watched.
+#[test]
+fn watcher_skips_excluded_hidden_trash_and_non_recursive_folders() {
+    let f = fx();
+    for d in ["sub", "cache", ".thumbnails", TRASH_DIR, "sub/cache"] {
+        std::fs::create_dir_all(f.src.join(d)).unwrap();
+    }
+    let mut flat = move_rule(1, &s(&f.src), &s(&f.dest), ConflictPolicy::RenameSuffix);
+    arrival(&mut flat, 150);
+    let w = watch_rule(engine(), flat, f.journal.clone()).unwrap();
+    assert_eq!(wait_ready(&w).folders, 1);
+    std::fs::write(f.src.join("sub/x.pdf"), b"x").unwrap();
+    std::fs::write(f.src.join("top.pdf"), b"t").unwrap();
+    assert!(wait_for(&f.dest.join("top.pdf"), 10));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!f.dest.join("x.pdf").exists(), "a non-recursive rule left the subfolder alone");
+    drop(w);
+
+    let mut r = move_rule(2, &s(&f.src), &s(&f.dest), ConflictPolicy::RenameSuffix);
+    r.sources[0].recursive = true;
+    r.matcher.exclude_dirs = vec![NamePattern::Globs(vec!["cache".into()])];
+    arrival(&mut r, 150);
+    let w = watch_rule(engine(), r, f.journal.clone()).unwrap();
+    assert_eq!(wait_ready(&w).folders, 2, "in + sub only");
+    std::fs::write(f.src.join("cache/c.pdf"), b"c").unwrap();
+    std::fs::write(f.src.join(".thumbnails/h.pdf"), b"h").unwrap();
+    std::fs::write(f.src.join("sub/y.pdf"), b"y").unwrap();
+    assert!(wait_for(&f.dest.join("y.pdf"), 10));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(f.src.join("cache/c.pdf").exists() && f.src.join(".thumbnails/h.pdf").exists());
+    // a folder made later under an excluded name is not watched either
+    std::fs::create_dir_all(f.src.join("sub/deeper/cache")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(w.status().folders, 3, "sub/deeper added, sub/deeper/cache not");
+    drop(w);
+}
+
+/// Over the limit: the watcher keeps what it has, says it is partial, and
+/// still sorts arrivals in the folders it watches.
+#[test]
+fn watch_limit_reports_partial_and_keeps_working() {
+    let f = fx();
+    for i in 0..6 {
+        std::fs::create_dir_all(f.src.join(format!("d{i}"))).unwrap();
+    }
+    let mut r = move_rule(1, &s(&f.src), &s(&f.dest), ConflictPolicy::RenameSuffix);
+    r.sources[0].recursive = true;
+    arrival(&mut r, 150);
+    let w = watch_rule_with(engine(), r, f.journal.clone(), None, WatchOpts { limit: 4, ..Default::default() }).unwrap();
+    let st = wait_ready(&w);
+    assert_eq!((st.folders, st.partial), (4, true), "{st:?}");
+    std::fs::write(f.src.join("top.pdf"), b"t").unwrap();
+    assert!(wait_for(&f.dest.join("top.pdf"), 10));
+    drop(w);
+}
+
+/// Stopping during the start-up walk of a big tree returns promptly.
+#[test]
+fn stop_during_the_seed_walk_is_prompt() {
+    let f = fx();
+    for i in 0..60 {
+        for j in 0..40 {
+            std::fs::create_dir_all(f.src.join(format!("a{i}/b{j}"))).unwrap();
+        }
+    }
+    let mut r = move_rule(1, &s(&f.src), &s(&f.dest), ConflictPolicy::RenameSuffix);
+    r.sources[0].recursive = true;
+    arrival(&mut r, 150);
+    let w = watch_rule(engine(), r, f.journal.clone()).unwrap();
+    let t0 = Instant::now();
+    drop(w);
+    assert!(t0.elapsed() < Duration::from_secs(2), "stop took {:?}", t0.elapsed());
+}
+
+/// A file that appears and vanishes before it settles does not keep the
+/// watcher in its short timed wait (it is forgotten).
+#[test]
+fn a_vanished_candidate_is_forgotten() {
+    let f = fx();
+    let mut r = move_rule(1, &s(&f.src), &s(&f.dest), ConflictPolicy::RenameSuffix);
+    arrival(&mut r, 100);
+    let w = watch_rule(engine(), r, f.journal.clone()).unwrap();
+    wait_ready(&w);
+    std::fs::write(f.src.join("tmp.pdf"), b"x").unwrap();
+    std::fs::remove_file(f.src.join("tmp.pdf")).unwrap();
+    std::fs::write(f.src.join("real.pdf"), b"r").unwrap();
+    assert!(wait_for(&f.dest.join("real.pdf"), 10));
+    drop(w);
+}

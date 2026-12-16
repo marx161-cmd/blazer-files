@@ -1238,6 +1238,7 @@ dependencies = [
  "fs-local",
  "fs-types",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -309,6 +309,7 @@
     <string name="sorter_undo_replaced_back">Replaced files put back: %1$d</string>
     <string name="sorter_undo_replaced_lost">Replaced files that cannot come back (trash emptied or too old): %1$d</string>
     <string name="sorter_history_replaced">%1$d replaced (kept in trash)</string>
+    <string name="sorter_service_partial">%1$d with too many folders: the rest every 6 h</string>
     <string name="chooser_use_folder">Use this folder</string>
     <string name="chooser_unreadable">(cannot read this folder)</string>
     <!-- Round 3: favourites -->

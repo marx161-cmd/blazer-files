@@ -1834,6 +1834,15 @@ pub extern "C" fn blazer_sort_run_preview(
     })
 }
 
+/// The running arrival watchers: JSON `[{id, folders, partial, ready}]`.
+#[no_mangle]
+pub extern "C" fn blazer_sort_watch_status() -> *mut Blob {
+    guarded!(blob_msg(FsErrorKind::Internal.code(), "panic"), {
+        clear_last_error();
+        json_blob(Ok(crate::sorter::watch_status_json()))
+    })
+}
+
 /// Drops journal runs older than 90 days: the number dropped, or a negative
 /// typed code.
 #[no_mangle]

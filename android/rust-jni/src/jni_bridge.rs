@@ -1169,3 +1169,11 @@ pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortPrune(
         blazer_sort_prune(journal.as_ptr(), journal.len())
     })
 }
+
+#[no_mangle]
+pub extern "system" fn Java_dev_blazer_files_NativeBridge_nativeSortWatchStatus(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+) -> jbyteArray {
+    jguard(std::ptr::null_mut(), || to_jbytes(&env, blazer_sort_watch_status()))
+}

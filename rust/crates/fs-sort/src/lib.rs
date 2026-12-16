@@ -22,6 +22,9 @@ use fs_jobs::{
 use fs_types::{BPath, FsError, Location, RootSpec};
 use serde::{Deserialize, Serialize};
 
+mod treewatch;
+pub use treewatch::{WatchStatus, WATCH_LIMIT};
+
 pub type RuleId = u64;
 
 // ---------------------------------------------------------------------------
@@ -2756,6 +2759,11 @@ impl ArrivalTracker {
         self.candidates.clear();
     }
 
+    /// Stops waiting for `path` (it is gone, or no longer a file).
+    pub fn forget(&mut self, path: &str) {
+        self.candidates.remove(path);
+    }
+
     /// No file is waiting to settle: the watcher may sleep until the next event.
     pub fn is_idle(&self) -> bool {
         self.candidates.is_empty()
@@ -2931,10 +2939,22 @@ pub struct RuleWatcher {
     /// Wakes the (otherwise untimed) wait so a stop is immediate.
     wake: std::sync::mpsc::Sender<WatchMsg>,
     join: Option<std::thread::JoinHandle<()>>,
+    status: Arc<treewatch::SharedStatus>,
 }
 
-enum WatchMsg {
-    File(String, Vec<u8>, u64, Option<i64>, Option<fs_types::FileKey>),
+impl RuleWatcher {
+    /// How many folders this rule watches, and whether some could not be
+    /// watched (their arrivals then wait for the catch-up run).
+    pub fn status(&self) -> WatchStatus {
+        self.status.get()
+    }
+}
+
+pub(crate) enum WatchMsg {
+    /// A file changed: (absolute path, path below its source root).
+    File(String, String),
+    /// Events were lost: look at the whole tree once.
+    Rescan,
     Wake,
 }
 
@@ -2959,8 +2979,11 @@ pub fn watch_rule(
 /// [`watch_rule`] with a trash root: a Delete rule then moves each arrived
 /// file into `trash/<run id>/…` (see [`plan_to_trash`]) instead of removing
 /// it, so History → Undo can restore it.  While no file is settling the
-/// thread blocks without a timeout (no idle wake-ups); the source folders
-/// themselves are watched, not their subfolders.
+/// thread blocks without a timeout (no idle wake-ups).  A source with
+/// "include subfolders" is watched down to every folder its walk would
+/// enter, also folders made later (see the `treewatch` module: bounded by
+/// [`WATCH_LIMIT`], excludes, the rule's own destination and trash never
+/// watched).
 pub fn watch_rule_opts(
     engine: JobEngine,
     rule: SortRule,
@@ -2980,34 +3003,58 @@ pub fn watch_rule_trashes(
     journal: PathBuf,
     trashes: Option<Vec<PathBuf>>,
 ) -> Result<RuleWatcher, FsError> {
+    watch_rule_with(engine, rule, journal, trashes, WatchOpts::default())
+}
+
+/// Knobs of an arrival watcher beyond the rule itself.
+#[derive(Clone)]
+pub struct WatchOpts {
+    /// Most folders watched ([`WATCH_LIMIT`]).
+    pub limit: usize,
+}
+
+impl Default for WatchOpts {
+    fn default() -> Self {
+        WatchOpts { limit: WATCH_LIMIT }
+    }
+}
+
+/// [`watch_rule_trashes`] with [`WatchOpts`].
+pub fn watch_rule_with(
+    engine: JobEngine,
+    rule: SortRule,
+    journal: PathBuf,
+    trashes: Option<Vec<PathBuf>>,
+    opts: WatchOpts,
+) -> Result<RuleWatcher, FsError> {
     if let Some(ts) = &trashes {
         if ts.len() != rule.sources.len().max(1) {
             return Err(FsError::invalid_name("one trash folder per source is required"));
         }
     }
-    let backend = fs_local::LocalBackend::new();
     let (tx, rx) = std::sync::mpsc::channel::<WatchMsg>();
-    let mut guards: Vec<Box<dyn fs_backend::WatchGuard>> = Vec::new();
-    for src in &rule.sources {
-        let root = BPath::parse_normalizing(src.path.as_bytes())?;
-        let dir = src.path.trim_end_matches('/').to_string();
-        let tx = tx.clone();
-        let guard = backend.watch(
-            &root,
-            Box::new(move |diff| {
-                for e in diff.added.iter().chain(diff.changed.iter()) {
-                    let _ = tx.send(WatchMsg::File(
-                        dir.clone(),
-                        e.name.clone(),
-                        e.stat.size,
-                        e.stat.mtime_ns,
-                        e.stat.key,
-                    ));
-                }
-            }),
-        )?;
-        guards.push(guard);
+    let mut skip: Vec<String> = Vec::new();
+    if let Action::Move { dest } | Action::Copy { dest } = &rule.action {
+        skip.push(normalize_rule_path(&dest.root));
     }
+    for t in trashes.iter().flatten() {
+        skip.push(normalize_rule_path(&t.to_string_lossy()));
+    }
+    let tree = treewatch::start(
+        treewatch::TreeCfg {
+            roots: rule
+                .sources
+                .iter()
+                .map(|s| treewatch::RootCfg { path: s.path.clone(), recursive: s.recursive, max_depth: s.max_depth })
+                .collect(),
+            skip,
+            matcher: compile(&rule.matcher).ok(),
+            include_hidden: rule.matcher.include_hidden,
+            limit: opts.limit.max(rule.sources.len()),
+        },
+        tx.clone(),
+    )?;
+    let status = Arc::clone(&tree.status);
     let already = rule.triggers.on_arrival.clone().unwrap_or(ArrivalCfg {
         quiet_ms: 2000,
         settle_checks: 2,
@@ -3019,8 +3066,10 @@ pub fn watch_rule_trashes(
     let join = std::thread::Builder::new()
         .name("blazer-sort-watch".into())
         .spawn(move || {
-            let _guards = guards;
+            let _tree = tree;
             let mut tracker = ArrivalTracker::new(quiet, settle);
+            // Each candidate's path below its source root (subfolders).
+            let mut rels: HashMap<String, String> = HashMap::new();
             // NEW-7: content identity of the last sorted version.  A chmod
             // changes the watcher fingerprint but not size/mtime/key, so it
             // must not trigger another copy.
@@ -3109,13 +3158,26 @@ pub fn watch_rule_trashes(
                 };
                 match got {
                     Ok(WatchMsg::Wake) => continue,
-                    Ok(WatchMsg::File(dir, name, size, mtime_ns, key)) => {
-                        let path = format!(
-                            "{}/{}",
-                            dir.trim_end_matches('/'),
-                            String::from_utf8_lossy(&name)
-                        );
-                        let ident = (size, mtime_ns, key.map(|k| (k.a, k.b)), None);
+                    Ok(WatchMsg::Rescan) => {
+                        // Events were lost: every file of the tree is a
+                        // candidate once (as a catch-up would sort it).
+                        let lb = fs_local::LocalBackend::new();
+                        if let Ok(list) = list_rule_files(&lb, &rule, SystemTime::now(), &OpCtx::new(&stop2)) {
+                            let now = SystemTime::now();
+                            for f in list {
+                                if tracker.on_change(&f.path, now) {
+                                    rels.insert(f.path, f.rel_path);
+                                }
+                            }
+                        }
+                    }
+                    Ok(WatchMsg::File(path, rel)) => {
+                        let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
+                        if !m.is_file() {
+                            continue;
+                        }
+                        let (size, mtime_ns) = (m.len(), m.mtime_ns());
+                        let ident = (size, mtime_ns, m.ino_key().map(|k| (k.a, k.b)), None);
                         if last.get(&path) == Some(&ident) {
                             // Only mode/ctime changed: no new content.
                             continue;
@@ -3131,7 +3193,9 @@ pub fn watch_rule_trashes(
                                 }
                             }
                         }
-                        tracker.on_change(&path, SystemTime::now());
+                        if tracker.on_change(&path, SystemTime::now()) {
+                            rels.insert(path, rel);
+                        }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -3158,12 +3222,16 @@ pub fn watch_rule_trashes(
                     process(fresh, &mut pending, &mut last);
                 }
                 for path in tracker.due(SystemTime::now()) {
-                    let Ok(meta) = std::fs::metadata(&path) else {
-                        continue;
+                    // Gone (a temporary file) or not a file: stop waiting for
+                    // it, or the watcher would keep its short timed wait.
+                    let meta = match std::fs::metadata(&path) {
+                        Ok(m) if m.is_file() => m,
+                        _ => {
+                            tracker.forget(&path);
+                            rels.remove(&path);
+                            continue;
+                        }
                     };
-                    if !meta.is_file() {
-                        continue;
-                    }
                     let (size, mtime_ns, key) = (meta.len(), meta.mtime_ns(), meta.ino_key());
                     let mut meta2 = meta;
                     let confirmed = tracker.confirm(&path, SystemTime::now(), size, mtime_ns, key)
@@ -3188,6 +3256,9 @@ pub fn watch_rule_trashes(
                         continue;
                     }
                     let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                    let rel = rels.remove(&path).unwrap_or_else(|| name.clone());
+                    // W6: hidden if any component below the source is a dot entry.
+                    let hidden = rel.split('/').any(|c| c.starts_with('.') && c.len() > 1);
                     let mtime = meta2
                         .mtime_ns()
                         .and_then(|ns| {
@@ -3197,11 +3268,11 @@ pub fn watch_rule_trashes(
                         .unwrap_or_else(SystemTime::now);
                     let f = ListedFile {
                         path: path.clone(),
-                        rel_path: name.clone(),
+                        rel_path: rel,
                         size: meta2.len(),
                         mtime,
                         mtime_ns: meta2.mtime_ns(),
-                        hidden: name.starts_with('.'),
+                        hidden,
                         key: meta2.ino_key(),
                     };
                     process(f, &mut pending, &mut last);
@@ -3209,7 +3280,7 @@ pub fn watch_rule_trashes(
             }
         })
         .map_err(|e| FsError::with_message(fs_types::FsErrorKind::Internal, e.to_string()))?;
-    Ok(RuleWatcher { stop, wake: tx, join: Some(join) })
+    Ok(RuleWatcher { stop, wake: tx, join: Some(join), status })
 }
 
 type LastIdent = (u64, Option<i64>, Option<(u64, u64)>, Option<[u8; 32]>);

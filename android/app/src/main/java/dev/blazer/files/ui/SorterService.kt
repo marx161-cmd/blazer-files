@@ -22,16 +22,19 @@ import dev.blazer.files.logic.SortRuleSpec
 /**
  * Sort on arrival.  While at least one rule is on and set to "run on
  * arrival", this foreground service keeps one Rust watcher per such rule
- * (`fs_sort::watch_rule_opts`: inotify on the source folder, an untimed wait
- * while idle, so no wake-ups when nothing arrives).  A file that arrives and
- * settles is planned and run exactly like a manual run — minimum age
- * respected, journal + History → Undo, Delete rules into the volume's `.blazer-trash` (a rename).
+ * (`fs_sort::watch_rule_trashes`: one inotify instance per rule on the source
+ * folders and, with "include subfolders", every subfolder the rule's walk
+ * enters — also folders made later — up to `fs_sort::WATCH_LIMIT` folders; an
+ * untimed wait while idle, so no wake-ups when nothing arrives).  A file that
+ * arrives and settles is planned and run exactly like a manual run — minimum
+ * age respected, journal + History → Undo, Delete rules into the volume's
+ * `.blazer-trash` (a rename).
  *
  * Catch-up: when a rule starts watching (service start, app update, boot, a
  * rule edited) and then every [CATCH_UP_MS], the rule runs once as a whole,
- * which picks up what arrived while nothing watched, files in subfolders (the
- * watcher sees the source folder itself) and files that have only now reached
- * the rule's minimum age.  A catch-up with nothing to do starts no job.
+ * which picks up what arrived while nothing watched, files in folders past the
+ * watch limit (the notification says so: "partial") and files that have only
+ * now reached the rule's minimum age.  A catch-up with nothing to do starts no job.
  *
  * Minimum age: a file that arrives too young is kept by the Rust watcher and
  * run the moment it comes of age (one timed wake-up for the earliest such
@@ -49,6 +52,12 @@ class SorterService : Service() {
     private val watches = HashMap<Long, Pair<String, Long>>()
     private val failures = HashMap<Long, String>()
     private var pruned = false
+
+    /** Rules whose watcher hit the folder limit (background thread only). */
+    private var partial = 0
+
+    /** Re-reads the watchers' status once their start-up walks are done. */
+    private val statusCheck = Runnable { Core.background { refreshStatus() } }
 
     private val periodic = object : Runnable {
         override fun run() {
@@ -83,6 +92,7 @@ class SorterService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(periodic)
+        handler.removeCallbacks(statusCheck)
         Core.background { stopAll() }
         super.onDestroy()
     }
@@ -125,7 +135,27 @@ class SorterService : Service() {
             } else {
                 getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, notification(running, failed))
+                handler.removeCallbacks(statusCheck)
+                handler.postDelayed(statusCheck, STATUS_CHECK_MS)
             }
+        }
+    }
+
+    /** Background thread: count the watchers that could not watch every folder. */
+    private fun refreshStatus() {
+        val ours = watches.values.map { it.second }.toSet()
+        val status = NativeBridge.nativeSortWatchStatus()
+            ?.let { runCatching { MiniJson.arr(MiniJson.parse(String(it, Charsets.UTF_8))) }.getOrNull() }
+            .orEmpty().map { MiniJson.obj(it) }.filter { MiniJson.long(it["id"]) in ours }
+        partial = status.count { it["partial"] == true }
+        if (status.any { it["ready"] != true }) {
+            handler.postDelayed(statusCheck, STATUS_CHECK_MS)
+        }
+        val running = watches.size
+        val failed = failures.size
+        if (running == 0) return
+        Core.main {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(running, failed))
         }
     }
 
@@ -179,6 +209,7 @@ class SorterService : Service() {
         val text = buildString {
             append(resources.getQuantityString(R.plurals.sorter_service_watching, running, running))
             if (failed > 0) append(" · ").append(getString(R.string.sorter_service_failed, failed))
+            if (partial > 0) append(" · ").append(getString(R.string.sorter_service_partial, partial))
         }
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_copy)
@@ -197,6 +228,9 @@ class SorterService : Service() {
 
         /** Catch-up period (deferred while the phone sleeps; that is fine). */
         const val CATCH_UP_MS = 6L * 60 * 60 * 1000
+
+        /** When to look at the watchers' folder counts after a (re)start. */
+        private const val STATUS_CHECK_MS = 20_000L
 
         /**
          * Start (or re-sync) the service when a rule should watch, stop it when

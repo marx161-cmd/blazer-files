@@ -63,6 +63,12 @@ object PropertyFacts {
 
     private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "dng", "avif")
 
+    /**
+     * True when an `st_mode` names a regular file (`S_ISREG`): the EXIF read
+     * refuses everything else (FIFO, device, socket, folder, symlink).
+     */
+    fun isRegularFileMode(mode: Int): Boolean = (mode and 0xF000) == 0x8000
+
     /** True for a file name ExifInterface can read the basics of. */
     fun isExifImage(name: String): Boolean =
         name.substringAfterLast('.', "").lowercase(Locale.ROOT) in IMAGE_EXTENSIONS

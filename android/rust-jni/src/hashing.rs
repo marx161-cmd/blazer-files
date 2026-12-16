@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fs_backend::{CancelToken, OpCtx};
-use fs_types::{FsError, FsErrorKind, Location};
+use fs_types::{FileKind, FsError, FsErrorKind, Location};
 use jni::objects::{JByteArray, JObject};
 use jni::sys::{jbyteArray, jint, jlong};
 use jni::JNIEnv;
@@ -91,10 +91,11 @@ pub fn start(ctx: Arc<Ctx>, loc: Location, algos: u32) -> Result<u64, FsError> {
 fn hash(ctx: &Ctx, loc: &Location, algos: u32, s: &HashSession) -> Result<String, FsError> {
     let (backend, path) = ctx.registry.resolve(loc)?;
     let cx = OpCtx::new(&s.cancel);
-    let st = backend.stat(path, true, &cx)?;
-    if st.kind.is_dir() {
-        return Err(FsError::at(FsErrorKind::IsDir, Some(path.clone())));
-    }
+    // No-follow stat first: only a regular file is read.  A symlink is
+    // refused rather than followed (it could point at a FIFO, which blocks
+    // the reader forever, or a device node, which never ends).
+    let st = backend.stat(path, false, &cx)?;
+    refuse_non_regular(st.kind, path)?;
     s.total.store(st.size, Ordering::Relaxed);
     let want_b3 = algos & ALGO_BLAKE3 != 0;
     let want_sha = algos & ALGO_SHA256 != 0;
@@ -134,6 +135,19 @@ fn hash(ctx: &Ctx, loc: &Location, algos: u32, s: &HashSession) -> Result<String
         lines.push(format!("SHA-256 {}", hex(&sha.finalize())));
     }
     Ok(lines.join("\n"))
+}
+
+/// Only a regular file is hashed: a folder is `IsDir`, everything else
+/// (symlink, FIFO, socket, device, unknown) is `NotSupported`.
+pub fn refuse_non_regular(kind: FileKind, path: &fs_types::BPath) -> Result<(), FsError> {
+    match kind {
+        FileKind::File => Ok(()),
+        FileKind::Dir => Err(FsError::at(FsErrorKind::IsDir, Some(path.clone()))),
+        _ => Err(FsError::with_message(
+            FsErrorKind::NotSupported,
+            "not a regular file: checksums are read from regular files only",
+        )),
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

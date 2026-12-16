@@ -138,3 +138,49 @@ fn an_unknown_id_is_not_a_session() {
     assert!(hashing::poll(9_999_999).is_none());
     assert!(!hashing::cancel(9_999_999));
 }
+
+#[test]
+fn only_regular_files_are_read_never_through_a_symlink() {
+    let root = test_root("hashing_nonregular");
+    let fifo = root.join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+    let real = root.join("real.txt");
+    fs::write(&real, b"x").unwrap();
+    let link_to_file = root.join("link_file");
+    std::os::unix::fs::symlink(&real, &link_to_file).unwrap();
+    let raw = blazer_ctx_new(1);
+    let ctx = context_of(raw).unwrap();
+    let not_supported = fs_types::FsErrorKind::NotSupported.code();
+    // A FIFO would block the reader forever: refused before it is opened.
+    if made {
+        let id = hashing::start(ctx.clone(), decode_location(&loc(&fifo)).unwrap(), ALGO_SHA256).unwrap();
+        let s = wait(id);
+        assert_eq!(s.state, STATE_FAILED);
+        assert_eq!(s.code, not_supported);
+        hashing::free(id);
+        // ... also behind a symlink.
+        let link_to_fifo = root.join("link_fifo");
+        std::os::unix::fs::symlink(&fifo, &link_to_fifo).unwrap();
+        let id = hashing::start(ctx.clone(), decode_location(&loc(&link_to_fifo)).unwrap(), ALGO_SHA256).unwrap();
+        let s = wait(id);
+        assert_eq!(s.state, STATE_FAILED);
+        assert_eq!(s.code, not_supported);
+        hashing::free(id);
+    }
+    // A symlink is never followed, even to a regular file.
+    let id = hashing::start(ctx.clone(), decode_location(&loc(&link_to_file)).unwrap(), ALGO_SHA256).unwrap();
+    let s = wait(id);
+    assert_eq!(s.state, STATE_FAILED);
+    assert_eq!(s.code, not_supported);
+    hashing::free(id);
+    // Character devices too (`/dev/zero` never ends).
+    let id = hashing::start(ctx.clone(), decode_location(&loc(std::path::Path::new("/dev/zero"))).unwrap(), ALGO_SHA256)
+        .unwrap();
+    let s = wait(id);
+    assert_eq!(s.state, STATE_FAILED);
+    assert_eq!(s.code, not_supported);
+    hashing::free(id);
+    drop(ctx);
+    blazer_ctx_free(raw);
+    let _ = fs::remove_dir_all(&root);
+}

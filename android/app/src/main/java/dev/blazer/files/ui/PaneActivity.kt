@@ -91,6 +91,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private var resumed = false
     private val main = Handler(Looper.getMainLooper())
 
+    /** Open Properties cards' checksum runs: stopped on dismiss and in [onDestroy]. */
+    private val checksumRuns = HashSet<ChecksumRun>()
+
     private var destinationMode = false
     private var destinationMove = false
     private var destinationSource: PaneFragment? = null
@@ -274,6 +277,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     }
 
     override fun onDestroy() {
+        // A card's checksum reader and its 200 ms poll must not outlive the
+        // screen (a destroyed activity does not always dismiss its dialogs).
+        for (run in checksumRuns.toList()) run.stop()
+        checksumRuns.clear()
         if (redirected) {
             // Nothing was built (and the pane's open questions are not ours).
             super.onDestroy()
@@ -1988,7 +1995,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .setPositiveButton(R.string.action_ok, null)
             .create()
         val checksum = ChecksumRun(dialog)
-        dialog.setOnDismissListener { checksum.stop() }
+        checksumRuns.add(checksum)
+        dialog.setOnDismissListener {
+            checksum.stop()
+            checksumRuns.remove(checksum)
+        }
         dialog.show()
 
         fun rows(record: PropertiesRecord): List<Pair<String, String>> {
@@ -2067,7 +2078,12 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         toast(getString(R.string.props_copied, label))
     }
 
-    /** EXIF basics of a local image (ExifInterface; read off the main thread). */
+    /**
+     * EXIF basics of a local image (ExifInterface; read off the main thread).
+     * Only a regular file is read: it is opened with O_NOFOLLOW | O_NONBLOCK
+     * (a symlink fails, a FIFO cannot block the open) and checked with fstat
+     * on that very descriptor before anything reads from it.
+     */
     private fun addExif(box: LinearLayout, target: SelectionEntry, dialog: AlertDialog) {
         val path = target.pathBytes.display
         // A name that is not UTF-8 has no java.io path.
@@ -2081,15 +2097,22 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             getString(R.string.exif_gps_none),
         )
         Core.io {
+            var fd: java.io.FileDescriptor? = null
             val facts = runCatching {
-                val exif = android.media.ExifInterface(path)
+                val o = android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NOFOLLOW or
+                    android.system.OsConstants.O_NONBLOCK or android.system.OsConstants.O_CLOEXEC
+                val opened = android.system.Os.open(path, o, 0)
+                fd = opened
+                if (!PropertyFacts.isRegularFileMode(android.system.Os.fstat(opened).st_mode)) return@runCatching null
+                val exif = android.media.ExifInterface(opened)
                 var w = exif.getAttributeInt(android.media.ExifInterface.TAG_IMAGE_WIDTH, 0)
                 var h = exif.getAttributeInt(android.media.ExifInterface.TAG_IMAGE_LENGTH, 0)
                 if (w <= 0 || h <= 0) {
-                    val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    android.graphics.BitmapFactory.decodeFile(path, o)
-                    w = o.outWidth
-                    h = o.outHeight
+                    android.system.Os.lseek(opened, 0, android.system.OsConstants.SEEK_SET)
+                    val bo = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFileDescriptor(opened, null, bo)
+                    w = bo.outWidth
+                    h = bo.outHeight
                 }
                 PropertyFacts.exifFacts(
                     exif.getAttribute(android.media.ExifInterface.TAG_DATETIME_ORIGINAL)
@@ -2104,6 +2127,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     labels,
                 )
             }.getOrNull()
+            fd?.let { runCatching { android.system.Os.close(it) } }
             Core.main {
                 if (facts == null || isFinishing || !dialog.isShowing) return@main
                 box.addView(sectionTitle(getString(R.string.exif_title)))

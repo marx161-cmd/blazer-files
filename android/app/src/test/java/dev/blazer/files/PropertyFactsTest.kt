@@ -86,4 +86,14 @@ class PropertyFactsTest {
         assertFalse(PropertyFacts.isExifImage("clip.mp4"))
         assertFalse(PropertyFacts.isExifImage("jpg"))
     }
+
+    @Test fun only_a_regular_file_mode_is_read_for_exif() {
+        assertTrue(PropertyFacts.isRegularFileMode(0x81A4)) // -rw-r--r--
+        assertFalse(PropertyFacts.isRegularFileMode(0x11B6)) // FIFO
+        assertFalse(PropertyFacts.isRegularFileMode(0x21B6)) // char device (/dev/zero)
+        assertFalse(PropertyFacts.isRegularFileMode(0x61B0)) // block device
+        assertFalse(PropertyFacts.isRegularFileMode(0xA1FF)) // symlink
+        assertFalse(PropertyFacts.isRegularFileMode(0x41ED)) // folder
+        assertFalse(PropertyFacts.isRegularFileMode(0xC1ED)) // socket
+    }
 }

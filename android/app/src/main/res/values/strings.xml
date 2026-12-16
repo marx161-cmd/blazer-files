@@ -323,6 +323,12 @@
     <string name="favourite_place_gone">Its place was removed: long-press → Remove</string>
     <string name="favourite_not_here">This folder cannot be opened here</string>
     <string name="show_in_other_pane">Show in other pane</string>
+    <!-- Round 3: selection -->
+    <string name="range_no_anchor">Tick a row first, then long-press another row\'s icon</string>
+    <string name="range_other_folder">A range stays in one folder: tick a row of this folder first</string>
+    <string name="selection_review_title">Ticked: %1$d</string>
+    <string name="selection_review_clear">Clear all</string>
+    <string name="selection_review_remove">Untick</string>
     <!-- Round 3: recent locations -->
     <string name="recent_title">Recent</string>
     <string name="recent_empty">No recent folders yet</string>

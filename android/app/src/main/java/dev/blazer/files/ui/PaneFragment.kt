@@ -41,7 +41,9 @@ import dev.blazer.files.logic.NativeHandle
 import dev.blazer.files.logic.PaneState
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.PathRules
+import dev.blazer.files.logic.PathKey
 import dev.blazer.files.logic.PickSelectRules
+import dev.blazer.files.logic.RangeSelect
 import dev.blazer.files.logic.RowSelection
 import dev.blazer.files.logic.SavedLocation
 import dev.blazer.files.logic.SavedLocations
@@ -244,6 +246,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     val selection = Selection()
 
+    /** The row ticked last: the anchor of a range tick ([RangeSelect]). */
+    private var tickAnchor: PathKey? = null
+
     private var sources: List<RootItem> = emptyList()
     private var rows: List<Row> = emptyList()
     private lateinit var currentDir: PathBytes
@@ -346,6 +351,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         NetSession.addListener(this)
 
         pathBar.setOnClickListener { toggleSegments() }
+        // The "N ✓" count: review (and trim) what is ticked.
+        selectionCount.setOnClickListener { showSelectionReview() }
         pathBar.setOnLongClickListener { promptPath(); true }
         view.setOnTouchListener { _, _ -> host.onPaneTouched(paneIndex); false }
 
@@ -1420,6 +1427,112 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     override fun isExpanded(path: PathBytes): Boolean = expanded.contains(path)
 
+    /**
+     * A long press on a row's icon: with something ticked it ticks the range
+     * from the last ticked row to this one (same folder, visible rows only);
+     * otherwise it is the row's long press (its menu).
+     */
+    override fun onIconLongClick(row: Row, anchor: View): Boolean {
+        if (selection.isEmpty || row.isRootRow) return onLongClick(row, anchor)
+        tickRangeTo(row)
+        return true
+    }
+
+    private fun tickRangeTo(row: Row) {
+        val ph = pickHandler
+        // A picker that asked for one document has no range (PickSelectRules).
+        if (!PickSelectRules.bulkAllowed(ph != null, ph?.allowsBulk() == true)) {
+            toast("Pick one file")
+            return
+        }
+        val target = rows.indexOf(row)
+        val anchor = tickAnchor?.takeIf { selection.contains(it.parent, it.name) }
+            ?: selection.all.lastOrNull()?.key
+        val allowed = bulkRowAllowed()
+        val result = RangeSelect.between(rows, anchor, target) { i ->
+            val r = rows[i]
+            !r.isRootRow && !r.isSearchRow && allowed(r)
+        }
+        when (result) {
+            is RangeSelect.Result.Tick -> {
+                for (i in result.indices) {
+                    val r = rows[i]
+                    selection.add(SelectionEntry(r.parentPath, r.rawName, r.isDir(), r.model, r.entryIndex, kindOfSelection(r)))
+                }
+                tickAnchor = PathKey(row.parentPath, row.rawName)
+                renderSelectionCount()
+                adapter.setChecked(selection)
+                pickHandler?.onSelectionChanged()
+            }
+            RangeSelect.Result.OtherFolder -> toast(getString(R.string.range_other_folder))
+            RangeSelect.Result.NoAnchor -> toast(getString(R.string.range_no_anchor))
+        }
+    }
+
+    /**
+     * The selection review (tap on the count): every ticked item with its
+     * folder, each one removable, and "Clear all".
+     */
+    private fun showSelectionReview() {
+        if (selection.isEmpty || !ready()) return
+        val ctx = requireContext()
+        val items = ArrayList(selection.all)
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        lateinit var dialog: AlertDialog
+        val adapterView = object : android.widget.BaseAdapter() {
+            override fun getCount(): Int = items.size
+            override fun getItem(position: Int): Any = items[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                val entry = items[position]
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(20), dp(6), dp(8), dp(6))
+                }
+                val texts = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+                texts.addView(TextView(ctx).apply {
+                    text = entry.name + if (entry.isDir) "/" else ""
+                    textSize = 14f
+                    setTextColor((activity as? BlazerActivity)?.themeColor(R.attr.blazerText) ?: 0xFFFFFFFF.toInt())
+                })
+                texts.addView(TextView(ctx).apply {
+                    text = if (entry.kind == Core.KIND_ROOT) "root:${entry.parent.display}" else Core.displayPath(entry.parent.display)
+                    textSize = 11f
+                    setTextColor((activity as? BlazerActivity)?.themeColor(R.attr.blazerTextSecondary) ?: 0xFFD6F0F5.toInt())
+                })
+                row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(android.widget.ImageView(ctx).apply {
+                    setImageResource(R.drawable.ic_close)
+                    setColorFilter(IconTable.TEAL)
+                    contentDescription = getString(R.string.selection_review_remove)
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    setOnClickListener {
+                        val gone = items.removeAt(position)
+                        if (selection.contains(gone)) selection.toggle(gone)
+                        renderSelectionCount()
+                        adapter.setChecked(selection)
+                        pickHandler?.onSelectionChanged()
+                        if (items.isEmpty()) dialog.dismiss() else {
+                            notifyDataSetChanged()
+                            dialog.setTitle(getString(R.string.selection_review_title, items.size))
+                        }
+                    }
+                }, LinearLayout.LayoutParams(dp(44), dp(44)))
+                return row
+            }
+        }
+        val listView = android.widget.ListView(ctx).apply { adapter = adapterView }
+        dialog = AlertDialog.Builder(ctx)
+            .setTitle(getString(R.string.selection_review_title, items.size))
+            .setView(listView)
+            .setPositiveButton(R.string.action_ok, null)
+            .setNeutralButton(R.string.selection_review_clear) { _, _ -> clearSelection() }
+            .create()
+        dialog.show()
+    }
+
     private fun toggleSelection(row: Row) {
         if (!row.isDir() && pickHandler?.enabled(row) == false) {
             toast("This type cannot be picked here")
@@ -1435,6 +1548,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 kindOfSelection(row),
             )
         )
+        if (selection.contains(row.parentPath, row.rawName)) tickAnchor = PathKey(row.parentPath, row.rawName)
         renderSelectionCount()
         adapter.setChecked(selection)
         pickHandler?.onSelectionChanged()

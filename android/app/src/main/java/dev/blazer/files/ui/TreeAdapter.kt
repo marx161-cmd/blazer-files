@@ -38,6 +38,9 @@ class TreeAdapter(
 
         /** A tap on the row's type icon (files: tick; everything else: a row tap). */
         fun onIconClick(row: Row) = onClick(row)
+
+        /** A long press on the row's icon (default: the row's long press). */
+        fun onIconLongClick(row: Row, anchor: View): Boolean = onLongClick(row, anchor)
     }
 
     /** Picker mode dims rows that cannot be picked; null = everything enabled. */
@@ -304,7 +307,7 @@ class TreeAdapter(
             }
             icon.setOnLongClickListener {
                 val row = rows.getOrNull(bindingAdapterPosition) ?: return@setOnLongClickListener false
-                callbacks.onLongClick(row, view)
+                callbacks.onIconLongClick(row, view)
             }
         }
     }

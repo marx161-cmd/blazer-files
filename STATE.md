@@ -29,8 +29,9 @@ OpenCode (git repo created; spec + plan written).
 Owner (02:10): do the data-touching checks, fix the sorter surprise, clean my test traces, then he tests for a
 few days. NEXT = his own use; whatever he notices goes into `MISSING.md`, one line each, next round from that list.
 
-- **Installed build:** `751068e`, vc 3700, md5 `d533c0e6…` (`/data` update, 02:32).
-  Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-751068e-d533c0e6.apk`. Way back: `…-ee002f8-c5c2934c.apk` (round 4).
+- **Installed build:** `4ebd5dd`, vc 3700, md5 `0228090c…` (`/data` update, 05:22).
+  Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-4ebd5dd-0228090c.apk`. Way back: `…-751068e-d533c0e6.apk`
+  (hardening pass without the alarm fix), `…-ee002f8-c5c2934c.apk` (round 4).
 - **New: sorter asks before sorting what is already there** (`ui/SorterUi.kt` `confirmExisting`): saving or
   turning on an on-arrival rule runs a dry run; if files already match: "N files that are already there match:
   move them now?" → Sort now / Save turned off / Cancel. BY DESIGN an on-arrival rule keeps its folder sorted
@@ -45,12 +46,18 @@ few days. NEXT = his own use; whatever he notices goes into `MISSING.md`, one li
   its tile menu; 0 crashes.
 - **Checked directly on /sdcard (Termux):** `renameat2(RENAME_NOREPLACE)` works there (EEXIST onto an existing
   name, ok onto a free one) → the atomic no-replace publish is what the phone's storage uses.
-- **Not run:** the scheduled run actually firing (see the line below), reboot (I did not reboot his phone at
+- **Scheduled run PASS (checked 05:17):** rule `t5` "every 1 h" fired by itself at 03:29 (History: "t5 ·
+  17/12/2026 03:29 · 1 move", `june.jpg` in `sorted/`), fired again 04:29 with nothing to do (no History
+  line, correct), alarm re-armed each time; the undone `midnight.jpg` stayed, as designed; 0 crashes.
+- **Fixed 05:20, found there:** deleting the LAST scheduled rule left its alarm armed until the next firing
+  (one useless wake-up). `SorterService.sync` now cancels it at once. Seen on the phone: alarm cancelled
+  right after the update (`alarm_cancelled` 05:22:04, no rule left).
+- **Not run:** reboot (I did not reboot his phone at
   night), move retry after skipped items (unit-tested + reviewed only), Overwrite keep-aside through the UI.
 - **Seen, not changed:** a move by Cut + Paste asks twice (summary, then the item list with a red MOVE).
 - **Test traces:** the "blazer-test" favourite is removed; `/sdcard/blazer-test` stays (test folder, used by
   the phone checks); Recent still holds my test locations (Settings → Behaviour → Recent → Clear); sorter rule
-  `t5` (jpg, sortsrc → sorted, every 1 h) — see below.
+  `t5` DELETED 05:19, `june.jpg` moved back to `sortsrc`; no sorter rules on the phone now.
 
 ## Round 5 (2026-12-17 01:30) — grid view + settings page INSTALLED, on `main`, pushed
 

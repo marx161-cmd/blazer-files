@@ -76,6 +76,30 @@ object GridRules {
     /** A root tile's id: its own identity string ([dev.blazer.files.ui.RootItem.id]). */
     fun stableId(rootId: String): Long = stableId(ByteArray(0), ("root|$rootId").toByteArray(Charsets.UTF_8))
 
+    /**
+     * The folders that stay open (listed, watched) in grid mode: the shown
+     * folder and its ancestors; none on the root tiles ([shown] null).  Every
+     * folder entered and left again is closed, as Back's
+     * [BackRules.expandedAfterUp] closes it in the list.
+     */
+    fun expandedInGrid(expanded: Set<PathBytes>, shown: PathBytes?): Set<PathBytes> {
+        if (shown == null) return LinkedHashSet()
+        return expanded.filterTo(LinkedHashSet()) { it == shown || shown.startsWith(it) }
+    }
+
+    /**
+     * The folders a Refresh (or a place coming back) lists again: the grid
+     * shows one folder, so only that one (none on the root tiles); the list
+     * also every open folder.
+     */
+    fun relistTargets(grid: Boolean, current: PathBytes?, expanded: Collection<PathBytes>): List<PathBytes> {
+        if (grid) return listOfNotNull(current)
+        val out = LinkedHashSet<PathBytes>()
+        current?.let { out.add(it) }
+        out.addAll(expanded)
+        return out.toList()
+    }
+
     private const val FNV_OFFSET = -0x340d631b7bdddcdbL // 0xcbf29ce484222325
     private const val FNV_PRIME = 0x100000001b3L
 

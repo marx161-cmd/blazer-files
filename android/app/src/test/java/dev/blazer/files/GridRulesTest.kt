@@ -1,6 +1,7 @@
 package dev.blazer.files
 
 import dev.blazer.files.logic.GridRules
+import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.ThumbRules
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -145,5 +146,56 @@ class GridRulesTest {
         val out = GridRules.middleEllipsis("abcdefgh.txt", upTo(0))
         assertTrue(out.contains(GridRules.ELLIPSIS))
         assertTrue(out.length <= 3)
+    }
+
+    private fun p(s: String) = PathBytes.of(s)
+
+    /** What the pane does on a grid navigation: open the target's path, then prune. */
+    private fun navigate(expanded: Set<PathBytes>, to: PathBytes): Set<PathBytes> {
+        val open = LinkedHashSet(expanded)
+        var q: PathBytes? = to
+        while (q != null) {
+            open.add(q)
+            q = q.parent
+        }
+        return GridRules.expandedInGrid(open, to)
+    }
+
+    @Test
+    fun gridKeepsOnlyTheShownFolderAndItsAncestorsOpen() {
+        val open = setOf(p("/s"), p("/s/a"), p("/s/a/b"), p("/s/x"), p("/s/ab"), p("/t"))
+        assertEquals(setOf(p("/s"), p("/s/a"), p("/s/a/b")), GridRules.expandedInGrid(open, p("/s/a/b")))
+        // Segment-aware: `/s/ab` is not an ancestor of `/s/a/b`.
+        assertFalse(p("/s/ab") in GridRules.expandedInGrid(open, p("/s/a/b")))
+        // Up: the folder just left closes.
+        assertEquals(setOf(p("/s"), p("/s/a")), GridRules.expandedInGrid(open, p("/s/a")))
+        // The root tiles: nothing is open.
+        assertTrue(GridRules.expandedInGrid(open, null).isEmpty())
+    }
+
+    @Test
+    fun enteringAndLeavingFortyFoldersLeavesOnlyThePath() {
+        var open: Set<PathBytes> = setOf(p("/home"))
+        val base = p("/home/me")
+        open = navigate(open, base)
+        for (i in 0 until 40) {
+            open = navigate(open, base.child("d$i".toByteArray()))
+            open = navigate(open, base) // Up
+        }
+        assertEquals(setOf(p("/"), p("/home"), base), open)
+        // A sibling replaces the folder it was entered from.
+        open = navigate(open, base.child("a".toByteArray()))
+        open = navigate(open, base.child("b".toByteArray()))
+        assertFalse(base.child("a".toByteArray()) in open)
+        assertTrue(base.child("b".toByteArray()) in open)
+    }
+
+    @Test
+    fun refreshInTheGridListsOnlyTheShownFolder() {
+        val open = listOf(p("/s"), p("/s/a"), p("/s/a/b"))
+        assertEquals(listOf(p("/s/a/b")), GridRules.relistTargets(true, p("/s/a/b"), open))
+        assertTrue(GridRules.relistTargets(true, null, open).isEmpty())
+        // The list: the current folder and every open one, each once.
+        assertEquals(listOf(p("/s/a/b"), p("/s"), p("/s/a")), GridRules.relistTargets(false, p("/s/a/b"), open))
     }
 }

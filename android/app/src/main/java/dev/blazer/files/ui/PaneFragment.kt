@@ -622,10 +622,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         // A place that just became reachable may have a pending folder to list.
         if (NetSession.isConnected(NetSession.place(placeId) ?: return)) {
-            for (path in expanded) {
+            // The grid lists only the folder it shows (GridRules.relistTargets).
+            for (path in GridRules.relistTargets(gridMode, if (gridMode && gridTop) null else currentDir, expanded)) {
                 if (placeFor(path)?.id == placeId) ensureDir(path, force = true)
             }
-            if (placeFor(currentDir)?.id == placeId) ensureDir(currentDir, force = true)
         }
     }
 
@@ -800,6 +800,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         openRoots.add(root.id)
         currentDir = key
         gridTop = false
+        pruneGridOpen()
         selection.clear()
         ensureDir(key, force = true)
         syncWatch(key)
@@ -1205,6 +1206,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // only the target and render the root rows empty.
         listChainTo(clean)
         markRootOpenFor(clean)
+        // Grid: the folders entered and left on the way are closed (Up, a
+        // sibling, a search hit), or every one stayed listed and watched.
+        pruneGridOpen()
         pendingScroll = focus ?: clean
         ensureDir(clean, force = true)
         renderPath()
@@ -1316,12 +1320,30 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         currentDir = key
         gridTop = false
         expanded.add(key)
+        pruneGridOpen()
         ensureDir(key, force = false)
         syncWatch(key)
         rebuildRows()
         renderPath()
         pickHandler?.onFolderChanged(key)
         noteVisit()
+    }
+
+    /**
+     * Grid mode keeps open (listed, watched) only the folder it shows and its
+     * ancestors, nothing on the root tiles ([GridRules.expandedInGrid]): the
+     * rest close like Back's collapse (watch stopped, an archive left behind
+     * closed).  So Refresh, a place coming back and Grid -> List see just the
+     * path to the current folder.  Nothing in the list.
+     */
+    private fun pruneGridOpen() {
+        if (!gridMode) return
+        val shownDir = if (gridTop) null else currentDir
+        val keep = GridRules.expandedInGrid(expanded, shownDir)
+        for (p in expanded.filter { it !in keep }) stopWatch(p)
+        expanded.retainAll(keep)
+        if (shownDir == null) stopWatch(currentDir)
+        for (a in archives.keys.filter { it !in keep }) closeArchive(a)
     }
 
     override fun onIconClick(row: Row) {
@@ -2025,6 +2047,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             if (dir != clean) ensureDir(dir, force = false)
         }
         expanded.add(clean)
+        pruneGridOpen()
         // A root row's own folder: scroll to THAT row.  "Device root" and
         // "Root (uid 0)" (and an Immich place) all sit at `/`, so a path
         // lookup would land on whichever comes first.
@@ -2626,6 +2649,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             stopWatch(currentDir)
             selection.clear()
             if (gridMode) gridTop = true
+            pruneGridOpen()
             rebuildRows()
             renderPath()
             return true
@@ -2665,6 +2689,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 expanded.removeAll { it.startsWith(currentDir) }
                 stopWatch(currentDir)
                 if (gridMode) gridTop = true
+                pruneGridOpen()
                 rebuildRows()
                 renderPath()
                 scrollToPath(currentDir)
@@ -2715,12 +2740,12 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 }
             }
         }
-        // Refresh re-takes the folder counts of what it lists again.
-        folderCounts.forgetChildrenOf(currentDir)
-        for (path in expanded) folderCounts.forgetChildrenOf(path)
-        ensureDir(currentDir, force = true)
-        for (path in expanded) {
-            dirs[path]?.let { ensureDir(it.path, force = true) }
+        // Refresh re-takes the folder counts of what it lists again.  The
+        // grid lists only the folder it shows (GridRules.relistTargets).
+        val targets = GridRules.relistTargets(gridMode, if (gridMode && gridTop) null else currentDir, expanded)
+        for (path in targets) folderCounts.forgetChildrenOf(path)
+        for (path in targets) {
+            if (path == currentDir || dirs.containsKey(path)) ensureDir(path, force = true)
         }
     }
 
@@ -2998,6 +3023,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         gridMode = on
         if (on) {
             gridTop = !isSearching() && GridRules.startsAtTop(openRoots.size)
+            pruneGridOpen()
         } else if (!gridTop && !isSearching()) {
             revealInTree()
         }

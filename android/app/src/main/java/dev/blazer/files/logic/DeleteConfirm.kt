@@ -164,14 +164,10 @@ object DeleteConfirm {
         return sum
     }
 
-    fun humanBytes(bytes: Long): String {
-        val units = arrayOf("B", "KB", "MB", "GB", "TB")
-        var v = bytes.toDouble()
-        var i = 0
-        while (v >= 1024 && i < units.size - 1) {
-            v /= 1024
-            i++
-        }
-        return if (i == 0) "${bytes} ${units[i]}" else String.format("%.1f %s", v, units[i])
-    }
+    /**
+     * The shared size text ([DisplayFormats.size]): binary or decimal as the
+     * Settings page chose, like every row and dialog.
+     */
+    fun humanBytes(bytes: Long, decimal: Boolean = dev.blazer.files.Format.decimalSizes): String =
+        DisplayFormats.size(bytes, decimal)
 }

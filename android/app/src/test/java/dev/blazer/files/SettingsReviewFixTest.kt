@@ -136,4 +136,23 @@ class SettingsReviewFixTest {
             Format.dateStyle = before
         }
     }
+
+    // ------------------------------------------------------------------
+    // 3. one size formatter
+
+    @Test fun delete_confirm_sizes_follow_the_decimal_setting() {
+        assertEquals("1.5 MB", dev.blazer.files.logic.DeleteConfirm.humanBytes(1536L * 1024, decimal = false))
+        assertEquals("1.6 MB", dev.blazer.files.logic.DeleteConfirm.humanBytes(1536L * 1024, decimal = true))
+        assertEquals("1.0 kB", dev.blazer.files.logic.DeleteConfirm.humanBytes(1000, decimal = true))
+        val before = Format.decimalSizes
+        try {
+            Format.decimalSizes = true
+            assertEquals(Format.size(2_500_000), dev.blazer.files.logic.DeleteConfirm.humanBytes(2_500_000))
+            assertEquals("2.5 MB", dev.blazer.files.logic.DeleteConfirm.humanBytes(2_500_000))
+            Format.decimalSizes = false
+            assertEquals(Format.size(2_500_000), dev.blazer.files.logic.DeleteConfirm.humanBytes(2_500_000))
+        } finally {
+            Format.decimalSizes = before
+        }
+    }
 }

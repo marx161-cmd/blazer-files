@@ -17,6 +17,9 @@
     <string name="pane_mode_single">Single pane</string>
     <string name="pane_mode_dual">Dual pane</string>
 
+    <string name="set_tile_size">Grid tile size</string>
+    <string name="set_tile_size_desc">Size of the tiles in grid view (when the grid view is on).</string>
+
     <string name="set_date_system">Phone default</string>
     <string name="set_date_dmy">dd/MM/yyyy HH:mm</string>
     <string name="set_date_iso">ISO yyyy-MM-dd HH:mm</string>

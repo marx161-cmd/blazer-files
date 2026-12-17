@@ -128,6 +128,20 @@ class Prefs private constructor(context: Context) {
         set(value) = sp.edit().putString("strip_order", value).apply()
 
     /**
+     * Grid tile size for the Settings page's View section: 0 small, 1 medium
+     * (default), 2 large.  The GRID branch defines the property itself
+     * (`gridTileSize`, at the end of the class) on this same key and range;
+     * at the merge keep one of the two (this accessor only lets the row
+     * compile without that branch).
+     */
+    var tileSizeSetting: Int
+        get() = PrefRead.int(sp, keyGridTileSize, 1, 0, 2)
+        set(value) = sp.edit().putInt(keyGridTileSize, value.coerceIn(0, 2)).apply()
+
+    /** The one place this block names the grid branch's key (`grid_tile_size`). */
+    private val keyGridTileSize = "grid_tile_size"
+
+    /**
      * Bumped by the Settings page after every change: an open browser compares
      * it on resume and applies what changed (no restart).  Not stored.
      */

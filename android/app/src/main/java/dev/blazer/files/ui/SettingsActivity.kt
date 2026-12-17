@@ -175,6 +175,9 @@ class SettingsActivity : BlazerActivity() {
         choiceRow(getString(R.string.settings_text_size), getString(R.string.set_text_size_desc), scales, prefs.textSize) {
             prefs.textSize = it
         }
+        choiceRow(getString(R.string.set_tile_size), getString(R.string.set_tile_size_desc), scales, prefs.tileSizeSetting) {
+            prefs.tileSizeSetting = it
+        }
         val themeLabels = SettingsOptions.themeLabels(this, blurActive)
         val themeIndex = SettingsOptions.themeStyles.indexOf(dev.blazer.files.logic.GlassPalette.styleOf(prefs.theme))
             .coerceAtLeast(0)

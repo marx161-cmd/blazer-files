@@ -90,9 +90,23 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
       through `Thumbnails` (same caches), play badge on videos; middle-ellipsis names; 3 tile sizes
       in ⋮ -> Display; `ui/GridAdapter.kt`, `logic/GridRules.kt`)
   - [ ] Grid: video duration badge (needs MediaMetadataRetriever per tile = not cheap; play badge now). S
-  - [ ] Grid: folder item counts / size / date are not shown on tiles (name only). S
+  - [x] Grid: folder tiles show "N items" (2nd line, folder counts on; FolderCounts, same laziness).
+        Size / date stay off the tiles (brief: count only). (2026-12-17 fix round r5a)
   - [ ] Grid: ticks are not restored after process death (same as the list). S
-  - [ ] Grid: a name with spaces may still end-ellipsize (line breaks at spaces eat the 12 % slack). S
+  - [x] Grid: a name with spaces kept its start but lost the extension -> label now fitted as a
+        2-line StaticLayout of the label width before the middle ellipsis. (2026-12-17 r5a)
+  - [x] Grid review r5a (2026-12-17, branch `round5-grid`, NOT on the phone yet): folders left in
+        the grid are closed + unwatched (only the shown folder and its ancestors stay open, Refresh
+        lists only the shown one); every navigation announces the folder to the picker
+        (`folderChanged()`); root tiles = NO current folder ("Places" in the path bar; Paste / New /
+        destination / Extract-to-other / All / pattern / invert / Find / sort-remember / Recent /
+        "Use this folder" + Save refused with "Open a folder first"); List -> Grid drops ticks in
+        other folders with a count toast; root-tile tints/text size follow Display changes;
+        rotation on the root tiles stays there; strip Grid/List label from the pane itself.
+    - [ ] Phone checks (lead): SFTP grid: enter/leave many folders, Refresh = one listing; picker
+          "pick a folder" in grid: search hit -> folder, summary + "Use this folder" follow; Back to
+          root tiles -> Paste / New / ⋮ actions say "Open a folder first", path bar "Places";
+          rotate picker on root tiles; long spaced names keep ".jpg"; folder tiles "N items".
 - [x] Row extras: folder counts. (2026-12-16 round 4: "12 items" on folder rows, ⋮ -> Display
       toggle, default on; phone storage + root daemon only, off the main thread, visible rows only;
       review fix: count-only native call `rust-jni/src/counts.rs`, cap 10,000+, cancel token,

@@ -1,6 +1,7 @@
 package dev.blazer.files.ui
 
 import android.graphics.Bitmap
+import android.graphics.text.LineBreaker
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -343,7 +344,7 @@ class GridAdapter(
         /** True when [text] wraps into at most two lines [width] px wide, as the label breaks them. */
         private fun fitsLines(text: String, paint: TextPaint, width: Int, includePad: Boolean): Boolean =
             StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
-                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+                .setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE)
                 .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
                 .setIncludePad(includePad)
                 .build()

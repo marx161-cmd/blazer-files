@@ -805,7 +805,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         ensureDir(key, force = true)
         syncWatch(key)
         rebuildRows()
-        renderPath()
+        folderChanged()
         noteVisit()
     }
 
@@ -1211,7 +1211,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         pruneGridOpen()
         pendingScroll = focus ?: clean
         ensureDir(clean, force = true)
-        renderPath()
+        folderChanged()
         host.onPaneTouched(paneIndex)
     }
 
@@ -1250,12 +1250,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 // The current folder leaves the closed tree with it, or the
                 // next Back would walk up inside it and open it again.
                 val moved = BackRules.currentAfterRootCollapse(currentDir, key, currentRootFor(currentDir))
-                if (moved != currentDir) {
-                    currentDir = moved
-                    pickHandler?.onFolderChanged(moved)
-                }
+                if (moved != currentDir) currentDir = moved
                 rebuildRows()
-                renderPath()
+                folderChanged()
             } else {
                 openRoot(root)
             }
@@ -1274,8 +1271,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 syncWatch(key)
             }
             rebuildRows()
-            renderPath()
-            pickHandler?.onFolderChanged(key)
+            folderChanged()
             noteVisit()
         } else if (isContainer(row)) {
             toggleArchive(row)
@@ -1324,8 +1320,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         ensureDir(key, force = false)
         syncWatch(key)
         rebuildRows()
-        renderPath()
-        pickHandler?.onFolderChanged(key)
+        folderChanged()
         noteVisit()
     }
 
@@ -1501,7 +1496,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             ensureDir(path, force = true)
         }
         rebuildRows()
-        renderPath()
+        folderChanged()
     }
 
     /** Forgets an open archive: its listings here and its index in the core. */
@@ -2058,12 +2053,11 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         ensureDir(clean, force = true)
         syncWatch(clean)
         rebuildRows()
-        renderPath()
+        folderChanged()
         if (atRootRow && reveal == null) {
             val idx = rows.indexOfFirst { it.root === root }
             if (idx >= 0) (list.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(idx, 0)
         }
-        pickHandler?.onFolderChanged(clean)
         host.onPaneTouched(paneIndex)
         noteVisit()
         return true
@@ -2071,6 +2065,17 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     // ------------------------------------------------------------------
     // path bar
+
+    /**
+     * Every navigation that changes the current folder ends here, list and
+     * grid alike (tile / row tap, Up, Back, path-bar segment, typed path,
+     * favourites, Recent, Show in other pane, root rows, archives): the path
+     * bar and the picker's summary and "Use this folder" follow it.
+     */
+    private fun folderChanged() {
+        renderPath()
+        pickHandler?.onFolderChanged(currentDir)
+    }
 
     private fun renderPath() {
         val kind = currentKind()
@@ -2651,7 +2656,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             if (gridMode) gridTop = true
             pruneGridOpen()
             rebuildRows()
-            renderPath()
+            folderChanged()
             return true
         }
         // On a network place "Up" keeps going above the start folder; the
@@ -2691,7 +2696,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 if (gridMode) gridTop = true
                 pruneGridOpen()
                 rebuildRows()
-                renderPath()
+                folderChanged()
                 scrollToPath(currentDir)
             }
             BackRules.Step.UP -> collapseUp()
@@ -2719,7 +2724,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         currentDir = parent
         ensureDir(parent, force = false)
         rebuildRows()
-        renderPath()
+        folderChanged()
         // Keep the folder just left in view: it is where the eye is.
         val idx = Row.indexOfPath(rows, leaving, dirOnly = false)
         if (idx >= 0) list.scrollToPosition(idx) else scrollToPath(parent)

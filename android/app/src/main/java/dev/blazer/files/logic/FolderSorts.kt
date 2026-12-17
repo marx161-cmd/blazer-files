@@ -64,6 +64,10 @@ object FolderSorts {
 
     fun clear(list: List<Entry>, folder: SavedLocation): List<Entry> = list.filter { it.folder != folder }
 
+    /** Every folder of network place [placeId] forgotten (the place was removed). */
+    fun dropPlace(list: List<Entry>, placeId: Int): List<Entry> =
+        list.filter { !(it.folder.isNet && it.folder.placeId == placeId) }
+
     /** The order a folder is listed in: its own, else the pane default. */
     fun effective(list: List<Entry>, folder: SavedLocation?, default: Order): Order =
         folder?.let { find(list, it) } ?: default

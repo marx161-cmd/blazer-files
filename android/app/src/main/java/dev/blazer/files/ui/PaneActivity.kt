@@ -2268,7 +2268,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val proto = protos[protoSpinner.selectedItemPosition]
-                val id = existing?.id ?: NetPlaces.nextId(NetSession.places)
+                val id = existing?.id ?: PlaceStore.nextId(this@PaneActivity)
                 val parsed = NetPlaces.parseNewPlace(
                     label.text.toString(),
                     address.text.toString(),
@@ -2357,9 +2357,29 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         PlaceStore.remove(this, place.id)
         NetSession.forget(place.id)
         NetSession.load(this)
+        forgetPlaceSettings(place.id)
         paneA.reloadSources()
         paneB.reloadSources()
         toast(getString(R.string.net_place_removed, place.label))
+    }
+
+    /**
+     * What else a removed place leaves keyed by its id: its root-row line
+     * (order + hidden), its per-folder sorts and its Recent entries.  Ids are
+     * never reused ([PlaceStore.nextId]), so this is tidiness, not the guard;
+     * favourites of the place stay on purpose (shown dimmed, as before).
+     */
+    private fun forgetPlaceSettings(id: Int) {
+        val order = prefs.rootRowOrder
+        val newOrder = dev.blazer.files.logic.SettingsRules.forgetPlace(order, id)
+        if (newOrder != order) prefs.rootRowOrder = newOrder
+        val sorts = dev.blazer.files.logic.FolderSorts.decode(prefs.folderSorts)
+        val keptSorts = dev.blazer.files.logic.FolderSorts.dropPlace(sorts, id)
+        if (keptSorts.size != sorts.size) prefs.folderSorts = dev.blazer.files.logic.FolderSorts.encode(keptSorts)
+        val live = NetSession.places.map { it.id }.toSet()
+        val recent = SavedLocations.decodeList(prefs.recentLocations)
+        val keptRecent = SavedLocations.dropRemovedPlaces(recent, live)
+        if (keptRecent.size != recent.size) prefs.recentLocations = SavedLocations.encodeList(keptRecent)
     }
 
     override fun onNetChanged(placeId: Int) {

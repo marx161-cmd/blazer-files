@@ -39,10 +39,25 @@ object SettingsRules {
         val key = when {
             isFavourites -> "fav"
             hostTree >= 0 -> hostKey?.let { "host:$it" }
-            kind == SavedLocation.KIND_NET -> placeId?.let { "net:$it" }
+            kind == SavedLocation.KIND_NET -> placeId?.let { placeKey(it) }
             else -> "$kind:$path"
         } ?: return null
         return key.takeIf { RowOrder.validKey(it) }
+    }
+
+    /** The root-row key of network place [placeId] (`net:<id>`). */
+    fun placeKey(placeId: Int): String = "net:$placeId"
+
+    /**
+     * The stored root-row order without network place [placeId]'s line: a
+     * removed place leaves nothing behind in the order/hidden store.  Text
+     * without that line comes back unchanged.
+     */
+    fun forgetPlace(orderText: String, placeId: Int): String {
+        val entries = RowOrder.decode(orderText)
+        val key = placeKey(placeId)
+        if (entries.none { it.key == key }) return orderText
+        return RowOrder.encode(entries.filter { it.key != key })
     }
 
     // ------------------------------------------------------------------

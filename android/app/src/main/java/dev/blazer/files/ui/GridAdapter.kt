@@ -105,15 +105,11 @@ class GridAdapter(
     }
 
     override fun setChecked(checkedRows: Selection) {
-        val before = checked
+        // The fragment mutates ONE Selection object and hands the same one in
+        // again, so "before" and "after" cannot be compared here: redraw the
+        // tick of every bound row (a payload bind, only for views on screen).
         checked = checkedRows
-        for (i in rows.indices) {
-            val row = rows[i]
-            if (row.isRootRow) continue
-            val was = before.contains(row.parentPath, row.rawName)
-            val now = checkedRows.contains(row.parentPath, row.rawName)
-            if (was != now) notifyItemChanged(i, TreeAdapter.PAYLOAD_SELECTION)
-        }
+        if (rows.isNotEmpty()) notifyItemRangeChanged(0, rows.size, TreeAdapter.PAYLOAD_SELECTION)
     }
 
     fun row(position: Int): Row? = rows.getOrNull(position)

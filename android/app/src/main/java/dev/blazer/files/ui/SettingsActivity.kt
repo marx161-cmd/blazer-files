@@ -54,6 +54,9 @@ class SettingsActivity : BlazerActivity() {
 
     private var destroyed = false
 
+    /** Dialogs this page opened: dismissed with it, so none leaks its window. */
+    private val dialogs = ArrayList<android.app.Dialog>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val root = LinearLayout(this).apply {
@@ -93,7 +96,23 @@ class SettingsActivity : BlazerActivity() {
 
     override fun onDestroy() {
         destroyed = true
+        for (d in dialogs.toList()) if (d.isShowing) d.dismiss()
+        dialogs.clear()
         super.onDestroy()
+    }
+
+    /**
+     * Rotation does not recreate the page (manifest configChanges, as
+     * PaneActivity): an open dialog stays, the rows re-lay for the new width.
+     */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        render()
+    }
+
+    private fun track(dialog: android.app.Dialog) {
+        dialogs.add(dialog)
+        dialog.setOnDismissListener { dialogs.remove(dialog) }
     }
 
     /** Provider roots and the sorter's rules: both read off the main thread. */
@@ -293,6 +312,7 @@ class SettingsActivity : BlazerActivity() {
             dialog.setOnShowListener {
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(themeColor(R.attr.blazerDanger))
             }
+            track(dialog)
             dialog.show()
         }
     }
@@ -534,14 +554,16 @@ class SettingsActivity : BlazerActivity() {
     }
 
     private fun choose(title: String, options: Array<String>, current: Int, picked: (Int) -> Unit) {
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(title)
             .setSingleChoiceItems(options, current) { dialog, which ->
                 dialog.dismiss()
                 if (which != current) picked(which)
             }
             .setNegativeButton(R.string.action_cancel, null)
-            .show()
+            .create()
+        track(dialog)
+        dialog.show()
     }
 
     private fun selectableBackground(): android.graphics.drawable.Drawable? {

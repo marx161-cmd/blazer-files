@@ -423,7 +423,6 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             findViewById<View>(R.id.strip_select_all).setOnLongClickListener { showSelectionActions(); true }
         }
         findViewById<View>(R.id.strip_switch).setOnClickListener { onPaneSwiped() }
-        applyStripSettings()
         updatePasteVisibility()
     }
 
@@ -434,8 +433,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private var settingsSeen = -1L
     private var settingsLook: List<Int> = emptyList()
 
-    /** Strip items the owner hid on the Settings page (their own conditions stay below this). */
-    private val stripUserHidden = HashSet<Int>()
+    /** The strip's children in the layout's default order, read once before any reordering. */
+    private var stripDefault: List<View>? = null
 
     private val settingsLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
@@ -470,30 +469,22 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             (prefs.paneMode == 0 && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
         panes.setDual(dual)
         panes.showPane(activePane, false)
-        applyStripSettings()
         updatePasteVisibility()
     }
 
-    /** The owner's strip order and hidden items ([StripItems]); never in a picker. */
+    /**
+     * The owner's strip order and hidden items, dividers at the default
+     * layout's group boundaries, Paste only with a clipboard ([StripItems],
+     * [dev.blazer.files.logic.StripPlan]); never in a picker.
+     */
     private fun applyStripSettings() {
         if (isPicker()) return
         val grid = findViewById<LinearLayout>(R.id.strip_grid) ?: return
-        // Read fresh each time: an item added to the strip later is never dropped.
-        val groups = StripItems.groups(grid)
-        val wasHidden = HashSet(stripUserHidden)
-        stripUserHidden.clear()
-        val hidden = StripItems.apply(grid, groups, prefs.stripOrder)
-        for (g in groups) {
-            val id = g.item.id
-            if (id in hidden) {
-                stripUserHidden.add(id)
-                g.item.visibility = View.GONE
-                for (d in g.dividers) d.visibility = View.GONE
-            } else if (id in wasHidden) {
-                // Shown again: its own condition (Paste) is re-applied by the caller.
-                g.item.visibility = View.VISIBLE
-                for (d in g.dividers) d.visibility = View.VISIBLE
-            }
+        // The default layout is read once: an item added to the strip later is
+        // never dropped, and a divider never travels with a reordered item.
+        val layout = stripDefault ?: StripItems.children(grid).also { stripDefault = it }
+        StripItems.apply(grid, layout, prefs.stripOrder) { key ->
+            key != dev.blazer.files.logic.StripPlan.PASTE || !FileClipboard.isEmpty()
         }
     }
 
@@ -1506,8 +1497,14 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     /** Paste is offered only when there is something to paste, and never in a picker. */
     private fun updatePasteVisibility() {
-        findViewById<View>(R.id.strip_paste).visibility =
-            if (!isPicker() && !FileClipboard.isEmpty() && R.id.strip_paste !in stripUserHidden) View.VISIBLE else View.GONE
+        if (isPicker()) {
+            findViewById<View>(R.id.strip_paste).visibility = View.GONE
+            return
+        }
+        // Paste showing or not moves the group dividers and the "never empty"
+        // fallback, so the whole strip plan runs (cheap: children re-added
+        // only when the order changes).
+        applyStripSettings()
     }
 
     // ------------------------------------------------------------------

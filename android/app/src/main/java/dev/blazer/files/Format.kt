@@ -17,6 +17,10 @@ object Format {
     @Volatile
     var dateStyle: DisplayFormats.DateStyle = DisplayFormats.DateStyle.SYSTEM
 
+    /** The words of a RELATIVE date: `strings.xml` plurals once [dev.blazer.files.ui.Prefs] exists. */
+    @Volatile
+    var relativeWords: DisplayFormats.RelativeWords = DisplayFormats.English
+
     fun size(bytes: Long): String = DisplayFormats.size(bytes, decimalSizes)
 
     // One formatter per thread: constructing a DateFormat per row bind was
@@ -39,7 +43,7 @@ object Format {
         if (ns == null) return ""
         return DisplayFormats.date(ns / 1_000_000, dateStyle, System.currentTimeMillis(), { ms ->
             formatter.get()!!.format(Date(ms))
-        })
+        }, words = relativeWords)
     }
 
     /**

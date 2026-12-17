@@ -4,44 +4,23 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import dev.blazer.files.logic.RowOrder
+import dev.blazer.files.logic.StripPlan
 
 /**
  * The action strip's items, read from the inflated strip itself
  * (`res/layout/action_strip.xml`, container `strip_grid`): every child with an
  * id is an item, keyed by its id name (`strip_up`, `strip_paste`, …); a child
- * without an id (a divider) belongs to the item before it.  A button added to
- * the layout later appears in Settings and in the strip without any list
- * here (Settings, round 5).
+ * without an id is a divider, which marks a group boundary of the default
+ * layout ([StripPlan]).  A button added to the layout later appears in
+ * Settings and in the strip without any list here (Settings, round 5).
  */
 object StripItems {
-
-    class Group(val item: View, val dividers: List<View>)
 
     /** One item as the Settings page lists it. */
     class Item(val key: String, val label: String)
 
-    fun groups(grid: ViewGroup): List<Group> {
-        val out = ArrayList<Group>()
-        var item: View? = null
-        var dividers = ArrayList<View>()
-        val leading = ArrayList<View>()
-        for (i in 0 until grid.childCount) {
-            val child = grid.getChildAt(i)
-            if (child.id == View.NO_ID) {
-                if (item == null) leading.add(child) else dividers.add(child)
-                continue
-            }
-            item?.let { out.add(Group(it, dividers)) }
-            item = child
-            dividers = ArrayList()
-        }
-        item?.let { out.add(Group(it, dividers)) }
-        if (leading.isNotEmpty() && out.isNotEmpty()) {
-            // A divider before the first item stays first: give it to that item.
-            out[0] = Group(out[0].item, leading + out[0].dividers)
-        }
-        return out
-    }
+    /** The grid's children in their current order (read once, before any reordering, for the default layout). */
+    fun children(grid: ViewGroup): List<View> = (0 until grid.childCount).map { grid.getChildAt(it) }
 
     fun keyOf(view: View): String? =
         runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull()?.takeIf { RowOrder.validKey(it) }
@@ -58,40 +37,59 @@ object StripItems {
         return key
     }
 
-    fun items(grid: ViewGroup): List<Item> = groups(grid).mapNotNull { g ->
-        val key = keyOf(g.item) ?: return@mapNotNull null
-        Item(key, labelOf(g.item, key))
+    fun items(grid: ViewGroup): List<Item> {
+        val seen = HashSet<String>()
+        return children(grid).mapNotNull { v ->
+            if (v.id == View.NO_ID) return@mapNotNull null
+            val key = keyOf(v)?.takeIf { seen.add(it) } ?: return@mapNotNull null
+            Item(key, labelOf(v, key))
+        }
     }
 
     /**
-     * Puts [groups] into [grid] in the stored order and returns the ids of
-     * the items the owner hid (never all of them: [RowOrder.visible]).  The
-     * caller sets the visibility; items without a key keep their place at
-     * the end.
+     * Puts [layout] (the grid's children in the layout's DEFAULT order) into
+     * [grid] as [StripPlan] places them and sets every item's and divider's
+     * visibility; [available] is an item's own condition (Paste).  An item
+     * without a key keeps its own visibility, after the rest.  The children
+     * are only re-added when the order changes.
      */
-    fun apply(grid: ViewGroup, groups: List<Group>, stored: String): Set<Int> {
-        val keyed = LinkedHashMap<String, Group>()
-        val unkeyed = ArrayList<Group>()
-        for (g in groups) {
-            val k = keyOf(g.item)
-            if (k == null || keyed.containsKey(k)) unkeyed.add(g) else keyed[k] = g
+    fun apply(grid: ViewGroup, layout: List<View>, stored: String, available: (String) -> Boolean): StripPlan.Plan {
+        val tokens = ArrayList<String?>(layout.size)
+        val byKey = HashMap<String, View>()
+        val dividers = ArrayList<View>()
+        val loose = ArrayList<View>()
+        for (v in layout) {
+            if (v.id == View.NO_ID) {
+                tokens.add(null)
+                dividers.add(v)
+                continue
+            }
+            val key = keyOf(v)
+            if (key == null || byKey.containsKey(key)) {
+                loose.add(v)
+                continue
+            }
+            byKey[key] = v
+            tokens.add(key)
         }
-        val entries = RowOrder.decode(stored)
-        val present = keyed.keys.toList()
-        val ordered = RowOrder.arranged(entries, present)
-        val visible = RowOrder.visible(entries, present).toHashSet()
-        grid.removeAllViews()
-        val hidden = HashSet<Int>()
-        for (e in ordered) {
-            val g = keyed[e.key] ?: continue
-            grid.addView(g.item)
-            for (d in g.dividers) grid.addView(d)
-            if (e.key !in visible) hidden.add(g.item.id)
+        val plan = StripPlan.plan(tokens, stored, available)
+        val order = ArrayList<View>(layout.size)
+        for (slot in plan.slots) {
+            val view = when (slot) {
+                is StripPlan.Slot.Item -> byKey[slot.key]?.also {
+                    it.visibility = if (slot.visible) View.VISIBLE else View.GONE
+                }
+                is StripPlan.Slot.Divider -> dividers.getOrNull(slot.index)?.also {
+                    it.visibility = if (slot.visible) View.VISIBLE else View.GONE
+                }
+            } ?: continue
+            order.add(view)
         }
-        for (g in unkeyed) {
-            grid.addView(g.item)
-            for (d in g.dividers) grid.addView(d)
+        order.addAll(loose)
+        if (order != children(grid)) {
+            grid.removeAllViews()
+            for (v in order) grid.addView(v)
         }
-        return hidden
+        return plan
     }
 }

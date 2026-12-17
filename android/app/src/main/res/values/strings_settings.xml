@@ -21,6 +21,20 @@
     <string name="set_date_dmy">dd/MM/yyyy HH:mm</string>
     <string name="set_date_iso">ISO yyyy-MM-dd HH:mm</string>
     <string name="set_date_relative">Relative (“3 h ago”) for 7 days, then date</string>
+    <!-- Relative dates (list rows only; Properties and questions show exact times). -->
+    <string name="rel_just_now">just now</string>
+    <plurals name="rel_minutes">
+        <item quantity="one">%1$d min ago</item>
+        <item quantity="other">%1$d min ago</item>
+    </plurals>
+    <plurals name="rel_hours">
+        <item quantity="one">%1$d h ago</item>
+        <item quantity="other">%1$d h ago</item>
+    </plurals>
+    <plurals name="rel_days">
+        <item quantity="one">%1$d d ago</item>
+        <item quantity="other">%1$d d ago</item>
+    </plurals>
 
     <string name="set_hidden_as_left">As last left</string>
     <string name="set_hidden_always_off">Always hidden</string>

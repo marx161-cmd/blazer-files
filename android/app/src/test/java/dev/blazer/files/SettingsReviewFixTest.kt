@@ -8,8 +8,14 @@ import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.RowOrder
 import dev.blazer.files.logic.SavedLocation
 import dev.blazer.files.logic.SettingsRules
+import dev.blazer.files.logic.StripPlan
+import dev.blazer.files.ui.PrefRead
+import dev.blazer.files.ui.RootItem
+import dev.blazer.files.ui.RootRowSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.TimeZone
@@ -154,5 +160,215 @@ class SettingsReviewFixTest {
         } finally {
             Format.decimalSizes = before
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 4b / 4c. strip: dividers at group boundaries, Paste, never empty
+
+    private val strip: List<String?> = listOf(
+        "strip_up", "strip_sort", "strip_refresh", "strip_new", null,
+        "strip_copy", "strip_move", "strip_paste", "strip_rename", "strip_delete", null,
+        "strip_properties", "strip_share", "strip_search", "strip_hidden", "strip_select_all", "strip_switch",
+    )
+    private val noClip: (String) -> Boolean = { it != StripPlan.PASTE }
+
+    private fun shown(stored: String, available: (String) -> Boolean = noClip) =
+        StripPlan.plan(strip, stored, available).shown()
+
+    private fun assertDividersSane(list: List<String>) {
+        assertTrue(list.toString(), list.isEmpty() || (list.first() != "|" && list.last() != "|"))
+        for (i in 1 until list.size) assertFalse(list.toString(), list[i] == "|" && list[i - 1] == "|")
+    }
+
+    @Test fun strip_default_has_both_dividers_and_paste_follows_the_clipboard() {
+        val plain = shown("")
+        assertEquals(
+            listOf("strip_up", "strip_sort", "strip_refresh", "strip_new", "|",
+                "strip_copy", "strip_move", "strip_rename", "strip_delete", "|",
+                "strip_properties", "strip_share", "strip_search", "strip_hidden", "strip_select_all", "strip_switch"),
+            plain,
+        )
+        assertTrue("strip_paste" in shown("", { true }))
+        // Hidden by the owner: no clipboard brings it back.
+        assertFalse("strip_paste" in shown("-strip_paste", { true }))
+        assertTrue("strip_paste" in StripPlan.plan(strip, "-strip_paste", { true }).userHidden)
+    }
+
+    @Test fun hiding_a_whole_group_leaves_one_divider_and_none_at_an_end() {
+        val midGone = shown("-strip_copy\n-strip_move\n-strip_rename\n-strip_delete")
+        assertEquals(1, midGone.count { it == "|" })
+        assertEquals("|", midGone[4])
+        val topGone = shown("-strip_up\n-strip_sort\n-strip_refresh\n-strip_new")
+        assertEquals("strip_copy", topGone.first())
+        assertEquals(1, topGone.count { it == "|" })
+        // Hiding the last item of a group keeps the divider between the groups.
+        val newGone = shown("-strip_new")
+        assertEquals(listOf("strip_refresh", "|", "strip_copy"), newGone.subList(2, 5))
+        assertDividersSane(midGone)
+        assertDividersSane(topGone)
+    }
+
+    @Test fun a_reordered_item_drops_the_dividers_it_crosses_instead_of_carrying_one() {
+        // Delete moved to the top: no divider follows it, the group-0|1 cut is
+        // gone (Delete sits above both), the 1|2 cut stays.
+        val stored = "+strip_delete\n+strip_up\n+strip_sort\n+strip_refresh\n+strip_new\n" +
+            "+strip_copy\n+strip_move\n+strip_paste\n+strip_rename"
+        val list = shown(stored)
+        assertEquals("strip_delete", list[0])
+        assertEquals("strip_up", list[1])
+        assertEquals(1, list.count { it == "|" })
+        assertEquals("strip_properties", list[list.indexOf("|") + 1])
+        assertDividersSane(list)
+    }
+
+    @Test fun dividers_stay_sane_for_any_order_and_hidden_set() {
+        val keys = strip.filterNotNull()
+        val rnd = java.util.Random(5)
+        repeat(400) {
+            val order = keys.shuffled(rnd)
+            val stored = order.joinToString("\n") { (if (rnd.nextInt(3) == 0) "-" else "+") + it }
+            val list = shown(stored, { k -> k != StripPlan.PASTE || rnd.nextBoolean() })
+            assertDividersSane(list)
+            assertTrue(list.any { it != "|" })
+            assertTrue(list.count { it == "|" } <= 2)
+        }
+    }
+
+    @Test fun strip_never_looks_empty() {
+        // Everything hidden but Paste, and nothing to paste: Up stays.
+        val allButPaste = strip.filterNotNull().filter { it != "strip_paste" }.joinToString("\n") { "-$it" }
+        assertEquals(listOf("strip_up"), shown(allButPaste))
+        // With something to paste, Paste alone is enough.
+        assertEquals(listOf("strip_paste"), shown(allButPaste, { true }))
+        // Every item hidden: RowOrder shows them all.
+        val all = strip.filterNotNull().joinToString("\n") { "-$it" }
+        assertEquals(14, shown(all).count { it != "|" }) // 15 items, Paste has nothing to paste
+        // A layout without Up falls back to its first item.
+        assertEquals(listOf("b"), StripPlan.plan(listOf("b", null, "a"), "-a", { false }).shown())
+    }
+
+    // ------------------------------------------------------------------
+    // 4a. path bar at the bottom: browser only
+
+    @Test fun path_bar_bottom_never_in_the_picker() {
+        assertTrue(SettingsRules.pathBarAtBottom(true, browserPane = true))
+        assertFalse(SettingsRules.pathBarAtBottom(true, browserPane = false))
+        assertFalse(SettingsRules.pathBarAtBottom(false, browserPane = true))
+    }
+
+    // ------------------------------------------------------------------
+    // 4d / 6. root rows: arrange, the picker's path, the decode cache
+
+    private val fav = RootItem("Favourites", "//favourites", -1, null, RootItem.KIND_FAVOURITES)
+    private val internal = RootItem("Internal storage", "/storage/emulated/0")
+    private val device = RootItem("Device root", "/")
+    private val deviceAgain = RootItem("Device root (2)", "/")
+    private val provider = RootItem("Provider", "/x", hostTree = 3) // no hostKey: no stable key
+    private val nas = RootItem("nas", "/", kind = 3, placeId = 100)
+    private val roots = listOf(fav, internal, device, deviceAgain, provider, nas)
+
+    @Test fun arrange_orders_hides_and_keeps_rows_without_a_key() {
+        val stored = "+net:100\n-0:/storage/emulated/0"
+        val out = RootRowSettings.arrange(stored, roots) { false }
+        // Stored first, then the other keyed rows, then a duplicate key and a
+        // row without a key, always shown, at the end.
+        assertEquals(listOf(nas, fav, device, deviceAgain, provider), out)
+        assertEquals(listOf("fav", "0:/storage/emulated/0", "0:/", "net:100"), RootRowSettings.catalog.map { it.key })
+        // A hidden row that is open in the pane stays, at its own slot.
+        val open = RootRowSettings.arrange(stored, roots) { it === internal }
+        assertEquals(listOf(nas, internal, fav, device, deviceAgain, provider), open)
+        // Every keyed row hidden: they all show.
+        val allHidden = "-fav\n-0:/storage/emulated/0\n-0:/\n-net:100"
+        assertEquals(6, RootRowSettings.arrange(allHidden, roots) { false }.size)
+    }
+
+    @Test fun the_picker_keeps_every_row_in_default_order() {
+        val stored = "+net:100\n-0:/storage/emulated/0\n-fav"
+        assertEquals(roots, RootRowSettings.shownRoots(false, stored, roots) { false })
+        assertFalse(internal in RootRowSettings.shownRoots(true, stored, roots) { false })
+    }
+
+    @Test fun root_order_is_decoded_once_per_text() {
+        val text = "+fav\n-0:/"
+        val a = RootRowSettings.decoded(text)
+        assertSame(a, RootRowSettings.decoded(text))
+        assertSame(a, RootRowSettings.decoded(String(text.toCharArray())))
+        val b = RootRowSettings.decoded("+0:/")
+        assertNotSame(a, b)
+        assertEquals(listOf("0:/"), b.map { it.key })
+    }
+
+    // ------------------------------------------------------------------
+    // 6. RowOrder.move over entries not present right now
+
+    @Test fun move_skips_absent_entries_and_keeps_their_slots() {
+        val stored = RowOrder.decode("+a\n+gone1\n+gone2\n+b\n-c")
+        val present = listOf("a", "b", "c")
+        assertEquals(listOf("b", "gone1", "gone2", "a", "c"), RowOrder.move(stored, present, "b", up = true).map { it.key })
+        assertEquals(listOf("b", "gone1", "gone2", "a", "c"), RowOrder.move(stored, present, "a", up = false).map { it.key })
+        // First / last / absent: unchanged.
+        val keys = stored.map { it.key }
+        assertEquals(keys, RowOrder.move(stored, present, "a", up = true).map { it.key })
+        assertEquals(keys, RowOrder.move(stored, present, "c", up = false).map { it.key })
+        assertEquals(keys, RowOrder.move(stored, present, "gone1", up = true).map { it.key })
+        // A hidden entry keeps its state when moved.
+        val moved = RowOrder.move(stored, present, "c", up = true)
+        assertEquals(RowOrder.Entry("c", false), moved[3])
+        // A present key not stored yet moves from its appended slot.
+        assertEquals(listOf("a", "gone1", "gone2", "d", "b", "c"),
+            RowOrder.move(stored, present + "d", "d", up = true).let { RowOrder.move(it, present + "d", "d", up = true) }.map { it.key })
+    }
+
+    // ------------------------------------------------------------------
+    // 4e. relative words come from the app's strings
+
+    @Test fun relative_dates_use_the_given_words() {
+        val words = object : DisplayFormats.RelativeWords {
+            override fun justNow() = "jetzt"
+            override fun minutes(n: Int) = "vor $n Min."
+            override fun hours(n: Int) = "vor $n Std."
+            override fun days(n: Int) = "vor $n T."
+        }
+        assertEquals("jetzt", DisplayFormats.relative(t - 1_000, t, words))
+        assertEquals("vor 5 Min.", DisplayFormats.relative(t - 5 * DisplayFormats.MINUTE_MS, t, words))
+        assertEquals("vor 1 Std.", DisplayFormats.relative(t - DisplayFormats.HOUR_MS, t, words))
+        assertEquals("vor 3 T.", DisplayFormats.date(t - 3 * DisplayFormats.DAY_MS, DateStyle.RELATIVE, t, { "x" }, utc, words))
+        assertEquals("12 min ago", DisplayFormats.relative(t - 12 * DisplayFormats.MINUTE_MS, t))
+    }
+
+    // ------------------------------------------------------------------
+    // 4g / 6. prefs: wrong type and out of range never throw
+
+    private class FakePrefs(val map: MutableMap<String, Any?>) : android.content.SharedPreferences {
+        override fun getAll(): MutableMap<String, *> = map
+        override fun getString(key: String?, defValue: String?): String? = (map[key] as String?) ?: defValue
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+        override fun getInt(key: String?, defValue: Int): Int = (map[key] as Int?) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (map[key] as Long?) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (map[key] as Float?) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = (map[key] as Boolean?) ?: defValue
+        override fun contains(key: String?): Boolean = map.containsKey(key)
+        override fun edit(): android.content.SharedPreferences.Editor = throw UnsupportedOperationException()
+        override fun registerOnSharedPreferenceChangeListener(l: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(l: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) {}
+    }
+
+    @Test fun prefs_read_defensively_and_clamp() {
+        val sp = FakePrefs(mutableMapOf(
+            "date_style" to 9, "hidden_at_start" to -4, "text_int" to "3",
+            "decimal_sizes" to 1, "recent_on" to "yes", "root_row_order" to 42,
+            "strip_order" to "+strip_up", "long" to "x".repeat(20),
+        ))
+        assertEquals(3, PrefRead.int(sp, "date_style", 0, 0, 3))
+        assertEquals(0, PrefRead.int(sp, "hidden_at_start", 0, 0, 2))
+        assertEquals(1, PrefRead.int(sp, "text_int", 1, 0, 2))
+        assertEquals(2, PrefRead.int(sp, "missing", 2, 0, 2))
+        assertEquals(false, PrefRead.bool(sp, "decimal_sizes", false))
+        assertEquals(true, PrefRead.bool(sp, "recent_on", true))
+        assertEquals("", PrefRead.string(sp, "root_row_order", "", 100))
+        assertEquals("+strip_up", PrefRead.string(sp, "strip_order", "", 100))
+        assertEquals("", PrefRead.string(sp, "long", "", 10))
+        // The real store throws on a wrong type; the fake does the same.
+        assertTrue(runCatching { sp.getInt("text_int", 0) }.exceptionOrNull() is ClassCastException)
     }
 }

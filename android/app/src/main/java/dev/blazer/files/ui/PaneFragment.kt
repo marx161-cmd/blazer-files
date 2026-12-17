@@ -820,10 +820,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             val header = favouritesHeader(favourites.size)
             // The browser shows the owner's root-row order (Settings); the
             // picker keeps every row it offers, in the default order.
-            val shownRoots = if (isBrowserPane) {
-                RootRowSettings.arrange(prefs.rootRowOrder, listOf(header) + sources) { rootOpen(it) }
-            } else {
-                listOf(header) + sources
+            val shownRoots = RootRowSettings.shownRoots(isBrowserPane, prefs.rootRowOrder, listOf(header) + sources) {
+                rootOpen(it)
             }
             for (root in shownRoots) {
                 out.add(Row.ofRoot(root))
@@ -2875,10 +2873,19 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     fun applySettings() {
         if (!ready() || !::pathBar.isInitialized) return
         val first = settingsSeen < 0
-        if (prefs.settingsStamp == settingsSeen && !first) return
+        if (prefs.settingsStamp == settingsSeen && !first) {
+            // "3 min ago" went stale while the pane was away: rebind the rows.
+            if (dev.blazer.files.Format.dateStyle == dev.blazer.files.logic.DisplayFormats.DateStyle.RELATIVE &&
+                ::adapter.isInitialized
+            ) {
+                adapter.notifyDataSetChanged()
+            }
+            return
+        }
         settingsSeen = prefs.settingsStamp
         val column = pathBar.parent as? ViewGroup ?: return
-        val atBottom = prefs.pathBarBottom
+        // The path bar setting is the browser's; a picker keeps it on top.
+        val atBottom = dev.blazer.files.logic.SettingsRules.pathBarAtBottom(prefs.pathBarBottom, isBrowserPane)
         val index = column.indexOfChild(pathBar)
         val wanted = if (atBottom) column.childCount - 1 else 0
         if (index != wanted) {

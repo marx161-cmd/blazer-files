@@ -50,7 +50,28 @@ object RootRowSettings {
         val byKey = keyed.toMap()
         val present = keyed.map { it.first }
         val keep = keyed.filter { open(it.second) }.mapTo(HashSet()) { it.first }
-        val order = RowOrder.visible(RowOrder.decode(stored), present, keep)
+        val order = RowOrder.visible(decoded(stored), present, keep)
         return order.mapNotNull { byKey[it] } + unkeyed
+    }
+
+    /**
+     * The rows a pane lists: the browser's in the owner's order ([arrange]);
+     * the PICKER's every row in the default order (its own rules, a row hidden
+     * in the browser is never lost there).
+     */
+    fun shownRoots(browser: Boolean, stored: String, roots: List<RootItem>, open: (RootItem) -> Boolean): List<RootItem> =
+        if (browser) arrange(stored, roots, open) else roots
+
+    // The stored text, split and decoded once per change, not on every rebuild.
+    private var decodedText: String? = null
+    private var decodedEntries: List<RowOrder.Entry> = emptyList()
+
+    /** [RowOrder.decode] of [stored], cached by the raw text. */
+    fun decoded(stored: String): List<RowOrder.Entry> {
+        if (stored != decodedText) {
+            decodedEntries = RowOrder.decode(stored)
+            decodedText = stored
+        }
+        return decodedEntries
     }
 }

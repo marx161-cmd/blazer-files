@@ -20,6 +20,9 @@ object SettingsRules {
         else -> lastShown
     }
 
+    /** The path bar sits at the bottom only in the browser; a picker keeps it on top. */
+    fun pathBarAtBottom(setting: Boolean, browserPane: Boolean): Boolean = setting && browserPane
+
     // ------------------------------------------------------------------
     // root-row identity
 

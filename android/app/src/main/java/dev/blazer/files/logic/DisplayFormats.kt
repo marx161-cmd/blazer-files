@@ -63,11 +63,31 @@ object DisplayFormats {
         nowMs: Long,
         system: (Long) -> String,
         zone: TimeZone = TimeZone.getDefault(),
+        words: RelativeWords = English,
     ): String = when (style) {
         DateStyle.SYSTEM -> system(ms)
         DateStyle.DMY -> pattern(dmy.get()!!, ms, zone)
         DateStyle.ISO -> pattern(iso.get()!!, ms, zone)
-        DateStyle.RELATIVE -> relative(ms, nowMs) ?: system(ms)
+        DateStyle.RELATIVE -> relative(ms, nowMs, words) ?: system(ms)
+    }
+
+    /**
+     * The words of a relative date.  The app's come from `strings.xml`
+     * (plurals `rel_minutes` / `rel_hours` / `rel_days`, `rel_just_now`);
+     * [English] is the same text for the host tests and before a context.
+     */
+    interface RelativeWords {
+        fun justNow(): String
+        fun minutes(n: Int): String
+        fun hours(n: Int): String
+        fun days(n: Int): String
+    }
+
+    object English : RelativeWords {
+        override fun justNow() = "just now"
+        override fun minutes(n: Int) = "$n min ago"
+        override fun hours(n: Int) = "$n h ago"
+        override fun days(n: Int) = "$n d ago"
     }
 
     /**
@@ -123,14 +143,14 @@ object DisplayFormats {
      * [RELATIVE_DAYS] days back; null for older or future times (a clock
      * skew of up to a minute still counts as "just now").
      */
-    fun relative(ms: Long, nowMs: Long): String? {
+    fun relative(ms: Long, nowMs: Long, words: RelativeWords = English): String? {
         val age = nowMs - ms
         if (age < -MINUTE_MS) return null
         return when {
-            age < MINUTE_MS -> "just now"
-            age < HOUR_MS -> "${age / MINUTE_MS} min ago"
-            age < DAY_MS -> "${age / HOUR_MS} h ago"
-            age < RELATIVE_DAYS * DAY_MS -> "${age / DAY_MS} d ago"
+            age < MINUTE_MS -> words.justNow()
+            age < HOUR_MS -> words.minutes((age / MINUTE_MS).toInt())
+            age < DAY_MS -> words.hours((age / HOUR_MS).toInt())
+            age < RELATIVE_DAYS * DAY_MS -> words.days((age / DAY_MS).toInt())
             else -> null
         }
     }

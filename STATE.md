@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-16 23:25 by Claude Code (round 4 COMPLETE and installed, incl. sorter + engine pass). Before: 2026-12-16 22:25 (SMB fix + round 4 browser/retry). Before: 2026-12-16 20:50 (round 3 installed). Before: 2026-12-16 18:45 (rounds 1 + 2 installed). Before: 2026-12-16 17:45 (MISSING.md). Before: 2026-12-04 15:10 by Claude Code (step 6b: photo grid, session
+Last updated: 2026-12-17 01:45 by Claude Code (round 5 COMPLETE and installed: grid view + settings page). Before: 2026-12-16 23:25 (round 4 complete).
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -24,7 +24,45 @@ that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
 
-## Round 4 sorter + engine pass (2026-12-16 23:15) — INSTALLED, on `main`, not pushed
+## Round 5 (2026-12-17 01:30) — grid view + settings page INSTALLED, on `main`, pushed
+
+- **Installed build:** `d1ade44`, vc 3700, md5 `6f3beee1…`, 23,605,237 B (`/data` update, 01:30).
+  Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-d1ade44-6f3beee1.apk`. Way back: `…-ee002f8-c5c2934c.apk` (round 4).
+- **Grid view** (`ui/GridAdapter.kt`, `logic/GridRules.kt`, switch in `ui/PaneFragment.kt` `setGridMode`, layout
+  `res/layout/item_tile.xml`): Grid/List button in the strip after Sort (label = the mode it switches TO); mode is
+  per pane, global, persisted, NEVER per folder (owner decision); one folder as tiles incl. folders; thumbnails for
+  local photos/videos + Immich via the existing `Thumbnails` loader (video = play badge, no duration); three tile
+  sizes (⋮ → Display or Settings); in grid only the shown folder + ancestors stay open/watched; the ROOT TILES have
+  no current folder (path bar "Places", Paste/New/selection actions refused: `currentDirOrNull()`); every navigation
+  ends in one `folderChanged()` (also tells the picker); List→Grid drops ticks of other folders and says how many.
+- **Settings page** (`ui/SettingsActivity.kt`, `SettingsOptions.kt`, `RootRowSettings.kt`, `StripItems.kt`,
+  `logic/RowOrder.kt`, `logic/StripPlan.kt`, `logic/SettingsRules.kt`; ⋮ → Settings, browser only, not exported):
+  View (row height, text size, tile size, theme, holo, folder counts, date format incl. relative, size units,
+  hidden now / at start), Panes (layout, path bar top/bottom), Root rows (show/hide + order, browser only),
+  Action strip (show/hide + order, read from the strip at runtime), Behaviour (tap opens/ticks, default sort,
+  forget per-folder sorts, Recent on/off + clear, clear favourites), Sorter, Network, About (+ Copy debug info).
+  LEFT OUT on purpose: strip on the left (needs a layout rework), delete-confirm switch (every browser delete is
+  permanent), "folders first" (Rust core decides), build commit (not in BuildConfig).
+- **Also changed:** network place ids are never reused (stored counter); removing a place drops its root-row
+  line, folder sorts and Recent entries; `Format.dateExact` in Properties / conflict question / Sorter History
+  (relative dates only in rows and tiles); delete question uses the shared size formatter.
+- **Reviews:** one read-only Opus review per branch, no MUST in either; all SHOULD + nits fixed.
+- **Found on the phone by me, fixed (`d1ade44`):** a tick did not redraw until the next full bind (adapters
+  compared the one shared `Selection` object with itself) — now a payload redraw of bound rows, list and grid.
+- **Tests:** gradle 551 run, 0 fail, 1 skipped; lint + release OK. No Rust changes in round 5.
+- **Phone PASS (hidden display, 01:25–01:40):** Grid button, folder tiles with counts, photo thumbnails, video
+  tile with play badge, long name keeps `.jpg`, tick + range tick (7) with instant redraw, Grid→List reveals the
+  folder with ticks kept, mode kept over an app restart, small tiles (4 columns); Settings opens, hide a root row
+  (Apps) applies on return and un-hide too, relative dates in rows, tile size from the page, Grid listed under
+  Action strip; picker: no Settings entry, own mode, Grid button there; 0 crashes.
+- **Not run on the phone:** grid on SFTP/SMB/Immich/archive/root tiles, picker in grid, dual pane in grid,
+  rotation, 5,000-item folder, strip reorder/hide, path bar at the bottom, tap = tick, hidden at start, decimal
+  sizes, place-id counter, Copy debug info. The LOOK of the tiles over the wallpaper = owner's eyes.
+- `pixel-vscreen` note: after an app reinstall the hidden display's SurfaceFlinger id can change while the
+  session lives → `shot` writes a 98-byte error file; `stop`, wait 3 s, `start`, and if it still fails write the
+  id from `dumpsys SurfaceFlinger --display-id` into `~/.cache/pixel-vscreen/ids`.
+
+## Round 4 sorter + engine pass (2026-12-16 23:15) — on `main`, pushed
 
 - **Installed build:** `ee002f8`, vc 3700, md5 `c5c2934c…`, 23,441,973 B (`/data` update, 23:15).
   Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-ee002f8-c5c2934c.apk`. Way back: `…-5f5cd92-8facd9ed.apk`

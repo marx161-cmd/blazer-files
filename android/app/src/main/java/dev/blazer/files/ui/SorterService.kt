@@ -387,6 +387,9 @@ class SorterService : Service() {
                     .onFailure { Log.w(TAG, "cannot start the sorter service: $it") }
             } else {
                 context.stopService(intent)
+                // no rule left with a schedule: drop the armed alarm now, not at its next firing
+                val app = context.applicationContext
+                Core.background { SorterSchedules.tick(app, run = false) }
             }
         }
     }

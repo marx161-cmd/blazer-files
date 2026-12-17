@@ -252,4 +252,39 @@ class GridRulesTest {
         assertTrue(GridRules.expandedInGrid(setOf(p("/storage"), last), none).isEmpty())
         assertTrue(GridRules.relistTargets(true, none, listOf(last)).isEmpty())
     }
+
+    /**
+     * A label [cols] characters wide that wraps at the last space that fits
+     * (else mid-word), as the tile's simple line breaking does; true when the
+     * text takes at most [lines] lines.
+     */
+    private fun wraps(cols: Int, lines: Int): (String) -> Boolean = { text ->
+        var n = 0
+        var rest = text
+        while (rest.isNotEmpty()) {
+            n++
+            if (rest.length <= cols) break
+            val space = rest.lastIndexOf(' ', cols)
+            rest = rest.substring(if (space <= 0) cols else space + 1)
+        }
+        n <= lines
+    }
+
+    @Test
+    fun aNameWithSpacesKeepsItsExtensionInTwoWrappedLines() {
+        val fits = wraps(cols = 12, lines = 2)
+        for (name in listOf(
+            "Summer holiday in the mountains with friends.jpeg",
+            "a b c d e f g h i j k l m n o p q r s t.pdf",
+            "Scan 2026 12 16 contract signed final version.pdf",
+        )) {
+            val out = GridRules.middleEllipsis(name, fits)
+            assertTrue(out, fits(out))
+            assertTrue(out, out.contains(GridRules.ELLIPSIS))
+            assertTrue(out, out.endsWith(name.substring(name.lastIndexOf('.'))))
+            assertTrue(out, out.startsWith(name.substring(0, 1)))
+        }
+        // A short name with spaces is left alone.
+        assertEquals("my photo.jpg", GridRules.middleEllipsis("my photo.jpg", fits))
+    }
 }

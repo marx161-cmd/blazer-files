@@ -401,6 +401,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         grid.rowEnabled = adapter.rowEnabled
         grid.thumbFile = adapter.thumbFile
         grid.remoteThumb = adapter.remoteThumb
+        // Folder tiles: the list's counts (same cache, same laziness).
+        grid.folderCount = adapter.folderCount
+        grid.folderCountCancel = adapter.folderCountCancel
         gridMode = prefs.isGrid(gridKey())
         applyLayout()
         list.setHasFixedSize(false)
@@ -2460,7 +2463,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     private fun onFolderCounted(path: PathBytes) {
-        if (destroyed || !ready() || gridMode) return
+        if (destroyed || !ready()) return
+        // GridLayoutManager is a LinearLayoutManager: one path for list and grid.
         val lm = list.layoutManager as? LinearLayoutManager ?: return
         val first = lm.findFirstVisibleItemPosition()
         val last = lm.findLastVisibleItemPosition()
@@ -2468,7 +2472,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         for (i in first..minOf(last, rows.size - 1)) {
             val r = rows[i]
             if (!r.isRootRow && !r.isSearchRow && r.isDir() && r.pathBytes == path) {
-                adapter.notifyItemChanged(i, TreeAdapter.PAYLOAD_COUNT)
+                shownAdapter.notifyItemChanged(i, TreeAdapter.PAYLOAD_COUNT)
             }
         }
     }

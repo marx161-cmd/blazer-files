@@ -1,6 +1,9 @@
 package dev.blazer.files.ui
 
 import android.graphics.Bitmap
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
@@ -41,7 +44,10 @@ interface PaneRows {
  * thumbnails for photos and videos through the shared [Thumbnails] loader
  * (same disk + memory cache as the list rows, requests cancelled when a tile
  * is rebound or recycled), type icons for the rest, the name under the tile
- * shortened in the middle so the extension stays visible.
+ * shortened in the middle so the extension stays visible (measured as the
+ * two wrapped lines the label really shows), and under a folder tile its
+ * item count when folder counts are on (the list's [FolderCounts], same
+ * laziness: bound tiles only, a recycled tile cancels its count).
  *
  * Every tap goes to the same [TreeAdapter.Callbacks] as the list: tile tap =
  * row tap, long press = row menu, the corner tick = the row's tick, a long
@@ -65,6 +71,12 @@ class GridAdapter(
 
     /** Tiles of a server that makes thumbnails (an Immich place), or null. */
     var remoteThumb: ((Row) -> TreeAdapter.RemoteThumb?)? = null
+
+    /** A folder tile's item count, or null (off, not countable, not counted yet: then asked for). */
+    var folderCount: ((Row) -> Int?)? = null
+
+    /** A tile that waited for a folder's count no longer shows it. */
+    var folderCountCancel: ((PathBytes) -> Unit)? = null
 
     /** The search header is one full-width row above the hit tiles. */
     var searchMode: Boolean = false
@@ -154,6 +166,8 @@ class GridAdapter(
         val row = rows.getOrNull(position) ?: return
         if (holder is TileVH && payloads.isNotEmpty() && payloads[0] == TreeAdapter.PAYLOAD_SELECTION) {
             bindCheck(holder, row)
+        } else if (holder is TileVH && payloads.isNotEmpty() && payloads[0] == TreeAdapter.PAYLOAD_COUNT) {
+            bindCount(holder, row)
         } else {
             onBindViewHolder(holder, position)
         }
@@ -164,12 +178,16 @@ class GridAdapter(
         val inner = (tile - holder.chrome).coerceAtLeast(1)
         holder.frame.layoutParams = holder.frame.layoutParams.apply { height = inner }
         holder.name.setTextSize(TypedValue.COMPLEX_UNIT_SP, prefs.metaSp + 1f)
+        holder.count.setTextSize(TypedValue.COMPLEX_UNIT_SP, prefs.metaSp)
 
         val name = row.name()
-        // Two lines of the tile, with some slack for where the lines break.
-        val budget = inner * 2 * LABEL_FILL
+        // Shortened in the middle until the label really wraps into two lines
+        // of the tile (a name with spaces breaks early, and the end cut of
+        // the TextView would then take the extension).
+        val labelWidth = (inner - holder.name.paddingLeft - holder.name.paddingRight).coerceAtLeast(1)
         val paint = holder.name.paint
-        holder.name.text = GridRules.middleEllipsis(name) { paint.measureText(it) <= budget }
+        val pad = holder.name.includeFontPadding
+        holder.name.text = GridRules.middleEllipsis(name) { fitsLines(it, paint, labelWidth, pad) }
 
         val dir = row.isDir()
         val iconPad = inner / 5
@@ -205,6 +223,12 @@ class GridAdapter(
         holder.check.visibility = if (root != null) View.GONE else View.VISIBLE
         bindCheck(holder, row)
 
+        // A recycled tile that waited for another folder's count lets it go.
+        val countFor = if (dir && root == null && !row.isSearchRow) row.pathBytes else null
+        holder.countPath?.let { if (it != countFor) folderCountCancel?.invoke(it) }
+        holder.countPath = countFor
+        bindCount(holder, row)
+
         val enabled = (rowEnabled?.invoke(row) ?: true) && root?.dimmed != true
         holder.itemView.alpha = if (enabled) 1f else 0.45f
     }
@@ -234,6 +258,17 @@ class GridAdapter(
         Thumbnails.request(holder.icon, file, size, mtimeMs, mime, px, show)
     }
 
+    /** "12 items" under a folder tile once it is counted; nothing for files or while counting. */
+    private fun bindCount(holder: TileVH, row: Row) {
+        val n = if (holder.countPath != null) folderCount?.invoke(row) else null
+        if (n == null) {
+            holder.count.visibility = View.GONE
+            return
+        }
+        holder.count.text = TreeAdapter.itemsText(n)
+        holder.count.visibility = View.VISIBLE
+    }
+
     private fun bindCheck(holder: TileVH, row: Row) {
         val on = row.root == null && checked.contains(row.parentPath, row.rawName)
         holder.check.alpha = if (on) 1f else 0.6f
@@ -247,7 +282,11 @@ class GridAdapter(
     }
 
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
-        if (holder is TileVH) Thumbnails.cancel(holder.icon)
+        if (holder is TileVH) {
+            Thumbnails.cancel(holder.icon)
+            holder.countPath?.let { folderCountCancel?.invoke(it) }
+            holder.countPath = null
+        }
         super.onViewRecycled(holder)
     }
 
@@ -265,6 +304,10 @@ class GridAdapter(
         val badge: ImageView = view.findViewById(R.id.tile_badge)
         val check: ImageView = view.findViewById(R.id.check)
         val name: TextView = view.findViewById(R.id.name)
+        val count: TextView = view.findViewById(R.id.tile_count)
+
+        /** The folder whose count this tile shows / waits for. */
+        var countPath: PathBytes? = null
 
         /** Padding and margins around the image area (it is the column minus these). */
         val chrome: Int = view.paddingLeft + view.paddingRight +
@@ -294,7 +337,16 @@ class GridAdapter(
         const val TYPE_TILE = 0
         const val TYPE_HEADER = 1
 
-        /** The part of two full lines a label may fill (lines break early). */
-        private const val LABEL_FILL = 0.88f
+        /** The label's lines under a tile. */
+        private const val LABEL_LINES = 2
+
+        /** True when [text] wraps into at most two lines [width] px wide, as the label breaks them. */
+        private fun fitsLines(text: String, paint: TextPaint, width: Int, includePad: Boolean): Boolean =
+            StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
+                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+                .setIncludePad(includePad)
+                .build()
+                .lineCount <= LABEL_LINES
     }
 }

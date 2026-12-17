@@ -61,4 +61,18 @@
         android:shadowRadius="3"
         android:textColor="?attr/blazerText"
         android:textSize="12sp" />
+
+    <!-- Folder tiles: "12 items" when folder counts are on (FolderCounts). -->
+    <TextView
+        android:id="@+id/tile_count"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_horizontal"
+        android:shadowColor="#CC000000"
+        android:shadowDy="1"
+        android:shadowRadius="2"
+        android:singleLine="true"
+        android:textColor="?attr/blazerTextSecondary"
+        android:textSize="10sp"
+        android:visibility="gone" />
 </LinearLayout>

@@ -194,6 +194,10 @@
     <string name="grid_video">Video</string>
     <string name="grid_places">Places</string>
     <string name="grid_no_folder">Open a folder first</string>
+    <plurals name="grid_ticks_dropped">
+        <item quantity="one">%1$d tick in another folder dropped</item>
+        <item quantity="other">%1$d ticks in other folders dropped</item>
+    </plurals>
     <string name="theme_title">Theme</string>
     <string name="theme_glass">Glass (see-through)</string>
     <string name="theme_system">Follow system</string>

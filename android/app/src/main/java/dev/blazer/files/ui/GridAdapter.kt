@@ -119,7 +119,7 @@ class GridAdapter(
         val row = rows.getOrNull(position) ?: return RecyclerView.NO_ID
         val root = row.root
         return when {
-            root != null -> GridRules.stableId(root.id + "|" + (root.favourite?.toString() ?: "") + "|" + root.label)
+            root != null -> GridRules.rootTileId(root.id, root.favourite?.toString(), root.label)
             else -> GridRules.stableId(row.parentPath.bytes, row.rawName)
         }
     }

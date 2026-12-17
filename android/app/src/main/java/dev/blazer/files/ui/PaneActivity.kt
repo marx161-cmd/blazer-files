@@ -424,10 +424,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     /**
      * The Grid/List strip button names the mode it switches the active pane
-     * TO.  Read from the prefs, so it is right before the pane's view exists.
+     * TO.  Read from the pane itself (its mode is known from its onCreate,
+     * before its view exists).
      */
     private fun renderViewButton() {
-        val grid = prefs.isGrid(dev.blazer.files.logic.GridRules.modeKey(isPicker(), activePane))
+        val grid = activeFragment().isGridMode()
         findViewById<android.widget.ImageView>(R.id.strip_view_icon)
             .setImageResource(if (grid) R.drawable.ic_daemon_list else R.drawable.ic_daemon_grid)
         findViewById<android.widget.TextView>(R.id.strip_view_label)

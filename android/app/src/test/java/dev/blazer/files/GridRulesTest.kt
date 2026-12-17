@@ -90,7 +90,47 @@ class GridRulesTest {
         // Non-UTF-8 bytes are fine.
         val raw = byteArrayOf(0x64, 0xff.toByte())
         assertEquals(GridRules.stableId("/".toByteArray(), raw), GridRules.stableId("/".toByteArray(), raw.copyOf()))
-        assertNotEquals(GridRules.stableId("0|-1|-1|/"), GridRules.stableId("2|-1|-1|/"))
+    }
+
+    @Test
+    fun rootTilesGetTheIdTheAdapterUses() {
+        // GridAdapter.getItemId calls rootTileId (id, favourite, label).
+        val internal = GridRules.rootTileId("0|-1|-1|/storage/emulated/0", null, "Internal storage")
+        assertEquals(internal, GridRules.rootTileId("0|-1|-1|/storage/emulated/0", null, "Internal storage"))
+        // Device root and Root (uid 0) share `/`, not their ids.
+        assertNotEquals(
+            GridRules.rootTileId("0|-1|-1|/", null, "Device root"),
+            GridRules.rootTileId("2|-1|-1|/", null, "Root (uid 0)"),
+        )
+        // Favourite tiles share the Favourites root's id: the favourite tells them apart.
+        assertNotEquals(
+            GridRules.rootTileId("fav", "0|/storage/emulated/0/DCIM", "DCIM"),
+            GridRules.rootTileId("fav", "0|/storage/emulated/0/Music", "DCIM"),
+        )
+        assertNotEquals(GridRules.rootTileId("fav", null, "Favourites"), GridRules.rootTileId("fav", "", "Favourites|"))
+    }
+
+    @Test
+    fun listToGridKeepsOnlyTheTicksOfTheShownFolder() {
+        val cur = p("/s/a")
+        val open = setOf(p("/s"), p("/s/a"), p("/s/b"))
+        // List: every open folder's ticks are on screen.
+        assertTrue(GridRules.ticksShownIn(p("/s/b"), grid = false, current = cur, expanded = open))
+        assertTrue(GridRules.ticksShownIn(cur, grid = false, current = cur, expanded = open))
+        assertFalse(GridRules.ticksShownIn(p("/t"), grid = false, current = cur, expanded = open))
+        // Grid: only the shown folder's; the others are dropped.
+        assertTrue(GridRules.ticksShownIn(cur, grid = true, current = cur, expanded = open))
+        assertFalse(GridRules.ticksShownIn(p("/s/b"), grid = true, current = cur, expanded = open))
+        assertFalse(GridRules.ticksShownIn(p("/s"), grid = true, current = cur, expanded = open))
+        // Root tiles: no current folder, no ticks anywhere.
+        for (f in open) assertFalse(GridRules.ticksShownIn(f, grid = true, current = null, expanded = open))
+    }
+
+    @Test
+    fun aRestoredPaneStaysOnTheRootTiles() {
+        assertTrue(GridRules.topAfterEarlyStart(restored = true, restoredTop = true))
+        assertFalse(GridRules.topAfterEarlyStart(restored = true, restoredTop = false))
+        assertFalse(GridRules.topAfterEarlyStart(restored = false, restoredTop = true))
     }
 
     /** A measure that accepts at most [max] characters (code points). */

@@ -187,6 +187,12 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     /** The adapter on screen: the switch point between list and grid. */
     private val shown: PaneRows get() = if (gridMode) grid else adapter
 
+    /** The same, as the RecyclerView adapter (tints, text size, counts redrawn). */
+    private val shownAdapter: RecyclerView.Adapter<*> get() = if (gridMode) grid else adapter
+
+    /** This fragment came back from saved state (a recreate, a picker's rotation). */
+    private var restoredState = false
+
     /**
      * The place whose tree this pane is currently inside.  Set when a network
      * root is opened and cleared by any other root, so navigation **above** the
@@ -343,6 +349,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             pendingStart = null
         }
         gridTop = savedInstanceState?.getBoolean(KEY_GRID_TOP) ?: false
+        restoredState = savedInstanceState != null
+        // Known before the view exists, so the strip's Grid/List label reads
+        // the pane itself (PaneActivity.renderViewButton).
+        gridMode = prefs.isGrid(gridKey())
     }
 
     override fun onCreateView(
@@ -619,7 +629,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     override fun onNetChanged(placeId: Int) {
         if (!isAdded || destroyed) return
         if (rows.any { it.isRootRow && it.root?.placeId == placeId }) {
-            adapter.notifyDataSetChanged()
+            shownAdapter.notifyDataSetChanged()
         }
         // A place that just became reachable may have a pending folder to list.
         if (NetSession.isConnected(NetSession.place(placeId) ?: return)) {
@@ -893,11 +903,10 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (selection.size > 0) {
             val visible = HashMap<PathBytes, Set<BytesKey>>(dirs.size * 2)
             val gridOnly = gridMode && !searchActive
+            // The grid shows only the current folder (nothing on the root tiles).
+            val tickDir = if (gridOnly) currentDirOrNull() else currentDir
             for (node in dirs.values) {
-                // The grid shows only the current folder (nothing on the root tiles).
-                val onScreen = if (gridOnly) !gridTop && node.path == currentDir
-                else expanded.contains(node.path) || node.path == currentDir
-                if (!onScreen) continue
+                if (!GridRules.ticksShownIn(node.path, gridOnly, tickDir, expanded)) continue
                 node.visible?.let { visible[node.path] = it }
             }
             selection.retainVisible(visible)
@@ -1157,7 +1166,6 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     fun startAt(path: PathBytes, kind: Int = -1, place: Place? = null) {
         // Canonicalise the bytes, not the display string (non-UTF-8 names).
         val clean = PathRules.canonicalizeBytes(path.bytes)?.let { PathBytes.of(it) } ?: return
-        gridTop = false
         if (ready()) {
             if (kind >= 0) {
                 // Same bookkeeping as tapping the matching root row: the subtree
@@ -1176,6 +1184,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             return
         }
         pendingStart = clean
+        // A pane restored on the root tiles comes back to them (rotation of a
+        // picker, which asks for its start folder on every create).
+        gridTop = GridRules.topAfterEarlyStart(restoredState, gridTop)
         if (kind >= 0) pendingStartKind = kind
         if (place != null) pendingStartPlace = place
         if (this::currentDir.isInitialized) currentDir = clean
@@ -2465,7 +2476,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     /** The Display dialog switched folder counts on or off. */
     fun folderCountsChanged() {
         folderCounts.clear()
-        if (ready()) adapter.notifyDataSetChanged()
+        if (ready()) shownAdapter.notifyDataSetChanged()
     }
 
     /** Re-sort every listed folder (a per-folder order changed). */
@@ -3039,7 +3050,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     fun resizeRows() {
-        if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+        if (::adapter.isInitialized) shownAdapter.notifyDataSetChanged()
     }
 
     /** Rebuild the roots list (a place was added or removed, or providers changed). */
@@ -3067,10 +3078,14 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     /**
      * The strip's Grid/List button.  List -> Grid shows the current folder as
      * tiles (the root tiles when no root row is open); Grid -> List shows the
-     * tree with the current folder expanded and scrolled to.  Ticks stay.
+     * tree with the current folder expanded and scrolled to.  Ticks in the
+     * folder shown stay; List -> Grid drops the ticks in other folders (they
+     * would act unseen) and says how many ([GridRules.ticksShownIn]); the root
+     * tiles keep none.
      */
     fun setGridMode(on: Boolean) {
         if (!ready() || on == gridMode) return
+        val ticksBefore = selection.size
         prefs.setGrid(gridKey(), on)
         gridMode = on
         if (on) {
@@ -3084,6 +3099,11 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         rebuildRows()
         // The root tiles have no current folder (and leaving them has one again).
         folderChanged()
+        val dropped = ticksBefore - selection.size
+        if (dropped > 0) {
+            toast(resources.getQuantityString(R.plurals.grid_ticks_dropped, dropped, dropped))
+            pickHandler?.onSelectionChanged()
+        }
     }
 
     /**

@@ -77,6 +77,14 @@ object GridRules {
     fun stableId(rootId: String): Long = stableId(ByteArray(0), ("root|$rootId").toByteArray(Charsets.UTF_8))
 
     /**
+     * The id [dev.blazer.files.ui.GridAdapter.getItemId] gives a root tile:
+     * the root's id, the favourite it opens (favourite tiles share the
+     * Favourites root's id) and its label.
+     */
+    fun rootTileId(rootId: String, favourite: String?, label: String): Long =
+        stableId(rootId + "|" + (favourite ?: "") + "|" + label)
+
+    /**
      * The pane's current folder: none while the grid shows the root tiles.
      * The folder shown last is hidden then, so nothing may act on it (Paste,
      * New, the bulk ticks, Find, a folder's own sort, "Use this folder").
@@ -94,6 +102,23 @@ object GridRules {
         if (shown == null) return LinkedHashSet()
         return expanded.filterTo(LinkedHashSet()) { it == shown || shown.startsWith(it) }
     }
+
+    /**
+     * True when the ticks in [folder] are on screen and therefore kept: the
+     * grid ([grid], no search open) shows only [current] (null = the root
+     * tiles: no ticks at all), the list every open folder and the current
+     * one.  So List -> Grid drops the ticks of other folders.
+     */
+    fun ticksShownIn(folder: PathBytes, grid: Boolean, current: PathBytes?, expanded: Set<PathBytes>): Boolean =
+        if (grid) current != null && folder == current
+        else folder == current || folder in expanded
+
+    /**
+     * A pane restored on the root tiles stays there when a start folder is
+     * asked for before its view exists (the picker asks again on every
+     * create); a fresh pane starts in the folder.
+     */
+    fun topAfterEarlyStart(restored: Boolean, restoredTop: Boolean): Boolean = restored && restoredTop
 
     /**
      * The folders a Refresh (or a place coming back) lists again: the grid

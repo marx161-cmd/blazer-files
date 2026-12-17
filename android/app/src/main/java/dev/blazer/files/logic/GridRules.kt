@@ -77,6 +77,14 @@ object GridRules {
     fun stableId(rootId: String): Long = stableId(ByteArray(0), ("root|$rootId").toByteArray(Charsets.UTF_8))
 
     /**
+     * The pane's current folder: none while the grid shows the root tiles.
+     * The folder shown last is hidden then, so nothing may act on it (Paste,
+     * New, the bulk ticks, Find, a folder's own sort, "Use this folder").
+     */
+    fun <T : Any> currentFolder(gridMode: Boolean, gridTop: Boolean, dir: T): T? =
+        if (gridMode && gridTop) null else dir
+
+    /**
      * The folders that stay open (listed, watched) in grid mode: the shown
      * folder and its ancestors; none on the root tiles ([shown] null).  Every
      * folder entered and left again is closed, as Back's

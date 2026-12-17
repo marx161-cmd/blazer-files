@@ -192,6 +192,8 @@
     <string name="settings_grid_size">Grid tile size: %1$s</string>
     <string name="settings_grid_size_title">Grid tile size</string>
     <string name="grid_video">Video</string>
+    <string name="grid_places">Places</string>
+    <string name="grid_no_folder">Open a folder first</string>
     <string name="theme_title">Theme</string>
     <string name="theme_glass">Glass (see-through)</string>
     <string name="theme_system">Follow system</string>

@@ -116,7 +116,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     /** Picker face hook: return true from onFile to consume the click. */
     interface PickHandler {
         fun onFile(row: Row): Boolean
-        fun onFolderChanged(path: PathBytes)
+        /** [path] null: the grid's root tiles, there is no current folder. */
+        fun onFolderChanged(path: PathBytes?)
         fun onSelectionChanged()
         /** True when the row may be picked (used to dim the others). */
         fun enabled(row: Row): Boolean
@@ -623,7 +624,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         // A place that just became reachable may have a pending folder to list.
         if (NetSession.isConnected(NetSession.place(placeId) ?: return)) {
             // The grid lists only the folder it shows (GridRules.relistTargets).
-            for (path in GridRules.relistTargets(gridMode, if (gridMode && gridTop) null else currentDir, expanded)) {
+            for (path in GridRules.relistTargets(gridMode, currentDirOrNull(), expanded)) {
                 if (placeFor(path)?.id == placeId) ensureDir(path, force = true)
             }
         }
@@ -1333,7 +1334,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      */
     private fun pruneGridOpen() {
         if (!gridMode) return
-        val shownDir = if (gridTop) null else currentDir
+        val shownDir = currentDirOrNull()
         val keep = GridRules.expandedInGrid(expanded, shownDir)
         for (p in expanded.filter { it !in keep }) stopWatch(p)
         expanded.retainAll(keep)
@@ -1963,7 +1964,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     /** The current folder as a [SavedLocation], or null where the pane could not come back. */
     fun currentSaved(): SavedLocation? {
-        if (!this::currentDir.isInitialized) return null
+        // The root tiles: no folder to record, favourite or give an order.
+        if (currentDirOrNull() == null) return null
         val kind = currentKind()
         val place = if (kind == Core.KIND_NET) placeFor(currentDir) else null
         if (!SavedLocations.canSave(kind, place?.id, false, hostTreeOf(currentDir) >= 0)) return null
@@ -2074,10 +2076,40 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      */
     private fun folderChanged() {
         renderPath()
-        pickHandler?.onFolderChanged(currentDir)
+        pickHandler?.onFolderChanged(currentDirOrNull())
+    }
+
+    /**
+     * The current folder, or null on the grid's root tiles: the folder shown
+     * last is hidden there, so every action that creates, pastes, ticks or
+     * remembers something in "the current folder" reads this, never
+     * [currentDir] directly ([GridRules.currentFolder]).
+     */
+    fun currentDirOrNull(): PathBytes? =
+        if (!this::currentDir.isInitialized) null else GridRules.currentFolder(gridMode, gridTop, currentDir)
+
+    /** [currentLocation], or null on the grid's root tiles. */
+    fun currentLocationOrNull(): PaneLocation? = currentDirOrNull()?.let { currentLocation() }
+
+    /** True (and told) when there is no current folder to act on (the root tiles). */
+    fun refuseNoFolder(): Boolean {
+        if (currentDirOrNull() != null) return false
+        toast(getString(R.string.grid_no_folder))
+        return true
     }
 
     private fun renderPath() {
+        if (currentDirOrNull() == null) {
+            // The root tiles: no folder, a neutral title.
+            pathText.text = getString(R.string.grid_places)
+            val color = (activity as? BlazerActivity)?.themeColor(R.attr.blazerText) ?: 0xFFFFFFFF.toInt()
+            pathText.setTextColor(color)
+            pathIcon.setImageResource(IconTable.drawableOf("ic_daemon_storage_phone"))
+            pathIcon.setColorFilter(color)
+            if (segmentsMode) renderSegments()
+            renderSelectionCount()
+            return
+        }
         val kind = currentKind()
         val place = if (kind == Core.KIND_NET) placeFor(currentDir) else null
         val mount = if (kind == Core.KIND_ARCHIVE) mountOf(currentDir) else null
@@ -2124,6 +2156,16 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     private fun renderSegments() {
         pathSegments.removeAllViews()
         val parts = ArrayList<PathBytes>()
+        if (currentDirOrNull() == null) {
+            pathSegments.addView(TextView(requireContext()).apply {
+                text = getString(R.string.grid_places)
+                textSize = 12f
+                setTextColor(requireContext().getColor(R.color.white))
+                setPadding(10, 0, 10, 0)
+                gravity = Gravity.CENTER_VERTICAL
+            })
+            return
+        }
         var p: PathBytes? = currentDir
         while (p != null && parts.size < 64) {
             parts.add(p)
@@ -2206,7 +2248,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             }
             Core.main {
                 node.watchStarting = false
-                val wanted = !destroyed && (expanded.contains(node.path) || node.path == currentDir)
+                val wanted = !destroyed && (expanded.contains(node.path) || node.path == currentDirOrNull())
                 if (!wanted || node.watch != null) {
                     Core.io { handle.close() }
                 } else {
@@ -2256,7 +2298,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                     for ((node, handle) in ended) {
                         if (node.watch === handle) node.watch = null
                         Core.io { handle.close() }
-                        if (expanded.contains(node.path) || node.path == currentDir) {
+                        if (expanded.contains(node.path) || node.path == currentDirOrNull()) {
                             syncWatch(node.path)
                         }
                     }
@@ -2470,6 +2512,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     /** Checked items, else the current directory (twig's selectionOrCurrent). */
     fun actionTargets(): List<SelectionEntry> {
         if (!selection.isEmpty) return selection.all
+        if (currentDirOrNull() == null) return emptyList()
         return listOf(
             SelectionEntry(
                 currentDir.parent ?: PathBytes.ROOT,
@@ -2595,6 +2638,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     }
 
     fun selectAllVisible() {
+        if (refuseNoFolder()) return
         bulkProblem()?.let {
             toast(it)
             return
@@ -2611,6 +2655,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * listed (refused like Select all).
      */
     fun selectByPattern(pattern: String): Int {
+        if (refuseNoFolder()) return -1
         bulkProblem()?.let {
             toast(it)
             return -1
@@ -2627,6 +2672,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
 
     /** Invert the ticks among the current folder's rows. */
     fun invertSelection() {
+        if (refuseNoFolder()) return
         bulkProblem()?.let {
             toast(it)
             return
@@ -2747,7 +2793,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         // Refresh re-takes the folder counts of what it lists again.  The
         // grid lists only the folder it shows (GridRules.relistTargets).
-        val targets = GridRules.relistTargets(gridMode, if (gridMode && gridTop) null else currentDir, expanded)
+        val targets = GridRules.relistTargets(gridMode, currentDirOrNull(), expanded)
         for (path in targets) folderCounts.forgetChildrenOf(path)
         for (path in targets) {
             if (path == currentDir || dirs.containsKey(path)) ensureDir(path, force = true)
@@ -2760,6 +2806,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     // search
 
     fun startSearch(query: String) {
+        if (refuseNoFolder()) return
         // Immich: the server searches (smart search); its results are the
         // place's `/Search/<query>` folder.
         if (currentKind() == Core.KIND_NET && placeFor(currentDir)?.isImmich == true) {
@@ -3035,6 +3082,8 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         gridShownSet = false
         applyLayout()
         rebuildRows()
+        // The root tiles have no current folder (and leaving them has one again).
+        folderChanged()
     }
 
     /**

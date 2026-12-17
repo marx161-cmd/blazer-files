@@ -6,6 +6,7 @@ import dev.blazer.files.logic.ThumbRules
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -197,5 +198,18 @@ class GridRulesTest {
         assertTrue(GridRules.relistTargets(true, null, open).isEmpty())
         // The list: the current folder and every open one, each once.
         assertEquals(listOf(p("/s/a/b"), p("/s"), p("/s/a")), GridRules.relistTargets(false, p("/s/a/b"), open))
+    }
+
+    @Test
+    fun theRootTilesHaveNoCurrentFolder() {
+        val last = p("/storage/emulated/0")
+        assertNull(GridRules.currentFolder(gridMode = true, gridTop = true, dir = last))
+        assertEquals(last, GridRules.currentFolder(gridMode = true, gridTop = false, dir = last))
+        // The list always has one (a stale top flag does not count there).
+        assertEquals(last, GridRules.currentFolder(gridMode = false, gridTop = true, dir = last))
+        // So on the root tiles nothing is open or listed again.
+        val none = GridRules.currentFolder(gridMode = true, gridTop = true, dir = last)
+        assertTrue(GridRules.expandedInGrid(setOf(p("/storage"), last), none).isEmpty())
+        assertTrue(GridRules.relistTargets(true, none, listOf(last)).isEmpty())
     }
 }

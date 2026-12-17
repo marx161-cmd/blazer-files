@@ -447,7 +447,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         if (destinationMode) {
             destinationText.text = getString(
                 R.string.transfer_destination,
-                Core.displayPath(activeFragment().currentPath().display),
+                activeFragment().currentDirOrNull()?.let { Core.displayPath(it.display) }
+                    ?: getString(R.string.grid_places),
             )
         }
     }
@@ -493,6 +494,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      * untouched: its job engine may write to a place.
      */
     override fun onNewFolderRequested(source: PaneFragment) {
+        // The grid's root tiles: no folder to create in.
+        if (source.refuseNoFolder()) return
         if (isPicker()) {
             if (!pickerAllowsNewFolder()) return
             if (refuseNewEntryInPlace(source)) return
@@ -1202,7 +1205,10 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private fun renderDestinationBar() {
         destinationBar.visibility = if (destinationMode) View.VISIBLE else View.GONE
         if (!destinationMode) return
-        destinationText.text = getString(R.string.transfer_destination, activeFragment().currentLocation().label())
+        destinationText.text = getString(
+            R.string.transfer_destination,
+            activeFragment().currentLocationOrNull()?.label() ?: getString(R.string.grid_places),
+        )
         findViewById<Button>(R.id.destination_ok).text = getString(R.string.action_use_folder)
         findViewById<Button>(R.id.destination_ok).setOnClickListener {
             val source = destinationSource ?: return@setOnClickListener
@@ -1215,6 +1221,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             // The destination pane is the one on screen now; its location is
             // one value with its own kind (review R3).
             val destPane = activeFragment()
+            if (destPane.refuseNoFolder()) return@setOnClickListener
             if (destPane.currentLocation().isReadOnly) {
                 toast(readOnlyText(destPane.currentLocation()))
                 return@setOnClickListener
@@ -1395,6 +1402,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             updatePasteVisibility()
             return
         }
+        // The grid's root tiles: the folder shown last is hidden, never a target.
+        if (dest.refuseNoFolder()) return
         val place = dest.currentLocation()
         if (place.isReadOnly) {
             toast(readOnlyText(place)); return
@@ -1453,7 +1462,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     // sorter (step 4)
 
     private fun localFolderOf(pane: PaneFragment): String? {
-        val loc = pane.currentLocation()
+        val loc = pane.currentLocationOrNull() ?: return null
         return if (loc.kind == Core.KIND_LOCAL) loc.path.display else null
     }
 
@@ -1726,7 +1735,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     override fun onExtractRequested(source: PaneFragment, entry: SelectionEntry, toOtherPane: Boolean) {
         if (isPicker()) return
         val base = if (toOtherPane) {
-            panes().first { it !== source }.currentLocation()
+            val other = panes().first { it !== source }
+            if (other.refuseNoFolder()) return
+            other.currentLocation()
         } else {
             source.locationAt(entry.parent)
         }
@@ -1797,6 +1808,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     }
 
     override fun onSearchRequested(source: PaneFragment) {
+        if (source.refuseNoFolder()) return
         val input = EditText(this)
         input.setSingleLine(true)
         input.inputType = InputType.TYPE_CLASS_TEXT
@@ -1836,6 +1848,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     private fun showPatternDialog() {
         if (isPicker()) return
         val pane = activeFragment()
+        if (pane.refuseNoFolder()) return
         // It matches the CURRENT folder's rows only (the path bar's folder),
         // not other folders' rows the tree shows: the dialog says which.
         val folder = pane.currentFolderTitle()

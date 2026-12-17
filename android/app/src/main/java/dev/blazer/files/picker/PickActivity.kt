@@ -251,7 +251,7 @@ open class PickActivity : PaneActivity() {
                 return false
             }
 
-            override fun onFolderChanged(path: PathBytes) {
+            override fun onFolderChanged(path: PathBytes?) {
                 updateSummary()
             }
 
@@ -333,7 +333,10 @@ open class PickActivity : PaneActivity() {
     private fun updateSummary() {
         val pane = activeFragment()
         val selected = pane.selectedItems()
+        // The grid's root tiles: no folder, nothing to grant or save into.
+        val noFolder = pane.currentDirOrNull() == null
         val summary = when {
+            noFolder && (mode == MODE_TREE || mode == MODE_CREATE) -> getString(R.string.grid_no_folder)
             mode == MODE_TREE -> {
                 val blocked = treeBlockedFor(pane.currentPath())
                 if (blocked != null) blocked else Core.displayPath(pane.currentPath().display)
@@ -342,8 +345,8 @@ open class PickActivity : PaneActivity() {
             else -> getString(R.string.picker_many, selected.size)
         }
         setPickerSummary(summary)
-        val blockedForTree = mode == MODE_TREE && treeBlockedFor(pane.currentPath()) != null
-        setPickerConfirmEnabled(!blockedForTree)
+        val blockedForTree = mode == MODE_TREE && (noFolder || treeBlockedFor(pane.currentPath()) != null)
+        setPickerConfirmEnabled(!blockedForTree && !(noFolder && mode == MODE_CREATE))
     }
 
     /** Null when the folder may be granted, else the reason. */
@@ -513,6 +516,7 @@ open class PickActivity : PaneActivity() {
 
     private fun pickTree() {
         val pane = activeFragment()
+        if (pane.refuseNoFolder()) return
         val path = pane.currentPath()
         val reason = treeBlockedFor(path)
         if (reason != null) {
@@ -565,6 +569,7 @@ open class PickActivity : PaneActivity() {
 
     private fun createDocument() {
         val pane = activeFragment()
+        if (pane.refuseNoFolder()) return
         if (pane.currentKind() == Core.KIND_NET) {
             // A place is read-only until the write path has run against a server
             // (task 6): its provider root advertises no create, so a URI handed
@@ -612,6 +617,7 @@ open class PickActivity : PaneActivity() {
 
     private fun createNamed(name: String, mime: String) {
         val pane = activeFragment()
+        if (pane.refuseNoFolder()) return
         val dir = pane.currentPath()
         // createDocument wants the *document* URI of the parent directory, not
         // the tree URI.

@@ -122,8 +122,21 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
       sits right of pane A and left of pane B (PaneLayout scrolls A|strip|B), so a side option
       needs a layout rework; (b) "confirm before delete off for trash deletes" — every browser
       delete is permanent (no trash in the browser), so the confirm stays always; (c) folders
-      first / mixed (Rust core); (d) build commit in About (BuildConfig has none); (e) grid
-      tile size row (the grid agent's Display option; add a row on the page after merge).
+      first / mixed (Rust core); (d) build commit in About (BuildConfig has none). (e) grid tile
+      size: the row is on the page (View, `Prefs.tileSizeSetting` on key `grid_tile_size`, 0..2,
+      default 1); AT MERGE keep ONE accessor (the grid branch's `gridTileSize`) and make the grid
+      re-read it on `PaneFragment.applySettings`.
+- [x] Settings review fixes (2026-12-17, `round5-settings`): place ids never reused (stored
+      counter `net_place_next_id`, `PlaceStore.nextId`; a removed place also drops its root-row
+      line, folder sorts, Recent); exact dates (`Format.dateExact`, seconds) in Properties, the
+      conflict question, sorter History — relative only in rows; delete confirm sizes through
+      `DisplayFormats.size`; path bar bottom browser only; strip dividers at fixed group
+      boundaries (`logic/StripPlan.kt`), strip never empty (Up stays); root order decode cached;
+      relative words in `strings_settings.xml` plurals, rows rebound on resume; Settings keeps
+      dialogs over rotation (configChanges) and dismisses them on destroy; new Prefs getters read
+      defensively (`ui/PrefRead.kt`).
+- [ ] After the grid merge: grid tiles with relative dates need the same rebind on resume as
+      the rows (`PaneFragment.applySettings` only rebinds the list adapter).
 - [ ] "Save here" target for shares coming from other apps. M
 - [x] Root-row and strip-item visibility / order dialogs. M (2026-12-17 round 5, on the
       Settings page: tap = show/hide, ▲/▼ = order, Reset. Root rows keyed `fav`, `<kind>:<path>`,
@@ -393,6 +406,15 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       (9) Forget per-folder sorts, Clear favourites (confirm), Recent off → no new Recent entries;
       (10) Sorter line opens the rules; Add a network place returns to the browser with the dialog;
       (11) Copy debug info → paste: no path, place name or host.
+      Review fixes: (12) add place X, hide it and move it up on Settings, remove it, add place
+      Y → Y is shown at the END (nothing inherited), no password asked to be reused; (13) Date
+      Relative → Properties shows `16/12/2025 14:03:27`-style exact times with seconds, tap copies
+      that; overwrite question shows two exact times; sorter History exact; (14) Size Decimal →
+      delete confirm "Total" in kB/MB like the rows; (15) Path bar Bottom → open a file picker: its
+      path bar stays on top; (16) Strip: move Delete to the top → no divider under it, the
+      divider above Properties stays; hide every item but Paste with an empty clipboard → Up
+      stays; (17) rotate with a Settings choice dialog open → dialog stays, no crash; (18) rows
+      with Relative dates: leave the app 2+ min, come back → "min ago" counts up.
 
 - [ ] Round 4 (2026-12-16, branch `round4-jobs`), not run on the phone: exact retry and planned size.
       (Host: rust workspace 514 pass, rust-jni 91 pass, gradle `:app:testDevDebugUnitTest` 435 run /

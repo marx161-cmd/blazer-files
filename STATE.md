@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-17 01:45 by Claude Code (round 5 COMPLETE and installed: grid view + settings page). Before: 2026-12-16 23:25 (round 4 complete).
+Last updated: 2026-12-17 02:50 by Claude Code (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -23,6 +23,34 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Hardening pass before the owner's test days (2026-12-17 02:50) — INSTALLED, pushed
+
+Owner (02:10): do the data-touching checks, fix the sorter surprise, clean my test traces, then he tests for a
+few days. NEXT = his own use; whatever he notices goes into `MISSING.md`, one line each, next round from that list.
+
+- **Installed build:** `751068e`, vc 3700, md5 `d533c0e6…` (`/data` update, 02:32).
+  Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-751068e-d533c0e6.apk`. Way back: `…-ee002f8-c5c2934c.apk` (round 4).
+- **New: sorter asks before sorting what is already there** (`ui/SorterUi.kt` `confirmExisting`): saving or
+  turning on an on-arrival rule runs a dry run; if files already match: "N files that are already there match:
+  move them now?" → Sort now / Save turned off / Cancel. BY DESIGN an on-arrival rule keeps its folder sorted
+  (catch-up at every watch start + every 6 h), so "only new files" does not exist as a mode. A file whose sort
+  was undone is not taken again (that is why midnight.jpg stayed on 12-16).
+- **Fixed, found on the phone:** grid mode at the top folder of a network place: Up did nothing and Back left
+  the app → both go to the root tiles now (`PaneFragment.gridToTop`).
+- **Phone PASS (hidden display, 02:15–02:45):** the sorter question (new rule, "Save turned off" moved
+  nothing); schedule "every 1 h": inexact alarm for `SorterAlarmReceiver` registered and RE-ARMED after an
+  app reinstall; root tiles refuse New ("Open a folder first"); grid on SFTP lists; Up/Back fix; cross-volume
+  MOVE phone → SFTP of 2 files (content + mtime intact, source gone, tiles refreshed); remove a favourite from
+  its tile menu; 0 crashes.
+- **Checked directly on /sdcard (Termux):** `renameat2(RENAME_NOREPLACE)` works there (EEXIST onto an existing
+  name, ok onto a free one) → the atomic no-replace publish is what the phone's storage uses.
+- **Not run:** the scheduled run actually firing (see the line below), reboot (I did not reboot his phone at
+  night), move retry after skipped items (unit-tested + reviewed only), Overwrite keep-aside through the UI.
+- **Seen, not changed:** a move by Cut + Paste asks twice (summary, then the item list with a red MOVE).
+- **Test traces:** the "blazer-test" favourite is removed; `/sdcard/blazer-test` stays (test folder, used by
+  the phone checks); Recent still holds my test locations (Settings → Behaviour → Recent → Clear); sorter rule
+  `t5` (jpg, sortsrc → sorted, every 1 h) — see below.
 
 ## Round 5 (2026-12-17 01:30) — grid view + settings page INSTALLED, on `main`, pushed
 

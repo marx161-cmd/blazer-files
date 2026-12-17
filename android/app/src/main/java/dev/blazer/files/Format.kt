@@ -26,10 +26,31 @@ object Format {
             DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
     }
 
+    private val formatterSeconds = object : ThreadLocal<DateFormat>() {
+        override fun initialValue(): DateFormat =
+            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM)
+    }
+
+    /**
+     * The row / tile date: the chosen style, "3 h ago" included.  Everything
+     * else (Properties, questions, History) uses [dateExact].
+     */
     fun date(ns: Long?): String {
         if (ns == null) return ""
         return DisplayFormats.date(ns / 1_000_000, dateStyle, System.currentTimeMillis(), { ms ->
             formatter.get()!!.format(Date(ms))
+        })
+    }
+
+    /**
+     * An exact time in the chosen absolute style (RELATIVE -> the phone's own
+     * format), with [seconds] where two times may differ by less than a
+     * minute (Properties, the conflict question).
+     */
+    fun dateExact(ns: Long?, seconds: Boolean = false): String {
+        if (ns == null) return ""
+        return DisplayFormats.exact(ns / 1_000_000, dateStyle, seconds, { ms, withSeconds ->
+            (if (withSeconds) formatterSeconds else formatter).get()!!.format(Date(ms))
         })
     }
 

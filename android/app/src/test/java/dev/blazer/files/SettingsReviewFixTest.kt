@@ -1,5 +1,7 @@
 package dev.blazer.files
 
+import dev.blazer.files.logic.DisplayFormats
+import dev.blazer.files.logic.DisplayFormats.DateStyle
 import dev.blazer.files.logic.FolderSorts
 import dev.blazer.files.logic.NetPlaces
 import dev.blazer.files.logic.PathBytes
@@ -10,6 +12,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.TimeZone
 
 /** Review of the Settings page (round 5): the fixes, pinned. */
 class SettingsReviewFixTest {
@@ -73,5 +76,64 @@ class SettingsReviewFixTest {
         assertTrue(kept.any { it.folder == local })
         // A local folder never matches a place id.
         assertEquals(list.size, FolderSorts.dropPlace(list, SavedLocation.NO_PLACE).size)
+    }
+
+    // ------------------------------------------------------------------
+    // 2. exact dates where exact times matter
+
+    private val utc = TimeZone.getTimeZone("UTC")
+    private val t = 1_765_900_812_000L // 2025-12-16 16:00:12 UTC
+    private val sys: (Long, Boolean) -> String = { ms, s -> "SYS($ms,$s)" }
+
+    @Test fun exact_date_never_relative() {
+        // The owner chose RELATIVE: rows say "3 h ago", Properties never does.
+        assertEquals("3 h ago", DisplayFormats.date(t - 3 * DisplayFormats.HOUR_MS, DateStyle.RELATIVE, t, { "x" }, utc))
+        assertEquals("SYS(${t - 3 * DisplayFormats.HOUR_MS},true)",
+            DisplayFormats.exact(t - 3 * DisplayFormats.HOUR_MS, DateStyle.RELATIVE, true, sys, utc))
+        assertEquals(DateStyle.SYSTEM, DisplayFormats.exactStyle(DateStyle.RELATIVE))
+        assertEquals(DateStyle.ISO, DisplayFormats.exactStyle(DateStyle.ISO))
+    }
+
+    @Test fun properties_dates_carry_seconds_in_the_chosen_style() {
+        assertEquals("2025-12-16 16:00:12", DisplayFormats.exact(t, DateStyle.ISO, true, sys, utc))
+        assertEquals("16/12/2025 16:00:12", DisplayFormats.exact(t, DateStyle.DMY, true, sys, utc))
+        assertEquals("2025-12-16 16:00", DisplayFormats.exact(t, DateStyle.ISO, false, sys, utc))
+        assertEquals("SYS($t,true)", DisplayFormats.exact(t, DateStyle.SYSTEM, true, sys, utc))
+    }
+
+    @Test fun conflict_question_tells_two_close_times_apart() {
+        val older = t - 2 * DisplayFormats.HOUR_MS - 30_000
+        val newer = t - 2 * DisplayFormats.HOUR_MS - 10_000
+        assertEquals("2 h ago", DisplayFormats.relative(older, t))
+        // Relative would print "2 h ago" for both; the question never does.
+        assertEquals(DisplayFormats.relative(older, t), DisplayFormats.relative(newer, t))
+        for (style in DateStyle.entries) {
+            val text = DisplayFormats.conflictSides(10, older, 20, newer, { "${it}B" }, {
+                DisplayFormats.exact(it, style, true, { ms, _ -> java.time.Instant.ofEpochMilli(ms).toString() }, utc)
+            })
+            val lines = text.split('\n')
+            assertEquals(2, lines.size)
+            assertTrue(lines[0], lines[0].startsWith("existing: 10B, "))
+            assertTrue(lines[1], lines[1].startsWith("new: 20B, "))
+            assertFalse(text, text.contains("ago"))
+            assertTrue(style.name, lines[0].substringAfter(", ") != lines[1].substringAfter(", "))
+        }
+        // A side without a time prints its size only.
+        assertEquals("existing: 1B\nnew: 2B", DisplayFormats.conflictSides(1, null, 2, null, { "${it}B" }, { "d" }))
+    }
+
+    @Test fun format_date_exact_ignores_relative() {
+        val before = Format.dateStyle
+        try {
+            Format.dateStyle = DateStyle.RELATIVE
+            val ns = (System.currentTimeMillis() - 60_000) * 1_000_000
+            assertTrue(Format.date(ns).contains("ago"))
+            assertFalse(Format.dateExact(ns, seconds = true).contains("ago"))
+            Format.dateStyle = DateStyle.ISO
+            assertEquals(19, Format.dateExact(ns, seconds = true).length)
+            assertEquals("", Format.dateExact(null))
+        } finally {
+            Format.dateStyle = before
+        }
     }
 }

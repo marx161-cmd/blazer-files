@@ -32,6 +32,8 @@ object DisplayFormats {
 
     const val PATTERN_DMY = "dd/MM/yyyy HH:mm"
     const val PATTERN_ISO = "yyyy-MM-dd HH:mm"
+    const val PATTERN_DMY_SECONDS = "dd/MM/yyyy HH:mm:ss"
+    const val PATTERN_ISO_SECONDS = "yyyy-MM-dd HH:mm:ss"
 
     const val MINUTE_MS = 60_000L
     const val HOUR_MS = 60 * MINUTE_MS
@@ -43,6 +45,12 @@ object DisplayFormats {
     }
     private val iso = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue() = SimpleDateFormat(PATTERN_ISO, Locale.US)
+    }
+    private val dmySeconds = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue() = SimpleDateFormat(PATTERN_DMY_SECONDS, Locale.US)
+    }
+    private val isoSeconds = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue() = SimpleDateFormat(PATTERN_ISO_SECONDS, Locale.US)
     }
 
     /**
@@ -60,6 +68,49 @@ object DisplayFormats {
         DateStyle.DMY -> pattern(dmy.get()!!, ms, zone)
         DateStyle.ISO -> pattern(iso.get()!!, ms, zone)
         DateStyle.RELATIVE -> relative(ms, nowMs) ?: system(ms)
+    }
+
+    /**
+     * The absolute style an exact date uses: the chosen one, RELATIVE falls
+     * back to the phone's own ([DateStyle.SYSTEM]).
+     */
+    fun exactStyle(style: DateStyle): DateStyle = if (style == DateStyle.RELATIVE) DateStyle.SYSTEM else style
+
+    /**
+     * [ms] as an exact time, never "3 h ago": Properties, the conflict /
+     * replace question, the sorter's History.  Relative dates are for list
+     * rows and grid tiles only.  [seconds] adds the seconds (Properties, the
+     * conflict question: two versions saved in the same minute must not look
+     * alike); [system] is the phone's own format, given [seconds].
+     */
+    fun exact(
+        ms: Long,
+        style: DateStyle,
+        seconds: Boolean,
+        system: (ms: Long, seconds: Boolean) -> String,
+        zone: TimeZone = TimeZone.getDefault(),
+    ): String = when (exactStyle(style)) {
+        DateStyle.DMY -> pattern((if (seconds) dmySeconds else dmy).get()!!, ms, zone)
+        DateStyle.ISO -> pattern((if (seconds) isoSeconds else iso).get()!!, ms, zone)
+        else -> system(ms, seconds)
+    }
+
+    /**
+     * The two sides of a name conflict: `existing: <size>, <date>` and
+     * `new: <size>, <date>`, each date through [date] (an exact formatter).
+     */
+    fun conflictSides(
+        existingSize: Long,
+        existingMs: Long?,
+        newSize: Long,
+        newMs: Long?,
+        size: (Long) -> String,
+        date: (Long) -> String,
+    ): String = buildString {
+        append("existing: ").append(size(existingSize))
+        existingMs?.let { append(", ").append(date(it)) }
+        append("\nnew: ").append(size(newSize))
+        newMs?.let { append(", ").append(date(it)) }
     }
 
     private fun pattern(f: SimpleDateFormat, ms: Long, zone: TimeZone): String {

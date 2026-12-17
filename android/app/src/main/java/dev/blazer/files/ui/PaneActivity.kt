@@ -2596,9 +2596,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 }
             } else {
                 out.add(getString(R.string.props_size) to Format.size(record.entry.size))
-                record.entry.mtimeNs?.let { out.add(getString(R.string.props_modified) to Format.date(it)) }
-                record.entry.btimeNs?.let { out.add(getString(R.string.props_created) to Format.date(it)) }
-                record.entry.atimeNs?.let { out.add(getString(R.string.props_accessed) to Format.date(it)) }
+                record.entry.mtimeNs?.let { out.add(getString(R.string.props_modified) to Format.dateExact(it, seconds = true)) }
+                record.entry.btimeNs?.let { out.add(getString(R.string.props_created) to Format.dateExact(it, seconds = true)) }
+                record.entry.atimeNs?.let { out.add(getString(R.string.props_accessed) to Format.dateExact(it, seconds = true)) }
             }
             record.entry.mode?.let { out.add(getString(R.string.props_mode) to "${Format.octal(it)} ${Format.mode(it)}") }
             record.entry.uid?.let { uid -> out.add(getString(R.string.props_owner) to "$uid:${record.entry.gid ?: 0}") }
@@ -3259,10 +3259,16 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             append(getString(R.string.transfer_question_conflict, q.dstName.ifEmpty { q.srcName }))
             if (q.hasDst) {
                 append("\n\n")
-                append("existing: ").append(Format.size(q.dstSize))
-                q.dstMtimeNs?.let { append(", ").append(Format.date(it)) }
-                append("\nnew: ").append(Format.size(q.srcSize))
-                q.srcMtimeNs?.let { append(", ").append(Format.date(it)) }
+                append(
+                    dev.blazer.files.logic.DisplayFormats.conflictSides(
+                        q.dstSize,
+                        q.dstMtimeNs?.let { it / 1_000_000 },
+                        q.srcSize,
+                        q.srcMtimeNs?.let { it / 1_000_000 },
+                        size = { Format.size(it) },
+                        date = { Format.dateExact(it * 1_000_000, seconds = true) },
+                    )
+                )
             }
         }
         QuestionRecord.Q_INTO_ITSELF ->

@@ -422,8 +422,12 @@ class SorterUi(
             SorterService.sync(ctx)
             showRules()
         }
-        if (rule.enabled || !rule.isDelete) {
-            apply(!rule.enabled)
+        if (rule.enabled) {
+            apply(false)
+            return
+        }
+        if (!rule.isDelete) {
+            confirmExisting(rule.copy(enabled = true), onNow = { apply(true) }, onOff = null)
             return
         }
         val arrival = when {
@@ -437,6 +441,45 @@ class SorterUi(
             .setPositiveButton(R.string.sorter_turn_on) { _, _ -> apply(true) }
             .setNegativeButton(R.string.action_cancel) { _, _ -> showRules() }
             .show()
+    }
+
+    /**
+     * Before a rule starts WATCHING (saved on, or turned on): a dry run counts
+     * the files already in its folders that it would take at once, and asks.
+     * [onNow] saves / turns on (the catch-up then sorts them), [onOff] saves
+     * the rule turned off (null: no such button).  A rule that is not watched,
+     * or with nothing to take, or a dry run that fails, goes straight to [onNow]
+     * (Rust validated the rule before; a count never blocks saving).
+     */
+    private fun confirmExisting(rule: SortRuleSpec, onNow: () -> Unit, onOff: (() -> Unit)?) {
+        if (!rule.watched) {
+            onNow()
+            return
+        }
+        val journal = SorterStore.journal(ctx).absolutePath.toByteArray(Charsets.UTF_8)
+        Core.background {
+            val plan = runCatching {
+                NativeBridge.nativeSortPreview(Core.ctx, rule.toJson().toByteArray(Charsets.UTF_8), journal, trashBytes())
+            }.getOrNull()?.let { runCatching { MiniJson.obj(MiniJson.parse(String(it, Charsets.UTF_8))) }.getOrNull() }
+            val n = if (plan == null || MiniJson.arr(plan["errors"]).isNotEmpty()) 0L
+            else MiniJson.long(plan["proceed"]) + MiniJson.long(plan["replace"])
+            Core.main {
+                if (activity.isFinishing) return@main
+                if (n <= 0L) {
+                    onNow()
+                    return@main
+                }
+                val b = AlertDialog.Builder(activity)
+                    .setTitle(rule.name)
+                    .setMessage(
+                        ctx.resources.getQuantityString(R.plurals.sorter_existing, n.toInt().coerceAtLeast(1), n, rule.action.verb)
+                    )
+                    .setPositiveButton(R.string.sorter_existing_now) { _, _ -> onNow() }
+                    .setNegativeButton(R.string.action_cancel, null)
+                if (onOff != null) b.setNeutralButton(R.string.sorter_existing_off) { _, _ -> onOff() }
+                b.show()
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -820,7 +863,7 @@ class SorterUi(
                     name.error = local.joinToString("\n")
                     return@setOnClickListener
                 }
-                fun commit() {
+                fun store(rule: SortRuleSpec) {
                     // a new rule takes its id inside the serialized store (an
                     // import running meanwhile may have used the one shown)
                     if (existing == null) SorterStore.add(ctx, rule, uniqueName = false) else SorterStore.save(ctx, rule)
@@ -831,6 +874,9 @@ class SorterUi(
                     dialog.dismiss()
                     showRules()
                 }
+                // A watched rule sorts what is ALREADY in its folder as soon as
+                // it is saved (the catch-up at watch start): say how many first.
+                fun commit() = confirmExisting(rule, onNow = { store(rule) }, onOff = { store(rule.copy(enabled = false)) })
                 // Rust is the validator: ask it before saving; then warn (never
                 // block) about other rules that may take the same files.
                 Core.background {

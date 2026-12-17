@@ -374,6 +374,12 @@
     <string name="sorter_overlap_feeds">Ping-pong: “%1$s” sorts again what this rule puts down</string>
     <string name="sorter_overlap_fed_by">Ping-pong: this rule sorts again what “%1$s” puts down</string>
     <string name="sorter_save_anyway">Save anyway</string>
+    <plurals name="sorter_existing">
+        <item quantity="one">This rule keeps its folder sorted. %1$d file that is already there matches: %2$s it now?</item>
+        <item quantity="other">This rule keeps its folder sorted. %1$d files that are already there match: %2$s them now?</item>
+    </plurals>
+    <string name="sorter_existing_now">Sort now</string>
+    <string name="sorter_existing_off">Save turned off</string>
     <string name="sorter_back_to_editor">Back to the editor</string>
     <string name="sorter_run_channel">Sorter runs</string>
     <plurals name="sorter_run_files">

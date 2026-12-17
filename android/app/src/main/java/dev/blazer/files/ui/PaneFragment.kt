@@ -2733,7 +2733,9 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         // On a network place "Up" keeps going above the start folder; the
         // desktop's `/` is not the phone's `/`.
-        val parent = currentDir.parent ?: return false
+        // Above a place's `/` the grid has only its root tiles (the list keeps
+        // the tree on screen; the grid would be stuck there).
+        val parent = currentDir.parent ?: return if (gridMode) gridToTop() else false
         // The grid keeps the folder just left in view.
         goTo(parent, focus = if (gridMode) currentDir else null)
         noteVisit()
@@ -2772,8 +2774,21 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                 scrollToPath(currentDir)
             }
             BackRules.Step.UP -> collapseUp()
-            else -> return false
+            // Nothing left to go up to (a place's `/`): the grid goes to its
+            // root tiles before Back leaves the app.
+            else -> return if (gridMode && !gridTop) gridToTop() else false
         }
+        return true
+    }
+
+    /** Grid: from the topmost folder of a place to the root tiles. Always true. */
+    private fun gridToTop(): Boolean {
+        openRoots.clear()
+        selection.clear()
+        gridTop = true
+        pruneGridOpen()
+        rebuildRows()
+        folderChanged()
         return true
     }
 

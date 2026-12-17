@@ -128,7 +128,7 @@ OpenCode (git repo created; spec + plan written).
   window = whole copy time) — fix agent running; M2 + S1 need an engine pass in fs-jobs after that.
 - **Seen, not fixed:** the per-item error dialog offers REMOUNT for a "special files are not copied" error.
 
-## Owner decisions for round 5 (2026-12-16 21:30) — NOT started; starts after round 4 is installed
+## Owner decisions for round 5 (2026-12-16 21:30) — BUILT 2026-12-17 (see "Round 5" above); the decisions stay binding
 
 - **Grid view: build the proper one or none.** Proper = the pane shows one folder as tiles (folders too; tap a
   folder tile to enter, Back / path bar go up), thumbnails for photos + videos, icons for the rest, same tap /

@@ -148,6 +148,13 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         pickerSummary = findViewById(R.id.picker_summary)
         pickerConfirm = findViewById(R.id.picker_confirm)
 
+        // Settings "Hidden files at start" (round 5): a fresh browser start only.
+        if (!isPicker() && savedInstanceState == null) {
+            prefs.showHidden = dev.blazer.files.logic.SettingsRules.hiddenAtStart(prefs.hiddenAtStart, prefs.showHidden)
+        }
+        settingsSeen = prefs.settingsStamp
+        settingsLook = settingsLookNow()
+
         val fm = supportFragmentManager
         paneA = fm.findFragmentByTag(TAG_A) as? PaneFragment
             ?: PaneFragment.newInstance(0, initialPath(), isPicker()).also {
@@ -226,6 +233,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             menu.removeItem(R.id.menu_select_invert)
             // Recent locations belong to the browser (a picker never records them).
             menu.removeItem(R.id.menu_recent)
+            // The Settings page belongs to the browser (round 5).
+            menu.removeItem(R.id.menu_settings)
         }
         return true
     }
@@ -241,6 +250,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         R.id.menu_select_invert -> { if (!isPicker()) activeFragment().invertSelection(); true }
         R.id.menu_sorter -> { sorter().showRules(); true }
         R.id.menu_recent -> { if (!isPicker()) showRecentDialog(); true }
+        R.id.menu_settings -> { if (!isPicker()) openSettings(); true }
         else -> super.onOptionsItemSelected(item)
     }
 
@@ -267,6 +277,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     override fun onResume() {
         super.onResume()
         resumed = true
+        applySettings()
         showNextQuestion()
     }
 
@@ -433,6 +444,68 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .setImageResource(if (grid) R.drawable.ic_daemon_list else R.drawable.ic_daemon_grid)
         findViewById<android.widget.TextView>(R.id.strip_view_label)
             .setText(if (grid) R.string.action_view_list else R.string.action_view_grid)
+    }
+
+    // ------------------------------------------------------------------
+    // Settings page (round 5): ui/SettingsActivity, browser only
+
+    /** [Prefs.settingsStamp] applied last, and the look the activity was built with. */
+    private var settingsSeen = -1L
+    private var settingsLook: List<Int> = emptyList()
+
+    /** The strip's children in the layout's default order, read once before any reordering. */
+    private var stripDefault: List<View>? = null
+
+    private val settingsLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (isPicker()) return@registerForActivityResult
+        when (result.data?.getStringExtra(SettingsActivity.EXTRA_ACTION)) {
+            SettingsActivity.ACTION_ADD_PLACE -> showPlaceDialog()
+        }
+    }
+
+    private fun settingsLookNow(): List<Int> = listOf(prefs.theme, prefs.rowHeight, prefs.textSize)
+
+    private fun openSettings() {
+        if (isPicker()) return
+        settingsLauncher.launch(android.content.Intent(this, SettingsActivity::class.java))
+    }
+
+    /**
+     * Applies what the Settings page changed, on resume (the panes apply their
+     * own part in [PaneFragment.applySettings]).  Theme and sizes need a new
+     * activity, like the menu dialogs do.
+     */
+    private fun applySettings() {
+        if (redirected || prefs.settingsStamp == settingsSeen) return
+        settingsSeen = prefs.settingsStamp
+        if (settingsLookNow() != settingsLook) {
+            recreate()
+            return
+        }
+        if (isPicker()) return
+        val dual = prefs.paneMode == 2 ||
+            (prefs.paneMode == 0 && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        panes.setDual(dual)
+        panes.showPane(activePane, false)
+        updatePasteVisibility()
+    }
+
+    /**
+     * The owner's strip order and hidden items, dividers at the default
+     * layout's group boundaries, Paste only with a clipboard ([StripItems],
+     * [dev.blazer.files.logic.StripPlan]); never in a picker.
+     */
+    private fun applyStripSettings() {
+        if (isPicker()) return
+        val grid = findViewById<LinearLayout>(R.id.strip_grid) ?: return
+        // The default layout is read once: an item added to the strip later is
+        // never dropped, and a divider never travels with a reordered item.
+        val layout = stripDefault ?: StripItems.children(grid).also { stripDefault = it }
+        StripItems.apply(grid, layout, prefs.stripOrder) { key ->
+            key != dev.blazer.files.logic.StripPlan.PASTE || !FileClipboard.isEmpty()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1455,8 +1528,14 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     /** Paste is offered only when there is something to paste, and never in a picker. */
     private fun updatePasteVisibility() {
-        findViewById<View>(R.id.strip_paste).visibility =
-            if (!isPicker() && !FileClipboard.isEmpty()) View.VISIBLE else View.GONE
+        if (isPicker()) {
+            findViewById<View>(R.id.strip_paste).visibility = View.GONE
+            return
+        }
+        // Paste showing or not moves the group dividers and the "never empty"
+        // fallback, so the whole strip plan runs (cheap: children re-added
+        // only when the order changes).
+        applyStripSettings()
     }
 
     // ------------------------------------------------------------------
@@ -1905,12 +1984,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      */
     private fun showSortDialog() {
         val pane = activeFragment()
-        val keys = arrayOf(
-            getString(R.string.sort_name),
-            getString(R.string.sort_size),
-            getString(R.string.sort_date),
-            getString(R.string.sort_type),
-        )
+        val keys = SettingsOptions.sortKeyLabels(this)
         val canRemember = !isPicker() && pane.currentFolderCanRemember()
         val own = if (canRemember) pane.currentFolderOrder() else null
         val current = own ?: FolderSorts.Order(prefs.sortKey, prefs.sortReverse)
@@ -2023,11 +2097,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     }
 
     private fun showScaleDialog(rowHeight: Boolean) {
-        val labels = arrayOf(
-            getString(R.string.settings_small),
-            getString(R.string.settings_medium),
-            getString(R.string.settings_large),
-        )
+        val labels = SettingsOptions.scaleLabels(this)
         val current = if (rowHeight) prefs.rowHeight else prefs.textSize
         AlertDialog.Builder(this)
             .setTitle(if (rowHeight) R.string.settings_row_height else R.string.settings_text_size)
@@ -2041,22 +2111,8 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     }
 
     private fun showThemeDialog() {
-        val styles = arrayOf(
-            GlassPalette.Style.GLASS,
-            GlassPalette.Style.LIGHT,
-            GlassPalette.Style.DARK,
-            GlassPalette.Style.OLED,
-            GlassPalette.Style.SYSTEM,
-        )
-        val labels = arrayOf(
-            getString(R.string.theme_glass) + " · " + GlassPalette.describeBackend(
-                GlassPalette.Style.GLASS, Build.VERSION.SDK_INT, blurActive
-            ),
-            getString(R.string.theme_light),
-            getString(R.string.theme_dark),
-            getString(R.string.theme_oled),
-            getString(R.string.theme_system),
-        )
+        val styles = SettingsOptions.themeStyles
+        val labels = SettingsOptions.themeLabels(this, blurActive)
         val current = styles.indexOf(GlassPalette.styleOf(prefs.theme)).coerceAtLeast(0)
         AlertDialog.Builder(this)
             .setTitle(R.string.theme_title)
@@ -2072,11 +2128,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
     }
 
     private fun showHoloDialog() {
-        val labels = arrayOf(
-            getString(R.string.holo_off),
-            getString(R.string.holo_light),
-            getString(R.string.holo_strong),
-        )
+        val labels = SettingsOptions.holoLabels(this)
         AlertDialog.Builder(this)
             .setTitle(R.string.theme_holo)
             .setSingleChoiceItems(labels, prefs.holoMode) { dialog, which ->
@@ -2265,7 +2317,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val proto = protos[protoSpinner.selectedItemPosition]
-                val id = existing?.id ?: NetPlaces.nextId(NetSession.places)
+                val id = existing?.id ?: PlaceStore.nextId(this@PaneActivity)
                 val parsed = NetPlaces.parseNewPlace(
                     label.text.toString(),
                     address.text.toString(),
@@ -2354,9 +2406,29 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         PlaceStore.remove(this, place.id)
         NetSession.forget(place.id)
         NetSession.load(this)
+        forgetPlaceSettings(place.id)
         paneA.reloadSources()
         paneB.reloadSources()
         toast(getString(R.string.net_place_removed, place.label))
+    }
+
+    /**
+     * What else a removed place leaves keyed by its id: its root-row line
+     * (order + hidden), its per-folder sorts and its Recent entries.  Ids are
+     * never reused ([PlaceStore.nextId]), so this is tidiness, not the guard;
+     * favourites of the place stay on purpose (shown dimmed, as before).
+     */
+    private fun forgetPlaceSettings(id: Int) {
+        val order = prefs.rootRowOrder
+        val newOrder = dev.blazer.files.logic.SettingsRules.forgetPlace(order, id)
+        if (newOrder != order) prefs.rootRowOrder = newOrder
+        val sorts = dev.blazer.files.logic.FolderSorts.decode(prefs.folderSorts)
+        val keptSorts = dev.blazer.files.logic.FolderSorts.dropPlace(sorts, id)
+        if (keptSorts.size != sorts.size) prefs.folderSorts = dev.blazer.files.logic.FolderSorts.encode(keptSorts)
+        val live = NetSession.places.map { it.id }.toSet()
+        val recent = SavedLocations.decodeList(prefs.recentLocations)
+        val keptRecent = SavedLocations.dropRemovedPlaces(recent, live)
+        if (keptRecent.size != recent.size) prefs.recentLocations = SavedLocations.encodeList(keptRecent)
     }
 
     override fun onNetChanged(placeId: Int) {
@@ -2526,13 +2598,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
 
     private fun togglePaneLayout() {
         prefs.paneMode = (prefs.paneMode + 1) % 3
-        toast(
-            when (prefs.paneMode) {
-                0 -> "Follow orientation"
-                1 -> "Single pane"
-                else -> "Dual pane"
-            }
-        )
+        toast(SettingsOptions.paneModeLabels(this)[prefs.paneMode])
         recreate()
     }
 
@@ -2579,9 +2645,9 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                 }
             } else {
                 out.add(getString(R.string.props_size) to Format.size(record.entry.size))
-                record.entry.mtimeNs?.let { out.add(getString(R.string.props_modified) to Format.date(it)) }
-                record.entry.btimeNs?.let { out.add(getString(R.string.props_created) to Format.date(it)) }
-                record.entry.atimeNs?.let { out.add(getString(R.string.props_accessed) to Format.date(it)) }
+                record.entry.mtimeNs?.let { out.add(getString(R.string.props_modified) to Format.dateExact(it, seconds = true)) }
+                record.entry.btimeNs?.let { out.add(getString(R.string.props_created) to Format.dateExact(it, seconds = true)) }
+                record.entry.atimeNs?.let { out.add(getString(R.string.props_accessed) to Format.dateExact(it, seconds = true)) }
             }
             record.entry.mode?.let { out.add(getString(R.string.props_mode) to "${Format.octal(it)} ${Format.mode(it)}") }
             record.entry.uid?.let { uid -> out.add(getString(R.string.props_owner) to "$uid:${record.entry.gid ?: 0}") }
@@ -3242,10 +3308,16 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             append(getString(R.string.transfer_question_conflict, q.dstName.ifEmpty { q.srcName }))
             if (q.hasDst) {
                 append("\n\n")
-                append("existing: ").append(Format.size(q.dstSize))
-                q.dstMtimeNs?.let { append(", ").append(Format.date(it)) }
-                append("\nnew: ").append(Format.size(q.srcSize))
-                q.srcMtimeNs?.let { append(", ").append(Format.date(it)) }
+                append(
+                    dev.blazer.files.logic.DisplayFormats.conflictSides(
+                        q.dstSize,
+                        q.dstMtimeNs?.let { it / 1_000_000 },
+                        q.srcSize,
+                        q.srcMtimeNs?.let { it / 1_000_000 },
+                        size = { Format.size(it) },
+                        date = { Format.dateExact(it * 1_000_000, seconds = true) },
+                    )
+                )
             }
         }
         QuestionRecord.Q_INTO_ITSELF ->

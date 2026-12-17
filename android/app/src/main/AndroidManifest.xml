@@ -30,6 +30,14 @@
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="false" />
 
+        <!-- The Settings page (round 5): opened from the browser's ⋮ menu only.
+             Same configChanges as PaneActivity: a rotation keeps the page and
+             its open dialog (the page re-lays itself out). -->
+        <activity
+            android:name=".ui.SettingsActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="false" />
+
         <service
             android:name=".ui.TransferService"
             android:exported="false"

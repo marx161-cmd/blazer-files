@@ -1059,7 +1059,7 @@ class SorterUi(
                 .map { MiniJson.obj(it) }
             // S3: a scheduled run that could not start is never silent
             val failed = SorterSchedules.failures(ctx).map { (at, rule, why) ->
-                ctx.getString(R.string.sorter_history_sched_failed, Format.date(at * 1_000_000L), rule.ifEmpty { "schedule" }, why)
+                ctx.getString(R.string.sorter_history_sched_failed, Format.dateExact(at * 1_000_000L), rule.ifEmpty { "schedule" }, why)
             }
             // item 2 (review 5): files left in the trash are counted up front
             val keptTotal = keptCount(runs)
@@ -1085,7 +1085,7 @@ class SorterUi(
                             val gone = MiniJson.long(r["kept_gone"])
                             if (gone > 0) append("⚠ ").append(ctx.getString(R.string.sorter_history_kept_gone, gone)).append("\n")
                             append(MiniJson.str(r["rule_name"]).ifEmpty { "run" })
-                            append(" · ").append(Format.date(id * 1_000_000L))
+                            append(" · ").append(Format.dateExact(id * 1_000_000L))
                             val op = MiniJson.str(r["op"]).let { if (it == "trash") "to trash" else it.ifEmpty { "done" } }
                             append("\n").append(done).append(' ').append(op)
                             val replaced = MiniJson.long(r["replaced"])
@@ -1130,7 +1130,7 @@ class SorterUi(
             ctx.getString(R.string.sorter_kept_item, f.name, f.why ?: ctx.getString(R.string.sorter_kept_why_unknown))
         } + ctx.getString(R.string.sorter_kept_undo_item)
         AlertDialog.Builder(activity)
-            .setTitle(MiniJson.str(run["rule_name"]).ifEmpty { "run" } + " · " + Format.date(MiniJson.long(run["run_id"]) * 1_000_000L))
+            .setTitle(MiniJson.str(run["rule_name"]).ifEmpty { "run" } + " · " + Format.dateExact(MiniJson.long(run["run_id"]) * 1_000_000L))
             .setItems(labels.toTypedArray()) { _, which ->
                 if (which < files.size) keptActions(files[which]) else confirmUndo(run)
             }

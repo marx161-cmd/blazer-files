@@ -53,7 +53,11 @@ object HostRegistry {
     /** Roots already discovered; never triggers provider queries (review N3). */
     @Synchronized
     fun cachedRoots(): List<RootItem> =
-        refs.values.map { RootItem(it.label, pathFor(it.id, ""), it.id, it.authority) }
+        refs.values.map { RootItem(it.label, pathFor(it.id, ""), it.id, it.authority, hostKey = stableKeyOf(it)) }
+
+    /** The provider root's identity, as [stableIds] keys it (Settings root-row order). */
+    private fun stableKeyOf(ref: Ref): String =
+        if (ref.treeUri != null) "tree:${ref.treeUri}" else "root:${ref.authority}:${ref.rootDocId}"
 
     @Synchronized
     fun roots(context: Context): List<RootItem> {

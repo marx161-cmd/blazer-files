@@ -171,10 +171,38 @@ object NetPlaces {
 
     fun defaults(): List<Place> = listOf(COMRADE)
 
-    /** Ids for places the owner adds later; 1 is comrade, 2..99 are reserved. */
-    fun nextId(existing: Collection<Place>): Int =
-        (existing.map { it.id }.filter { it >= FIRST_ADDED_ID }.maxOrNull()
-            ?: (FIRST_ADDED_ID - 1)) + 1
+    /**
+     * The bridge's fallback probe slot of a place is `PROBE_OFFSET + id`
+     * (NetSession, ProviderIo): a new id never lands on the slot of a place
+     * that exists.
+     */
+    const val PROBE_OFFSET = 1000
+
+    /**
+     * Id for a place the owner adds; 1 is comrade, 2..99 are reserved.
+     *
+     * [counter] is the stored "next id" ([PlaceStore]): ids are never handed
+     * out twice, so a removed place's root-row line, favourites, per-folder
+     * sorts, another app's granted document ids (`net<id>:`) — anything keyed
+     * by its id — can never pass to the next place added.  Without a stored
+     * counter (0, a build from before it) it starts after the highest id that
+     * exists.
+     */
+    fun nextId(existing: Collection<Place>, counter: Int = 0): Int {
+        val ids = existing.mapTo(HashSet()) { it.id }
+        val highest = ids.filter { it >= FIRST_ADDED_ID }.maxOrNull() ?: (FIRST_ADDED_ID - 1)
+        var id = maxOf(counter, FIRST_ADDED_ID, highest + 1)
+        // The id is above every existing one, so only `PROBE_OFFSET + existing` can meet it.
+        while (id in ids || (id - PROBE_OFFSET) in ids) id++
+        return id
+    }
+
+    /**
+     * The stored "next id" after [ids] were in use: never lower than it was,
+     * always past every id that exists (first use initialises it from them).
+     */
+    fun counterAfter(stored: Int, ids: Collection<Int>): Int =
+        maxOf(stored, (ids.maxOrNull() ?: 0) + 1, FIRST_ADDED_ID)
 
     /**
      * Parse what the "add / edit place" dialog collected: the protocol, a

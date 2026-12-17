@@ -41,4 +41,9 @@
         android:id="@+id/menu_add_place"
         android:title="@string/net_add_place"
         app:showAsAction="never" />
+    <!-- The Settings page (round 5); removed in the picker. -->
+    <item
+        android:id="@+id/menu_settings"
+        android:title="@string/set_page_title"
+        app:showAsAction="never" />
 </menu>

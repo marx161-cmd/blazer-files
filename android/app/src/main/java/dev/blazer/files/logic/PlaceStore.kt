@@ -22,6 +22,9 @@ object PlaceStore {
     private const val PREFS = "blazer_prefs"
     private const val KEY_ENTRIES = "net_places"
 
+    /** The next place id to hand out (monotonic: a removed place's id is never reused). */
+    private const val KEY_NEXT_ID = "net_place_next_id"
+
     /** Secrets get their own file: nothing lists, dumps or exports it by accident. */
     private const val SECRETS = "blazer_secrets"
     private const val SECRET_PREFIX = "place_"
@@ -47,20 +50,33 @@ object PlaceStore {
         val places = NetPlaces.decodeAll(entries(context)).toMutableList()
         val index = places.indexOfFirst { it.id == place.id }
         if (index >= 0) places[index] = place else places.add(place)
-        write(context, places)
+        write(context, places, places.map { it.id })
     }
 
     /**
      * Remove one of the owner's places and forget its secret.  The secret goes
-     * first: a removed place's password must not outlive it or be reachable if
-     * the id is ever handed out again.
+     * first: a removed place's password must not outlive it.  The stored
+     * counter moves past the removed id in the same write, so the id is never
+     * handed out again ([nextId]).
      */
     fun remove(context: Context, id: Int) {
         setSecret(context, id, null)
         val places = NetPlaces.decodeAll(entries(context)).toMutableList()
+        val used = places.map { it.id } + id
         if (!places.removeAll { it.id == id }) return
-        write(context, places)
+        write(context, places, used)
     }
+
+    /**
+     * The id for a new place: past the stored counter and every id in the
+     * store, never one a removed place had (its secret, root-row line and
+     * favourites stay with it).  Not reserved until [save] writes the place.
+     */
+    fun nextId(context: Context): Int = NetPlaces.nextId(places(context), storedCounter(context))
+
+    /** The stored counter, 0 when absent or of a wrong type (read defensively). */
+    private fun storedCounter(context: Context): Int =
+        (runCatching { prefs(context).all[KEY_NEXT_ID] }.getOrNull() as? Int) ?: 0
 
     /** The password or key passphrase of a place, or null when it has none. */
     fun secret(context: Context, id: Int): String? =
@@ -86,9 +102,12 @@ object PlaceStore {
             else -> emptyList()
         }
 
-    private fun write(context: Context, places: List<Place>) {
+    /** The places and the counter past [usedIds], in one write. */
+    private fun write(context: Context, places: List<Place>, usedIds: List<Int>) {
+        val counter = NetPlaces.counterAfter(storedCounter(context), usedIds)
         prefs(context).edit()
             .putString(KEY_ENTRIES, places.joinToString("\n") { NetPlaces.encode(it) })
+            .putInt(KEY_NEXT_ID, counter)
             .apply()
     }
 

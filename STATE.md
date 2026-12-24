@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-24 20:36 by Claude Code (tree layer colours). Before: 2026-12-24 20:15 (built-in viewers: pictures with swipe, text, Markdown; paste crash guard). Before: 2026-12-24 19:40 (provider honours the caller's projection: Acode fix). Before: 2026-12-17 02:50 (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
+Last updated: 2026-12-24 21:05 by Claude Code (fonts from Lawnchair + second layer-colour ramp). Before: 2026-12-24 20:36 (tree layer colours). Before: 2026-12-24 20:15 (built-in viewers: pictures with swipe, text, Markdown; paste crash guard). Before: 2026-12-24 19:40 (provider honours the caller's projection: Acode fix). Before: 2026-12-17 02:50 (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -24,7 +24,58 @@ that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
 
-## Tree layer colours (2026-12-24 20:36) — INSTALLED, pushed
+## Fonts from Lawnchair + layer colours, second ramp (2026-12-24 21:05) — INSTALLED, pushed
+
+**Fonts (`7721ea3`).** Owner 12-24: no font picker in Blazer; Lawnchair stays THE place where fonts are chosen
+and Blazer follows it. (A first design with an own font library / picker was dropped before any code.)
+- **Role table** (`logic/TextRoles.kt`, one place to change): places / root rows (tree layer 0) = Lawnchair's
+  `pref_fontHeadingMedium`; EVERYTHING else (deeper layers, grid tile names, second lines, path line, strip
+  labels, toolbar title, dialogs, settings, viewer chrome) = `pref_fontBody`. Heading, body medium and
+  `pref_workspaceFont` are declared, not used. Unset / unreadable / failing role = the system font (Lawnchair
+  itself would draw Google Sans Flex there; owner chose system as the fallback). Text sizes stay Blazer's.
+- **Reading** (`logic/LawnchairFonts.kt` pure, `ui/LawnchairTypefaces.kt`): Lawnchair = `app.lawnchair.nightly`
+  on the phone (`16.Dev.(6bf7100)`, vc 1600020100; the HOME app if it is a Lawnchair, else the first of
+  `app.lawnchair[.nightly|.debug|.play]`). `<dataDir>/shared_prefs/com.android.launcher3.prefs.xml` and
+  `<dataDir>/files/customFonts/<Uri.encode(name)>` are read through Blazer's own root daemon (`blazer-rootd`,
+  same as the Root rows); bundled-asset / resource fonts through `createPackageContext` (no root); system
+  families by name; Google Fonts NOT fetched (system font + log line). No Lawnchair change, no launcher restart.
+- **Cost:** one copy per font in `files/lawnchair_fonts/f_<sha>.font` (+ `roles.txt` manifest for the next cold
+  start, read in `BlazerActivity.onCreate` before any inflation); one Typeface per role, never per row; a
+  custom font is copied only when its name or size changes. Re-read on every Blazer screen's `onResume`
+  (background, root thread); a change redraws views on screen (`TextFonts.refreshTree`), toolbars, rows
+  (`PaneFragment.fontsChanged`) and the Settings page — no restart.
+- **Applying:** XML text views via `ui/FontViewInflater.kt` (theme `viewInflaterClass`: dialog titles /
+  messages / buttons / list items, menus, strip, layouts); code-made ones via `TextFonts.body(...)`;
+  toolbar titles by a walk. The view's own typeface is kept in a tag: with no Lawnchair font the view gets
+  exactly it back (no visual change without Lawnchair). Bold/italic views keep their style on the new face.
+  NOT covered: PhotoPickActivity's code-made labels (they toggle bold themselves), the text viewer's file
+  content (stays monospace on purpose), toasts. Debug info (Settings → Copy debug info) has a "fonts" line.
+- **Phone's Lawnchair right now (read 20:50):** heading `HOMOARAK.TTF`, heading medium `SovietProgram.ttf`,
+  body `SpaceMono-Regular.ttf`, body medium `AtomicAge-Regular.ttf`, workspace `SpaceMono-Regular.ttf` (all
+  custom TTFs). So Blazer: places in Soviet Program, the rest in Space Mono. Nothing falls back today.
+- **Preview:** `~/drop/blazer_fonts_preview.png` (`android/tools/fonts_preview.py <heading-medium.ttf>
+  <body.ttf>`, same files as on the phone by md5). First read on the phone happens when the owner next opens
+  Blazer (it had not run since the install; `files/lawnchair_fonts/` did not exist yet at 21:02).
+
+**Layer colours, second ramp (`7a7a061`).** Owner on `0309f9d`: "too flat and too wide into blue purple".
+Now in his two colours (sampled from his Lawnchair screenshot: keyboard #10F0A0, icons #00B080, red #F00040):
+- Base: 0 `#FF2D55` hot pink-red, 1 `#66FFE8` teal, 2 `#18F2A6` mint, 3 `#0AC77F` emerald, 4 `#00A35E` deep
+  sea-green, held from layer 4 (`LAYER_LAST_DEPTH` 6 -> 4). Hue 171 -> 155, never past cyan; deeper = darker.
+- **Glass values:** `FF466A` (red lifted a little for the white-wallpaper floor), `66FFE8`, `18F2A6`, `0AC77F`,
+  `00A35E`. Dark / OLED: `FF2D55` + the base greens. Light: `E5002C 00806C 066D49 055738 003F24` (extra
+  lightness step per layer so the greens stay apart).
+- Contrast: Glass 4.5:1 over the dark-wallpaper case, 3:1 floor over a white wallpaper (`rowFloors`); other
+  styles 4.5. Unreachable / host-key place: danger icon AND name dimmed to alpha 0x99 (the red is close to DANGER).
+- Preview `~/drop/blazer_layer_colours.png` (regenerated).
+
+- **Installed build:** `7721ea3` (contains both), vc 3700, md5 `bc4d4bb389906265771d718459681147`,
+  23,744,825 B, `/data` update **2026-12-24 21:01:34**. Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-7721ea3-bc4d4bb3.apk`.
+  Way back: `…-0309f9d-675cbaba.apk`.
+- **Tests:** gradle dev + system debug **595** each, 0 fail, 1 skipped (+9 `LawnchairFontsTest`, `LayerColourTest`
+  rewritten for the new ramp); `assembleSystemRelease` + `lintSystemRelease` OK (0 errors). No phone UI used
+  (owner on the phone): the look is his to judge, list in `MISSING.md` §5.
+
+## Tree layer colours (2026-12-24 20:36) — INSTALLED, pushed; ramp REPLACED 21:01 (see above)
 
 Owner 12-24: "a separate colour for each of the layers … red for the root folders, then bright teal … getting darker or
 more blue". Depth = what the tree indents (places / Favourites header / Search header = 0, their children 1, …).

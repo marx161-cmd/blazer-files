@@ -460,8 +460,17 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 ## 5. Built, never tested on the phone
 
-- [ ] Tree layer colours (2026-12-24 20:36, `0309f9d`): look on the phone not seen by Claude (owner judges): places red,
-      children teal, deeper toward blue; check a connecting / unreachable place still reads, ticks + selection visible.
+- [ ] Fonts from Lawnchair (2026-12-24 21:01, `7721ea3`), only the phone's screen can confirm (owner):
+      (1) open Blazer: places (Internal storage, Termux home, comrade…) in Soviet Program, every other row, the
+      second lines, path line, strip labels and toolbar title in Space Mono (one short swap from the system font
+      is possible on this very first start only); (2) a ⋮ menu, a dialog (e.g. New folder) and Settings in Space
+      Mono; (3) change the body font in Lawnchair's settings, come back to Blazer: it follows without a restart;
+      (4) grid view tile names in Space Mono; (5) the picker from another app (e.g. a file attach) the same;
+      (6) long names still ellipsize sensibly in a wide monospace font; (7) Settings → Copy debug info shows the
+      "fonts (Lawnchair)" line with both roles. Not covered on purpose: photo-grid labels, text-viewer content.
+- [ ] Tree layer colours, second ramp (2026-12-24 21:01, `7a7a061`; first ramp `0309f9d` rejected): places hot
+      pink-red, then teal -> mint -> emerald -> deep sea-green; owner judges whether layers 1-4 are clearly apart
+      and the deepest green still reads; an unreachable place = danger icon + dimmed name.
 - [ ] Round 5 Settings page (2026-12-17, branch `round5-settings`), not run on the phone. Checks:
       (1) ⋮ → Settings opens in the theme's look (Glass: wallpaper behind); the picker's ⋮ has no
       Settings; (2) Date format ISO → back: rows show `2026-12-17 10:05`; Relative → "3 h ago";

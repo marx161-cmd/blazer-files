@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-24 20:15 by Claude Code (built-in viewers: pictures with swipe, text, Markdown; paste crash guard). Before: 2026-12-24 19:40 (provider honours the caller's projection: Acode fix). Before: 2026-12-17 02:50 (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
+Last updated: 2026-12-24 20:36 by Claude Code (tree layer colours). Before: 2026-12-24 20:15 (built-in viewers: pictures with swipe, text, Markdown; paste crash guard). Before: 2026-12-24 19:40 (provider honours the caller's projection: Acode fix). Before: 2026-12-17 02:50 (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -23,6 +23,31 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Tree layer colours (2026-12-24 20:36) — INSTALLED, pushed
+
+Owner 12-24: "a separate colour for each of the layers … red for the root folders, then bright teal … getting darker or
+more blue". Depth = what the tree indents (places / Favourites header / Search header = 0, their children 1, …).
+- **Rule:** `GlassPalette.layerColor(style, depth)` (one-place edit): `layerBase` = depth 0 `LAYER_RED` #FF4B3A (warm
+  tomato, hue ~6 deg; not DANGER #FF0062), depth 1 TEAL #66FFE8, depths 2..6 walk in HSV to hue 240 / sat 0.85 / value −0.25,
+  eased t^0.6; depth ≥ 6 = depth 6. Then `readable()` steps HSL lightness (up; LIGHT: down) until MIN_TEXT_CONTRAST over
+  `rowBackgrounds(style)` (Glass: row over white AND black wallpaper). SYSTEM resolves to LIGHT / DARK by night mode.
+- **Glass values (0..6):** FF8C81 (the red lifted to salmon by the white-wallpaper worst case), 66FFE8, 46B9E7, 81B3E8,
+  95AEE8, A0ACEE, A7A7F2. Dark: FF4B3A 66FFE8 46B9E7 3887DA 567EDA 6477E3 7272EA. Light: E21400 00806C 157AA3 2575C9
+  2D5ED0 243CC7 1D1DBF. Glass layers 4-6 are close to each other (pale periwinkle) — the price of the white-wallpaper rule.
+- **What is coloured:** tree row type icon (tint; thumbnails unchanged) + name. Link / size / date / status lines keep
+  the secondary colour. Unreachable / host-key place: icon keeps the danger colour (`tokens.danger`), name layer colour;
+  connecting: layer colour at alpha 0x99. Selection background, ticks, current-folder highlight unchanged. Choice in
+  `logic/TreeRowTint.kt`, used by `ui/TreeAdapter.tintOf`. The picker uses the same tree (PaneFragment) → same colours.
+  Grid (`GridAdapter`, still `TreeAdapter.rootTint`), viewers, dialogs, strip unchanged. No new setting.
+- **Preview:** `~/drop/blazer_layer_colours.png` from `android/tools/layer_colours_preview.py`, which reads
+  `app/build/layer-colours.txt` written by `LayerColourTest` (exact Kotlin ints). Phone screen NOT looked at (owner
+  was using the phone; no UI test by rule) — he judges the look.
+- **Installed build:** `0309f9d`, vc 3700, md5 `675cbaba95071db2b5e6c07f80a48800`, 23,711,865 B, `/data` update
+  2026-12-24 **20:36:04**. Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-0309f9d-675cbaba.apk`. Way back:
+  `…-d556c68-a82f5d3b.apk`.
+- **Tests:** gradle dev + system debug **586** each, 0 fail, 1 skipped (+7 `LayerColourTest`); `assembleSystemRelease`
+  + `lintSystemRelease` OK.
 
 ## Built-in viewers (2026-12-24 20:15) — INSTALLED, pushed
 

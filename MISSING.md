@@ -460,6 +460,8 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 ## 5. Built, never tested on the phone
 
+- [ ] Tree layer colours (2026-12-24 20:36, `0309f9d`): look on the phone not seen by Claude (owner judges): places red,
+      children teal, deeper toward blue; check a connecting / unreachable place still reads, ticks + selection visible.
 - [ ] Round 5 Settings page (2026-12-17, branch `round5-settings`), not run on the phone. Checks:
       (1) ⋮ → Settings opens in the theme's look (Glass: wallpaper behind); the picker's ⋮ has no
       Settings; (2) Date format ISO → back: rows show `2026-12-17 10:05`; Relative → "3 h ago";

@@ -328,6 +328,13 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 ## 3. Provider / picker contract
 
+- [x] Honour the caller's projection (2026-12-24, `5c75ad7`): every query (roots, document, all
+      child listings, Immich search) returns exactly the requested columns in their order (unfilled =
+      null; none asked = the default columns). Before, column 0 was always `document_id`, so AndroidX
+      `DocumentFile` (canWrite / exists / isDirectory ..., one column, reads column 0) failed on
+      every granted tree: Acode said "No write permission" on a folder picked through Blazer.
+      Phone-checked with `content query --projection`. Acode itself: owner to test.
+
 - [~] Append (`wa`) on network places. 2026-12-16 round 3 (`0e59bde`): SFTP done in fs-net and the
       core's refusal lifted for SFTP (proven against a throwaway OpenSSH). **Still to do:** the Kotlin
       refusal `provider/DocumentOps.kt:368-373` `appendProblem` (refuses every `Kind.NETWORK`) must let
@@ -342,6 +349,11 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 - [ ] Time limit for provider network calls (unverified). S
 
 ## 4. Known defects
+
+- [ ] Paste crash seen in the phone's crash log (2026-12-23 06:14, owner's own use, found 12-24):
+      `IllegalStateException: a network location needs its place spec` at
+      `logic/PaneLocation.toBridge` (`PaneLocation.kt:54`) from `PaneActivity.onPasteRequested`
+      (`PaneActivity.kt:1494`, the confirm dialog's click). Not investigated. S
 
 - [x] Recent list: `/sdcard` labelled "0", Device root / Immich both "/" (2026-12-16 round 4:
       root-row label rule); hidden pane re-recorded at the top / listed first at start (round 4:

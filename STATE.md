@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-17 02:50 by Claude Code (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
+Last updated: 2026-12-24 19:40 by Claude Code (provider honours the caller's projection: Acode fix). Before: 2026-12-17 02:50 (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -23,6 +23,26 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Provider projection fix (2026-12-24 19:40) — INSTALLED, pushed
+
+- **Bug (owner, Acode 1.13.10):** "No write permission" on a folder picked through Blazer although the
+  tree grant was read+write. AndroidX `DocumentFile.canWrite()` queries `{mime_type}` / `{flags}` alone and
+  reads column 0; our provider ignored the projection and always put `document_id` first.
+- **Fix (`5c75ad7`):** `projectedColumns` + `projectRow` (bottom of `provider/BlazerDocumentsProvider.kt`);
+  queryRoots, queryDocument, local / apps / core (root, tmp, network, Immich) listings and Immich search
+  answer with exactly the requested columns (unfilled = null, none asked = the old defaults). The provider
+  sets no cursor extras or notification URI, so there was nothing else to carry. Test: `ProjectionTest`.
+- **Installed build:** `5c75ad7`, vc 3700, md5 `d44f920b…` (`/data` update, 19:36:32).
+  Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-5c75ad7-d44f920b.apk`. Way back: `…-4ebd5dd-0228090c.apk`.
+- **Phone PASS:** `content query --projection flags` → `flags=76` only (before: all six columns);
+  `mime_type` → one column; no projection → six columns; children of termux / root / tmp / apps / net1 /
+  net101 with a projection → those columns; roots with `title:flags` → two columns. Browser + folder
+  picker (OPEN_DOCUMENT_TREE) list on the hidden display; no new crash.
+- **Not proven:** Immich search through `content query` returns "No result found" with AND without a
+  projection (no error in logcat), so search is covered by code + the shared listing only. Acode = owner.
+- **Tests:** gradle dev + system debug 559 run each, 0 fail, 1 skipped.
+- **Found in the crash log, not fixed:** paste crash 2026-12-23 06:14 (`MISSING.md` §4 top line).
 
 ## Hardening pass before the owner's test days (2026-12-17 02:50) — INSTALLED, pushed
 

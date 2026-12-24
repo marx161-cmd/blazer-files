@@ -92,25 +92,19 @@ class BlazerDocumentsProvider : DocumentsProvider() {
     // ------------------------------------------------------------------ roots
 
     override fun queryRoots(projection: Array<out String>?): Cursor {
-        // The projection is deliberately ignored: a caller-supplied projection
-        // would have to be intersected with the columns we actually fill, and
-        // a fixed superset is what the framework reads anyway.
         // A picker refresh is also the moment a newly installed package may
         // appear (rebuild the label sweep) and a place may have been added or
         // removed in the pane (re-read the store).
         invalidateLabels()
         reloadPlaces()
-        val cursor = MatrixCursor(ROOT_COLUMNS)
+        val cursor = MatrixCursor(projectedColumns(projection, ROOT_COLUMNS))
         for (root in DocIds.publishedRoots()) {
             val docId = rootDocId(root)
-            val row = cursor.newRow()
-            row.add(Root.COLUMN_ROOT_ID, docId)
-            row.add(Root.COLUMN_DOCUMENT_ID, docId)
-            row.add(Root.COLUMN_TITLE, root.title)
             // Local files only, and create inside the root only where it is
             // implemented (the `apps:` root lists packages).  A network place
             // answers from its own transport through [rootFlagsOf].
-            row.add(Root.COLUMN_FLAGS, rootFlagsOf(root))
+            val values = listOf(docId, docId, root.title, rootFlagsOf(root)) // ROOT_COLUMNS order
+            cursor.addRow(projectRow(cursor.columnNames, ROOT_COLUMNS, values))
         }
         return cursor
     }
@@ -175,7 +169,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
 
     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
         val doc = published(documentId)
-        val cursor = MatrixCursor(DOCUMENT_COLUMNS, 1)
+        val cursor = documentCursor(projection, 1)
         when (kindOf(doc)) {
             DocIds.Kind.LOCAL -> {
                 val file = fileFor(doc)
@@ -220,17 +214,21 @@ class BlazerDocumentsProvider : DocumentsProvider() {
     ): Cursor {
         val parent = published(parentDocumentId)
         return when (kindOf(parent)) {
-            DocIds.Kind.LOCAL -> childOfLocal(parent)
+            DocIds.Kind.LOCAL -> childOfLocal(parent, projection)
             // `apps:` lists the packages; `apps:<pkg>` lists inside the package.
             DocIds.Kind.SYNTHETIC ->
-                if (parent.pkg == null) appsChildren() else coreChildren(parent, rootLocation(parent))
-            DocIds.Kind.SYSTEM_ROOT -> coreChildren(parent, rootLocation(parent))
-            DocIds.Kind.NETWORK -> coreChildren(parent, netLocation(parent))
+                if (parent.pkg == null) {
+                    appsChildren(projection)
+                } else {
+                    coreChildren(parent, rootLocation(parent), projection)
+                }
+            DocIds.Kind.SYSTEM_ROOT -> coreChildren(parent, rootLocation(parent), projection)
+            DocIds.Kind.NETWORK -> coreChildren(parent, netLocation(parent), projection)
         }
     }
 
     /** Phase 1: `/storage/emulated/0` and `Download`, read with `java.io.File`. */
-    private fun childOfLocal(parent: DocIds.Doc): Cursor {
+    private fun childOfLocal(parent: DocIds.Doc, projection: Array<out String>?): Cursor {
         val dir = fileFor(parent)
         if (!dir.isDirectory) {
             throw FileNotFoundException("not a directory: ${DocIds.encode(parent)}")
@@ -246,7 +244,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
 
         children.sortWith(CHILD_ORDER)
 
-        val cursor = MatrixCursor(DOCUMENT_COLUMNS, children.size)
+        val cursor = documentCursor(projection, children.size)
         for (child in children) {
             // The same containment rule openDocument applies: a symlink whose
             // target is outside the root is not listed, so its target's type,
@@ -274,13 +272,13 @@ class BlazerDocumentsProvider : DocumentsProvider() {
      * Labels come from one [sweepLabels] call for the whole list (never a query
      * per child); the entry name is used for a package the sweep does not know.
      */
-    private fun appsChildren(): Cursor {
+    private fun appsChildren(projection: Array<out String>?): Cursor {
         val listing = ProviderIo.list(DATA_DATA_LOCATION, SORT_NAME, false, true)
         val model = listing.value
             ?: throw FileNotFoundException(
                 "cannot list: ${DocIds.encodeApps(null, null)}${listing.reason}${sessionNote()}"
             )
-        val cursor = MatrixCursor(DOCUMENT_COLUMNS, model.positions)
+        val cursor = documentCursor(projection, model.positions)
         for (position in 0 until model.positions) {
             val index = model.entryIndexAt(position)
             if (index < 0 || !model.isDir(index)) continue
@@ -309,7 +307,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
     }
 
     /** Children of a core-served directory, listed through the core. */
-    private fun coreChildren(parent: DocIds.Doc, location: ByteArray): Cursor {
+    private fun coreChildren(parent: DocIds.Doc, location: ByteArray, projection: Array<out String>?): Cursor {
         // An Immich folder keeps the server's order: newest first in the
         // timeline and albums, relevance in a search (the photo grid and any
         // other picker show it as served); everything else by name.
@@ -319,7 +317,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
             ?: throw FileNotFoundException(
                 "cannot list: ${DocIds.encode(parent)}${listing.reason}${sessionNote(parent)}"
             )
-        val cursor = MatrixCursor(DOCUMENT_COLUMNS, model.positions)
+        val cursor = documentCursor(projection, model.positions)
         for (position in 0 until model.positions) {
             val index = model.entryIndexAt(position)
             if (index < 0) continue
@@ -493,11 +491,11 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         val key = DocIds.decode(rootId).getOrNull()?.rootId ?: rootId
         val place = netPlaces[key]?.takeIf { it.isImmich }
             ?: throw UnsupportedOperationException("search is not supported in $rootId")
-        val path = ImmichRules.searchPath(query) ?: return MatrixCursor(DOCUMENT_COLUMNS, 0)
+        val path = ImmichRules.searchPath(query) ?: return documentCursor(projection, 0)
         val encoded = DocUri.netDocumentIdAt(place, path.toByteArray(Charsets.UTF_8))
             ?: throw FileNotFoundException("cannot address the search for '$query'")
         val folder = published(encoded)
-        return coreChildren(folder, netLocation(folder))
+        return coreChildren(folder, netLocation(folder), projection)
     }
 
     /**
@@ -1274,9 +1272,8 @@ class BlazerDocumentsProvider : DocumentsProvider() {
         size: Long?,
         mtimeMs: Long?,
     ) {
-        val row = cursor.newRow()
-        // One slot per column, in order: `add` appends, so the count and the
-        // order are the whole contract (see documentRowValues).
+        // The six values come in DOCUMENT_COLUMNS order (see documentRowValues)
+        // and are laid out for the cursor's own columns by [projectRow].
         // Named arguments on purpose: `mtimeMs` and `size` are both `Long?`, and
         // swapping them would compile and silently mis-fill two columns.
         val kind = kindOf(doc)
@@ -1294,7 +1291,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
                 size = size,
                 flags = ImmichRules.documentFlags(mime == Document.MIME_TYPE_DIR, path, netWrites),
             )
-            for (value in values) row.add(value)
+            cursor.addRow(projectRow(cursor.columnNames, DOCUMENT_COLUMNS, values))
             return
         }
         val values = documentRowValues(
@@ -1315,8 +1312,15 @@ class BlazerDocumentsProvider : DocumentsProvider() {
                 netWrites = netWrites,
             ) or DocumentOps.thumbnailFlag(kind, mime),
         )
-        for (value in values) row.add(value)
+        cursor.addRow(projectRow(cursor.columnNames, DOCUMENT_COLUMNS, values))
     }
+
+    /**
+     * The cursor every document query (one document, children, search) answers
+     * with: the caller's projection, or [DOCUMENT_COLUMNS] when it gave none.
+     */
+    private fun documentCursor(projection: Array<out String>?, rows: Int): MatrixCursor =
+        MatrixCursor(projectedColumns(projection, DOCUMENT_COLUMNS), rows)
 
     private fun mimeOf(file: File): String =
         if (file.isDirectory) Document.MIME_TYPE_DIR else mimeOfName(file.name)
@@ -1399,6 +1403,7 @@ class BlazerDocumentsProvider : DocumentsProvider() {
  * The six values of one document row, in [BlazerDocumentsProvider.DOCUMENT_COLUMNS]
  * order, with unknown values kept as `null` in their own slot.
  *
+ * The provider lays these out for the caller's projection with [projectRow].
  * `MatrixCursor` rows are positional: `RowBuilder.add(Object)` appends to the
  * next slot, so a skipped value shifts every later one.  Building the row as a
  * fixed-length list makes that impossible — omitting `COLUMN_LAST_MODIFIED`
@@ -1423,6 +1428,27 @@ internal fun documentRowValues(
     mtimeMs, // COLUMN_LAST_MODIFIED (null = unknown)
     size, // COLUMN_SIZE (null for directories / unknown)
 )
+
+/**
+ * The columns a query answers with: exactly the caller's [projection], in its
+ * order, or [defaults] when it passed none.  The projection is honoured because
+ * AndroidX `DocumentFile` asks for one column at a time and reads column 0.
+ */
+internal fun projectedColumns(projection: Array<out String>?, defaults: Array<String>): Array<String> =
+    projection?.let { arrayOf(*it) } ?: defaults
+
+/**
+ * One row of [values] (given in [defaults] order) laid out for [columns]: each
+ * column gets the value of the default column with its name, and a column the
+ * provider does not fill gets `null`.
+ */
+internal fun projectRow(columns: Array<String>, defaults: Array<String>, values: List<Any?>): Array<Any?> {
+    require(values.size == defaults.size) { "one value per default column" }
+    return Array(columns.size) { i ->
+        val slot = defaults.indexOf(columns[i])
+        if (slot < 0) null else values[slot]
+    }
+}
 
 /**
  * The MIME type our provider reports for a file name; the pane's Open and

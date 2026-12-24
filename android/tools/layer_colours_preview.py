@@ -19,16 +19,14 @@ OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.home() / "drop/blazer_lay
 ROWS = [
     (0, "Favourites", "7 folders", True),
     (0, "Internal storage", "", True),
-    (0, "comrade", "connected", True),
-    (1, "tmp", "24/12/2026 20:25", True),
-    (1, "platform-tools", "22 items  23/12/2026 20:27", True),
-    (2, "lib64", "23/12/2026 20:27", True),
-    (2, "blazer-bp4a.251205.006.a4", "0 items  05/01/2026 07:06", True),
-    (3, "proto11.ec.bin", "1.0 MB  08/08/2026 01:28", False),
-    (4, "layer 4", "", True),
-    (5, "layer 5", "", True),
-    (6, "layer 6 (last)", "", True),
-    (7, "layer 7 = 6", "", False),
+    (0, "Termux home", "uid 0 via blazer-rootd", True),
+    (1, "tmp", "13 items  24/12/2026 20:23", True),
+    (1, "shaders", "400 items  23/12/2026 04:43", True),
+    (2, "backdrops", "26 items  07/12/2026 04:30", True),
+    (2, "Old", "54 items  22/11/2026 06:29", True),
+    (3, "worms-fable-v7.glsl", "71.0 KB  19/10/2026 06:04", False),
+    (4, "layer 4 (last)", "", True),
+    (5, "layer 5 = 4", "", False),
 ]
 
 SECONDARY = {"GLASS": 0xD6F0F5, "LIGHT": 0x5F6368, "DARK": 0xB7CDD4, "OLED": 0xA9C1C8}
@@ -61,7 +59,7 @@ def font(size):
 def main():
     colours, bgs = load()
     columns = [("GLASS", bgs["GLASS"][1], "Glass, dark wallpaper"),
-               ("GLASS", bgs["GLASS"][0], "Glass, WHITE wallpaper (worst case)"),
+               ("GLASS", bgs["GLASS"][0], "Glass, WHITE wallpaper (3:1 floor)"),
                ("LIGHT", bgs["LIGHT"][0], "Light"),
                ("DARK", bgs["DARK"][0], "Dark (and System at night)"),
                ("OLED", bgs["OLED"][0], "OLED")]

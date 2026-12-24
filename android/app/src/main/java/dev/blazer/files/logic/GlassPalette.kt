@@ -211,32 +211,40 @@ object GlassPalette {
 
     // -- Tree layer colours ---------------------------------------------------
     //
-    // Owner 2026-12-24: one colour per tree layer.  Layer 0 (the places) red,
-    // layer 1 the bright teal, then step by step toward blue (hue 240) and a little
-    // darker; from LAYER_LAST_DEPTH on every deeper row keeps the last colour.
-    // Each colour is then lifted (dark styles) or lowered (light style) in HSL
-    // lightness, hue kept, until it reaches MIN_TEXT_CONTRAST over the style's
-    // row background, so deep layers never become unreadable.
+    // Owner 2026-12-24: one colour per tree layer, inside his two-colour world
+    // (the hot pink-red and the teal / mint green of his launcher and keyboard;
+    // nothing blue or purple).  Layer 0 (the places) red, layer 1 the bright
+    // teal, then mint -> emerald -> deep sea-green: each step DEEPER (darker,
+    // still saturated), hue moving from teal toward green, never past cyan.
+    // From LAYER_LAST_DEPTH on every deeper row keeps the last colour.  Each
+    // colour is then lifted (dark styles) or lowered (light style) in HSL
+    // lightness, hue kept, until it is readable over the style's row
+    // background(s) ([rowFloors]).
+    // (The first ramp, 12-24 20:36, walked toward blue: rejected as too flat and too blue.)
 
     /**
-     * Layer 0.  A warm tomato red (hue ~6 deg), deliberately not the hot
-     * magenta-red DANGER (hue ~337 deg) that Delete and an unreachable place use.
+     * Layer 0: the hot pink-red of his path line and red keyboard keys (hue
+     * ~349 deg).  Close to DANGER (#FF0062), so an unreachable place is marked
+     * by more than colour: danger icon AND a dimmed name ([TreeRowTint]).
      */
-    const val LAYER_RED = 0xFFFF4B3A.toInt()
+    const val LAYER_RED = 0xFFFF2D55.toInt()
+
+    /** Layers 1.. before the contrast rule: teal, mint, emerald, deep sea-green (HSV). */
+    private val LAYER_GREENS = intArrayOf(
+        TEAL, // 1: #66FFE8, hue ~171
+        0xFF18F2A6.toInt(), // 2: mint, hue ~159 (his keyboard letters #10F0A0)
+        0xFF0AC77F.toInt(), // 3: emerald, hue ~157 (his status icons #00B080)
+        0xFF00A35E.toInt(), // 4: deep sea-green, hue ~155
+    )
 
     /** The deepest layer that still changes colour. */
-    const val LAYER_LAST_DEPTH = 6
+    const val LAYER_LAST_DEPTH = 4
 
-    /** Where the teal-to-blue walk ends (HSV hue, saturation, value). */
-    private const val LAYER_BLUE_HUE = 240f
-    private const val LAYER_BLUE_SAT = 0.85f
-    private const val LAYER_VALUE_DROP = 0.25f
+    /** Light style: extra HSL lightness drop per layer below 1. */
+    private const val LIGHT_LAYER_STEP = 0.045f
 
-    /**
-     * Ease-out of the walk (t^0.6): the first steps move furthest, so layer 2
-     * is already clearly bluer than the teal of layer 1.
-     */
-    private const val LAYER_EASE = 0.6
+    /** Glass over a WHITE wallpaper (not his real case; the row scrim helps there): a weaker floor. */
+    const val GLASS_WHITE_FLOOR = 3.0
 
     /** Light or dark when the stored style is "follow system". */
     fun resolve(style: Style, night: Boolean): Style =
@@ -253,18 +261,24 @@ object GlassPalette {
         else listOf(onRowBg(t, composite(t.panel, BLACK_WALLPAPER)))
     }
 
-    /** The ramp before the contrast rule: red, teal, then toward blue. */
+    /**
+     * Each row background with the contrast a layer colour must reach on it:
+     * MIN_TEXT_CONTRAST everywhere, except Glass over a white wallpaper
+     * ([GLASS_WHITE_FLOOR]); Glass over a dark wallpaper (his real case)
+     * keeps the full 4.5.
+     */
+    fun rowFloors(style: Style): List<Pair<Int, Double>> {
+        val t = tokensFor(style)
+        return if (t.translucent) listOf(
+            onRowBg(t, WHITE_WALLPAPER) to GLASS_WHITE_FLOOR,
+            onRowBg(t, BLACK_WALLPAPER) to MIN_TEXT_CONTRAST,
+        ) else rowBackgrounds(style).map { it to MIN_TEXT_CONTRAST }
+    }
+
+    /** The ramp before the contrast rule: red, then teal toward deep green. */
     fun layerBase(depth: Int): Int {
         val d = depth.coerceIn(0, LAYER_LAST_DEPTH)
-        if (d == 0) return LAYER_RED
-        if (d == 1) return TEAL
-        val teal = toHsv(TEAL)
-        val t = Math.pow((d - 1).toDouble() / (LAYER_LAST_DEPTH - 1), LAYER_EASE).toFloat()
-        return fromHsv(
-            teal[0] + (LAYER_BLUE_HUE - teal[0]) * t,
-            teal[1] + (LAYER_BLUE_SAT - teal[1]) * t,
-            teal[2] - LAYER_VALUE_DROP * t,
-        )
+        return if (d == 0) LAYER_RED else LAYER_GREENS[d - 1]
     }
 
     /** The colour of a tree row's icon and name at [depth] (0 = the places). */
@@ -276,13 +290,25 @@ object GlassPalette {
     private val layerCache: IntArray by lazy {
         IntArray(Style.values().size * (LAYER_LAST_DEPTH + 1)) { key ->
             val style = Style.values()[key / (LAYER_LAST_DEPTH + 1)]
-            readable(layerBase(key % (LAYER_LAST_DEPTH + 1)), rowBackgrounds(style), style == Style.LIGHT)
+            val depth = key % (LAYER_LAST_DEPTH + 1)
+            val c = readable(layerBase(depth), rowFloors(style), style == Style.LIGHT)
+            // Light: the darkening above pulls the greens together, so deeper
+            // layers step further down in lightness (still dark-on-light, still more contrast).
+            if (style == Style.LIGHT && depth >= 2) {
+                val hsl = toHsl(c)
+                fromHsl(hsl[0], hsl[1], (hsl[2] - LIGHT_LAYER_STEP * (depth - 1)).coerceAtLeast(0.08f))
+            } else c
         }
     }
 
-    /** Step the HSL lightness (hue and saturation kept) until every background passes. */
-    fun readable(base: Int, backgrounds: List<Int>, darken: Boolean): Int {
-        fun ok(c: Int) = backgrounds.all { contrast(c, it) >= MIN_TEXT_CONTRAST }
+    /** Step the HSL lightness (hue and saturation kept) until every background passes MIN_TEXT_CONTRAST. */
+    fun readable(base: Int, backgrounds: List<Int>, darken: Boolean): Int =
+        readable(base, backgrounds.map { it to MIN_TEXT_CONTRAST }, darken)
+
+    /** Step the HSL lightness (hue and saturation kept) until every background reaches its floor. */
+    @JvmName("readableFloors")
+    fun readable(base: Int, floors: List<Pair<Int, Double>>, darken: Boolean): Int {
+        fun ok(c: Int) = floors.all { (bg, min) -> contrast(c, bg) >= min }
         if (ok(base)) return base
         val hsl = toHsl(base)
         var l = hsl[2]

@@ -12,7 +12,7 @@ import java.io.File
 
 /**
  * Tree layer colours (owner 2026-12-24): places red, their children the bright
- * teal, then toward blue; every layer readable over its style's row background.
+ * teal, then mint -> emerald -> deep sea-green (second ramp: no blue); every layer readable.
  * Also writes `app/build/layer-colours.txt` for the preview picture
  * (`tools/layer_colours_preview.py`), so the picture uses exactly these ints.
  */
@@ -29,26 +29,35 @@ class LayerColourTest {
             assertEquals(style.name, GlassPalette.TEAL, GlassPalette.layerColor(style, 1))
         }
         assertEquals(GlassPalette.LAYER_RED, GlassPalette.layerColor(Style.DARK, 0))
-        // Layer red is a red (hue within 20 deg of 0) and not the danger colour.
+        // Layer red is the owner's hot pink-red (hue 330..360), saturated, and not DANGER itself.
         for (style in Style.values()) {
-            val h = GlassPalette.toHsv(GlassPalette.layerColor(style, 0))[0]
-            assertTrue("$style red hue $h", h < 20f || h > 340f)
+            val hsv = GlassPalette.toHsv(GlassPalette.layerColor(style, 0))
+            assertTrue("$style red hue ${hsv[0]}", hsv[0] > 330f)
+            assertTrue("$style red saturation ${hsv[1]}", hsv[1] > 0.6f)
             assertNotEquals(GlassPalette.DANGER, GlassPalette.layerColor(style, 0))
         }
-        val dangerHue = GlassPalette.toHsv(GlassPalette.DANGER)[0]
-        val redHue = GlassPalette.toHsv(GlassPalette.LAYER_RED)[0]
-        assertTrue("layer red $redHue vs danger $dangerHue", (redHue + 360f - dangerHue) % 360f > 25f)
     }
 
     @Test
-    fun hueWalksFromTealTowardBlueAndClamps() {
+    fun rampMovesFromTealTowardGreenGetsDeeperNeverPastCyan() {
         for (style in Style.values()) {
-            var prev = -1f
+            var prev = 999f
             for (d in 1..GlassPalette.LAYER_LAST_DEPTH) {
-                val h = GlassPalette.toHsv(GlassPalette.layerColor(style, d))[0]
-                assertTrue("$style depth $d hue $h after $prev", h > prev + 3f)
-                assertTrue("$style depth $d hue $h", h in 165f..245f)
-                prev = h
+                val hsv = GlassPalette.toHsv(GlassPalette.layerColor(style, d))
+                assertTrue("$style depth $d hue ${hsv[0]} after $prev", hsv[0] < prev)
+                // Teal (~171) down to green (~150): never past cyan (180), never blue.
+                assertTrue("$style depth $d hue ${hsv[0]}", hsv[0] in 145f..175f)
+                assertTrue("$style depth $d saturation ${hsv[1]}", hsv[1] > 0.55f)
+                prev = hsv[0]
+            }
+            // Deeper = darker on the dark styles (and the Light ramp stays dark-on-light).
+            if (style != Style.LIGHT && style != Style.SYSTEM) {
+                var lum = 2.0
+                for (d in 1..GlassPalette.LAYER_LAST_DEPTH) {
+                    val now = GlassPalette.relativeLuminance(GlassPalette.layerColor(style, d))
+                    assertTrue("$style luminance at $d: $now after $lum", now < lum - 0.03)
+                    lum = now
+                }
             }
             val last = GlassPalette.layerColor(style, GlassPalette.LAYER_LAST_DEPTH)
             for (d in GlassPalette.LAYER_LAST_DEPTH..40) assertEquals(last, GlassPalette.layerColor(style, d))
@@ -69,10 +78,12 @@ class LayerColourTest {
         for (style in Style.values()) for (d in 0..10) {
             val c = GlassPalette.layerColor(style, d)
             assertEquals(0xFF, GlassPalette.alpha(c))
-            for (bg in GlassPalette.rowBackgrounds(style)) {
+            for ((bg, min) in GlassPalette.rowFloors(style)) {
                 val r = GlassPalette.contrast(c, bg)
-                assertTrue("$style depth $d ${hex(c)} on ${hex(bg)} = $r", r >= GlassPalette.MIN_TEXT_CONTRAST)
+                assertTrue("$style depth $d ${hex(c)} on ${hex(bg)} = $r", r >= min)
             }
+            // The dark case (panel over a black wallpaper, his real one) is always the full 4.5.
+            assertTrue(GlassPalette.rowFloors(style).last().second == GlassPalette.MIN_TEXT_CONTRAST)
         }
         // Light is a dark-on-light ramp; the dark styles are light-on-dark.
         for (d in 0..10) {
@@ -108,12 +119,12 @@ class LayerColourTest {
         }
         val glass = TreeRowTint.of(Style.GLASS, true, 0, NetStates.State.CONNECTED)
         assertEquals(GlassPalette.layerColor(Style.GLASS, 0), glass.icon)
-        // An unreachable / host-key place keeps the danger icon, name in the layer colour.
+        // An unreachable / host-key place: danger icon AND a dimmed name (the red alone is too close).
         for (s in listOf(NetStates.State.UNREACHABLE, NetStates.State.HOST_KEY_CHANGED)) {
             val t = TreeRowTint.of(Style.GLASS, true, 0, s)
             assertEquals(GlassPalette.DANGER, t.icon)
-            assertEquals(GlassPalette.layerColor(Style.GLASS, 0), t.name)
-            assertNotEquals(t.icon, t.name)
+            assertEquals(TreeRowTint.CONNECTING_ALPHA, GlassPalette.alpha(t.name))
+            assertEquals(GlassPalette.layerColor(Style.GLASS, 0) and 0xFFFFFF, t.name and 0xFFFFFF)
         }
         val connecting = TreeRowTint.of(Style.GLASS, true, 0, NetStates.State.CONNECTING)
         assertEquals(TreeRowTint.CONNECTING_ALPHA, GlassPalette.alpha(connecting.icon))

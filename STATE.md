@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-24 19:40 by Claude Code (provider honours the caller's projection: Acode fix). Before: 2026-12-17 02:50 (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
+Last updated: 2026-12-24 20:15 by Claude Code (built-in viewers: pictures with swipe, text, Markdown; paste crash guard). Before: 2026-12-24 19:40 (provider honours the caller's projection: Acode fix). Before: 2026-12-17 02:50 (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -23,6 +23,52 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Built-in viewers (2026-12-24 20:15) — INSTALLED, pushed
+
+Owner decision 12-24: swipe through a folder's pictures inside Blazer; text + Markdown "open and copy" (read-only);
+PDF stays out. Donor = twig (same code base), MaterialFiles only read. No new dependency. Attribution: `android/NOTICE` §6.
+- **Tap now:** picture (jpg jpeg jpe jfif png webp gif bmp heic heif avif, or an `image/` type of those) → own
+  picture viewer; `.md`/`.markdown`… → Markdown viewer (rendered, "Source" toggle); text / code / config (`txt log glsl
+  frag vert comp sh json py rs kt toml yml yaml xml ini conf csv js ts c h cpp java gradle properties` and more, or any
+  `text/*`) → text viewer. Everything else (video, audio, PDF, APK, SVG …) opens in another app as before. Row menu
+  "Open" = the viewer too; **"Open with…" always the app chooser**; tap = ticks mode, picker, archives unchanged.
+  Rule: `logic/ViewerRules.kt` (`kindOf`, `imageGroup`, `loadOrder`, `keep`, `decode`, `blocks`, `copyText`); wiring
+  `PaneFragment.viewerLaunchFor` / `viewerItemOf`, `PaneActivity.onOpenRequested`.
+- **Picture viewer** (`ui/viewer/ImageViewerActivity.kt`, `ZoomableImageView.kt`, `ImageDecode.kt` from twig): the
+  pictures of the tapped one's folder in the pane's own row order (sort / filter / hidden as shown); title = name,
+  "3 / 41"; sideways swipe pages (stops at the ends, toast); pinch, double-tap FIT → CROP → 1:1, pan; decoded to screen
+  size, a BitmapRegionDecoder piece when zoomed past it; bitmap cache = ¼ heap. Animated GIF / WebP ANIMATE (ImageDecoder).
+  Reading (`ui/viewer/ViewerSource.kt`): phone files directly; Termux / root, SFTP / SMB / Immich through the core
+  (`nativeDocOpen/Read`, on `Core.at(kind)` pools) copied into `cacheDir/viewer/` one at a time — current, next,
+  previous only; copies and bitmaps further than 2 away are dropped, all copies deleted when the viewer closes.
+  Limit: a picture over 256 MiB is not copied ("too large"). ⋮ → Open with… / Share. No EXIF info, no delete, no slideshow.
+- **Text viewer** (`ui/viewer/TextViewerActivity.kt`): first **4 MiB** read (note "Showing the first 4.0 MB of
+  11.3 MB" above it), laid out in ~4 K-char blocks in a RecyclerView (opens at once), monospace at the browser's text
+  size, selectable per block; **Copy all** = the whole text read, cut at **200,000 characters** (clipboard binder limit;
+  toast says so). Encoding: BOM → UTF-8 → windows-1252 → ISO-8859-1 (note shows a non-UTF-8 choice).
+  **Markdown**: twig's `MarkdownHtml` (now `logic/MarkdownHtml.kt`, dark switch) in a WebView, JS off, network
+  blocked, no images loaded, links → browser; above 1 M chars shown as text. Copy all copies the Markdown SOURCE.
+- **Paste crash (MISSING §4, 12-23 06:14):** guard, not a root-cause fix: a network folder whose place the pane cannot
+  name (`PaneLocation.netSpec == null`) now refuses paste / copy-move / New with a toast ("This network folder has lost
+  its place …") and logs `blazer-pane: network location without a place: <path>`. Why the place was missing was NOT
+  found (not reproduced); the log line will name the folder next time.
+- **Installed build:** `d556c68`, vc 3700, md5 `a82f5d3ba6fe034ba9763c911f436d1f`, 23,695,481 B, `/data` update
+  2026-12-24 **20:00:13**. Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-d556c68-a82f5d3b.apk`. Way back:
+  `…-5c75ad7-d44f920b.apk`.
+- **Tests:** gradle dev + system debug **579** run each, 0 fail, 1 skipped (+20 `ViewerRulesTest`); `assembleSystemRelease`
+  + `lintSystemRelease` OK. No Rust change.
+- **Phone PASS (hidden display, 20:00–20:12; screenshots `~/drop/blazer_viewers/`):** `/sdcard/blazer-test/viewer`
+  (7 pictures, pane sorted by date): pic4 = "4 / 7", swipe next → pic3 5/7, back ×3 → pic6_big 2/7 (8000×6000 decoded),
+  double-tap ×2 → 1:1 with sharp detail (hi-res region), GIF animates; README.md rendered + Source + Copy all (clipboard
+  = the source, read back through Termux); test.glsl; big.log 11.3 MB opens at once with the 4 MB note, scrolls, Copy all
+  = 200,000 chars; row menu Open with… → app chooser (Snapseed, Aves, MiXplorer …); Termux `shaders/backdrops` (root
+  daemon) bo_sky 5/24, next / back, 15 MB atlas; SFTP comrade `~/tmp/blazer-viewer-test` pic3 3/5, next, back to
+  pic6_big 1/5, cache held only the 3 near copies; picker GET_CONTENT text/*: tap returned the file (no viewer); 0 crashes.
+- **Not run on the phone:** pinch (adb has one pointer; double-tap zoom ran), SMB and Immich pictures (same core
+  read path as SFTP), a search-hit picture, grid-mode tap, a HEIC, a SAF host-tree picture, rotation, the paste guard.
+- **Test data left:** `/sdcard/blazer-test/viewer/` (with `.nomedia`), comrade `~/tmp/blazer-viewer-test/`. The phone
+  clipboard holds the last test copy (200,000 chars of big.log).
 
 ## Provider projection fix (2026-12-24 19:40) — INSTALLED, pushed
 

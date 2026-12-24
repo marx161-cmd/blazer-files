@@ -175,8 +175,18 @@ FilePipe (3.13.0) was never opened on the phone; twig on the phone is 1.18.4.
 Dropped by the owner 2026-12-16 (do not reopen): twig server index / offline
 search of SMB/SFTP data, RAR reading.
 
-Skipped on purpose (twig-only): Markdown/PDF/text viewers, Wi-Fi sharing,
-customizable menus, SQLite editor, NFS.
+Skipped on purpose (twig-only): PDF viewer, Wi-Fi sharing, customizable menus, SQLite editor, NFS.
+(Owner 2026-12-24: picture, text and Markdown viewers are IN — built 12-24, see below; PDF stays out.)
+
+- [x] Built-in viewers (2026-12-24, `d556c68`, from twig): picture viewer with swipe through the folder in pane
+      order, zoom, hi-res region, animated GIF/WebP, all place kinds (phone, Termux/root, SFTP/SMB/Immich via cache
+      copies of current ± 1); read-only text viewer (first 4 MiB, Copy all ≤ 200,000 chars); Markdown rendered
+      (twig's MarkdownHtml, WebView without JS/network) + Source. Open with… unchanged. STATE "Built-in viewers".
+  - [ ] Viewers, not phone-checked: pinch, SMB / Immich pictures, search-hit and grid taps, HEIC, SAF host trees,
+        rotation. S
+  - [ ] Viewers, left out: SVG (twig needs AndroidSVG), relative images inside Markdown (nothing is loaded), text
+        past 4 MiB (only the head; no "load more" / tail for logs), Copy all past 200,000 chars, EXIF / info in the
+        picture viewer, slideshow, delete from the viewer, return to the last viewed picture in the pane. S
 
 ## 2. Sorter (vs FilePipe)
 
@@ -350,10 +360,13 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 ## 4. Known defects
 
-- [ ] Paste crash seen in the phone's crash log (2026-12-23 06:14, owner's own use, found 12-24):
+- [~] Paste crash seen in the phone's crash log (2026-12-23 06:14, owner's own use, found 12-24):
       `IllegalStateException: a network location needs its place spec` at
       `logic/PaneLocation.toBridge` (`PaneLocation.kt:54`) from `PaneActivity.onPasteRequested`
-      (`PaneActivity.kt:1494`, the confirm dialog's click). Not investigated. S
+      (a Move: confirm → destructive confirm → submit). 2026-12-24 `d556c68`: GUARDED — paste, copy/move to a pane
+      and New refuse with a toast when the network folder has no place spec, and log
+      `blazer-pane: network location without a place: <path>`. Root cause (why `placeFor` found no place for a
+      NET folder) NOT found / not reproduced: read that log line after the next occurrence. S
 
 - [x] Recent list: `/sdcard` labelled "0", Device root / Immich both "/" (2026-12-16 round 4:
       root-row label rule); hidden pane re-recorded at the top / listed first at start (round 4:

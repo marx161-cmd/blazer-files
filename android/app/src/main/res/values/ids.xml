@@ -2,4 +2,7 @@
 <resources>
     <!-- The pending thumbnail request of a row's icon (ui/Thumbnails). -->
     <item name="thumb_request" type="id" />
+    <!-- ui/TextFonts: a TextView's text element and the typeface it had before any Lawnchair font. -->
+    <item name="blazer_text_element" type="id" />
+    <item name="blazer_typeface_original" type="id" />
 </resources>

@@ -364,6 +364,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         pathBar = view.findViewById(R.id.path_bar)
         pathText = view.findViewById(R.id.tv_path)
+        TextFonts.apply(pathText, dev.blazer.files.logic.TextRoles.Element.PATH_LINE)
         pathIcon = view.findViewById(R.id.iv_path_icon)
         pathScroll = view.findViewById(R.id.path_scroll)
         pathSegments = view.findViewById(R.id.path_segments)
@@ -1744,12 +1745,12 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
                     setPadding(dp(20), dp(6), dp(8), dp(6))
                 }
                 val texts = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-                texts.addView(TextView(ctx).apply {
+                texts.addView(dev.blazer.files.ui.TextFonts.body(TextView(ctx), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
                     text = entry.name + if (entry.isDir) "/" else ""
                     textSize = 14f
                     setTextColor((activity as? BlazerActivity)?.themeColor(R.attr.blazerText) ?: 0xFFFFFFFF.toInt())
                 })
-                texts.addView(TextView(ctx).apply {
+                texts.addView(dev.blazer.files.ui.TextFonts.body(TextView(ctx), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
                     text = if (entry.kind == Core.KIND_ROOT) "root:${entry.parent.display}" else Core.displayPath(entry.parent.display)
                     textSize = 11f
                     setTextColor((activity as? BlazerActivity)?.themeColor(R.attr.blazerTextSecondary) ?: 0xFFD6F0F5.toInt())
@@ -2256,7 +2257,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         pathSegments.removeAllViews()
         val parts = ArrayList<PathBytes>()
         if (currentDirOrNull() == null) {
-            pathSegments.addView(TextView(requireContext()).apply {
+            pathSegments.addView(dev.blazer.files.ui.TextFonts.body(TextView(requireContext()), dev.blazer.files.logic.TextRoles.Element.PATH_LINE).apply {
                 text = getString(R.string.grid_places)
                 textSize = 12f
                 setTextColor(requireContext().getColor(R.color.white))
@@ -2272,7 +2273,7 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         parts.reverse()
         for ((index, path) in parts.withIndex()) {
-            val tv = TextView(requireContext())
+            val tv = dev.blazer.files.ui.TextFonts.body(TextView(requireContext()), dev.blazer.files.logic.TextRoles.Element.PATH_LINE)
             val label = if (index == 0) "/" else path.name
             tv.text = label
             tv.textSize = 12f
@@ -3305,6 +3306,18 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         fitGrid()
         rebuildRows()
         (if (gridMode) grid else adapter).notifyDataSetChanged()
+    }
+
+    /**
+     * Lawnchair's fonts changed: rows (also the ones cached off screen) and
+     * the path segments are drawn again; views on screen were already redrawn
+     * by [TextFonts.refreshTree].
+     */
+    fun fontsChanged() {
+        if (!isAdded || destroyed || !::adapter.isInitialized) return
+        adapter.notifyDataSetChanged()
+        if (::grid.isInitialized) grid.notifyDataSetChanged()
+        if (segmentsMode && ::pathSegments.isInitialized) renderSegments()
     }
 
     /** The holo setting changed: apply it without recreating the activity. */

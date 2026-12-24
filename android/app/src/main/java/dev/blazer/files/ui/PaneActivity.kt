@@ -465,6 +465,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         }
     }
 
+    override fun onFontsChanged() {
+        if (!::paneA.isInitialized || !::paneB.isInitialized) return
+        for (p in panes()) p.fontsChanged()
+    }
+
     private fun settingsLookNow(): List<Int> = listOf(prefs.theme, prefs.rowHeight, prefs.textSize)
 
     private fun openSettings() {
@@ -869,7 +874,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         val pad = field(R.string.batch_rename_pad, "0", number = true).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
         }
-        val status = TextView(this).apply {
+        val status = dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
             textSize = 12f
             setTextColor(themeColor(R.attr.blazerTextSecondary))
         }
@@ -1779,11 +1784,11 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             )
         }
         val password = passwordField(R.string.archive_password_optional)
-        box.addView(TextView(this).apply {
+        box.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
             text = getString(R.string.archive_compress_to, getString(R.string.picker_many, targets.size), folder.label())
         })
         box.addView(name)
-        box.addView(TextView(this).apply { text = getString(R.string.archive_format) })
+        box.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply { text = getString(R.string.archive_format) })
         box.addView(spinner)
         box.addView(password)
         spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -1965,7 +1970,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         input.hint = getString(R.string.select_pattern_hint)
         input.setText(lastPattern)
         input.setSelection(input.text.length)
-        val where = TextView(this).apply {
+        val where = dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
             text = pane.currentLocation().label()
             textSize = 12f
             setTextColor(themeColor(R.attr.blazerTextSecondary))
@@ -2026,7 +2031,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             setPadding(dp(20), dp(4), dp(20), 0)
         }
         if (own != null) {
-            box.addView(TextView(this).apply {
+            box.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
                 text = getString(
                     R.string.sort_folder_own,
                     keys[own.key] + if (own.reverse) " ↓" else " ↑",
@@ -2037,7 +2042,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         }
         if (canRemember) box.addView(remember)
         if (own != null) {
-            box.addView(TextView(this).apply {
+            box.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
                 text = getString(R.string.sort_folder_clear)
                 textSize = 14f
                 setTextColor(themeColor(R.attr.blazerIcon))
@@ -2235,7 +2240,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         // SMB only: list the server's disk shares to pick from (our own NDR32
         // srvsvc client).  Typing the share by hand keeps working.
         val findShares = Button(this).apply { text = getString(R.string.net_find_shares) }
-        box.addView(TextView(this).apply { text = getString(R.string.net_place_protocol) })
+        box.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply { text = getString(R.string.net_place_protocol) })
         box.addView(protoSpinner)
         for (view in listOf<View>(label, address, domain, password, start, findShares)) box.addView(view)
 
@@ -2701,7 +2706,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      * a [secret] the first tap shows it (GPS coordinates) and the next copies it.
      */
     private fun propLine(label: String, value: String? = null, secret: String? = null): TextView {
-        val tv = TextView(this)
+        val tv = dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT)
         tv.textSize = 14f
         tv.setPadding(0, dp(3), 0, dp(3))
         tv.setTextColor(themeColor(R.attr.blazerText))
@@ -2792,7 +2797,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         }
     }
 
-    private fun sectionTitle(text: String): TextView = TextView(this).apply {
+    private fun sectionTitle(text: String): TextView = dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
         this.text = text
         textSize = 12f
         setPadding(0, dp(12), 0, dp(2))
@@ -3240,7 +3245,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(16), dp(24), dp(4))
         }
-        box.addView(TextView(this).apply {
+        box.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
             text = questionText(q)
             textSize = 14f
         })

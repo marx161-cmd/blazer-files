@@ -221,7 +221,7 @@ class SorterUi(
                     orientation = LinearLayout.HORIZONTAL
                     gravity = android.view.Gravity.CENTER_VERTICAL
                     setPadding(dp(24), dp(10), dp(12), dp(10))
-                    addView(TextView(activity).apply { textSize = 15f }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(dev.blazer.files.ui.TextFonts.body(TextView(activity), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply { textSize = 15f }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                     if (rule != null) {
                         addView(Button(activity, null, android.R.attr.buttonStyleSmall).apply { isFocusable = false })
                     }
@@ -485,7 +485,7 @@ class SorterUi(
     // ------------------------------------------------------------------
     // editor
 
-    private fun label(textRes: Int) = TextView(activity).apply {
+    private fun label(textRes: Int) = dev.blazer.files.ui.TextFonts.body(TextView(activity), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
         text = ctx.getString(textRes)
         setPadding(0, dp(10), 0, 0)
     }
@@ -699,7 +699,7 @@ class SorterUi(
 
         // ---- Advanced (collapsed unless the rule uses it)
         val adv = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        val advHeader = TextView(activity).apply {
+        val advHeader = dev.blazer.files.ui.TextFonts.body(TextView(activity), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
             setPadding(0, dp(14), 0, dp(6))
             textSize = 16f
             isClickable = true
@@ -995,7 +995,7 @@ class SorterUi(
         val rejected = MiniJson.long(plan["rejected"])
         val planId = MiniJson.long(plan["plan_id"])
         val items = MiniJson.arr(plan["items"])
-        val header = TextView(activity).apply {
+        val header = dev.blazer.files.ui.TextFonts.body(TextView(activity), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
             setPadding(dp(24), dp(8), dp(24), dp(8))
             text = buildString {
                 append(ctx.getString(R.string.sorter_preview_count, total)).append(" · ")
@@ -1010,7 +1010,7 @@ class SorterUi(
             override fun getItem(position: Int) = items[position]
             override fun getItemId(position: Int) = position.toLong()
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val v = (convertView as? TextView) ?: TextView(activity).apply {
+                val v = (convertView as? TextView) ?: dev.blazer.files.ui.TextFonts.body(TextView(activity), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
                     setPadding(dp(24), dp(4), dp(24), dp(4))
                     textSize = 13f
                 }

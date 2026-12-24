@@ -72,7 +72,7 @@ class TextViewerActivity : BlazerActivity() {
         }
         toolbar = Toolbar(this).apply { setBackgroundColor(themeColor(R.attr.twigToolbar)) }
         root.addView(toolbar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        note = TextView(this).apply {
+        note = dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.VIEWER_CHROME).apply {
             setTextColor(themeColor(R.attr.blazerTextSecondary))
             textSize = 12f
             setPadding(dp(12), dp(4), dp(12), dp(4))

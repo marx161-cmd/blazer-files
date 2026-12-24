@@ -92,7 +92,7 @@ class ImageViewerActivity : BlazerActivity() {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         image = ZoomableImageView(this)
         root.addView(image, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        message = TextView(this).apply {
+        message = dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.VIEWER_CHROME).apply {
             setTextColor(0xFFDDDDDD.toInt())
             textSize = 15f
             gravity = Gravity.CENTER

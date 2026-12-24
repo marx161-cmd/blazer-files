@@ -161,6 +161,10 @@ class SettingsActivity : BlazerActivity() {
         scroll.post { scroll.scrollTo(0, y) }
     }
 
+    override fun onFontsChanged() {
+        render()
+    }
+
     private fun changed() {
         prefs.touch()
         render()
@@ -396,6 +400,7 @@ class SettingsActivity : BlazerActivity() {
             "root rows hidden" to rootsHidden.toString(),
             "strip items hidden" to stripHidden.toString(),
             "sorter rules" to (sorterCounts?.let { "${it.first} on of ${it.second}" } ?: "?"),
+            "fonts (Lawnchair)" to LawnchairTypefaces.summary.joinToString("; ").ifEmpty { "not read yet" },
         )
         val text = SettingsRules.debugInfo(lines)
         getSystemService(ClipboardManager::class.java)
@@ -447,7 +452,7 @@ class SettingsActivity : BlazerActivity() {
     }
 
     private fun arrow(textRes: Int, descRes: Int, enabled: Boolean, onClick: () -> Unit): View =
-        TextView(this).apply {
+        dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.SETTINGS_TEXT).apply {
             text = getString(textRes)
             contentDescription = getString(descRes)
             textSize = prefs.nameSp
@@ -465,7 +470,7 @@ class SettingsActivity : BlazerActivity() {
     // rows
 
     private fun section(titleRes: Int) {
-        content.addView(TextView(this).apply {
+        content.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.SETTINGS_TEXT).apply {
             text = getString(titleRes)
             textSize = 12f
             setTextColor(themeColor(R.attr.blazerIcon))
@@ -475,7 +480,7 @@ class SettingsActivity : BlazerActivity() {
     }
 
     private fun note(text: String) {
-        content.addView(TextView(this).apply {
+        content.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.SETTINGS_TEXT).apply {
             this.text = text
             textSize = prefs.metaSp
             setTextColor(themeColor(R.attr.blazerTextSecondary))
@@ -511,13 +516,13 @@ class SettingsActivity : BlazerActivity() {
             if (!enabled) alpha = 0.45f
         }
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        texts.addView(TextView(this).apply {
+        texts.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.SETTINGS_TEXT).apply {
             text = label
             textSize = prefs.nameSp
             setTextColor(themeColor(if (danger) R.attr.blazerDanger else R.attr.blazerText))
         })
         if (!desc.isNullOrEmpty()) {
-            texts.addView(TextView(this).apply {
+            texts.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.SETTINGS_TEXT).apply {
                 text = desc
                 textSize = prefs.metaSp
                 setTextColor(themeColor(R.attr.blazerTextSecondary))
@@ -525,7 +530,7 @@ class SettingsActivity : BlazerActivity() {
         }
         line.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         if (value != null) {
-            line.addView(TextView(this).apply {
+            line.addView(dev.blazer.files.ui.TextFonts.body(TextView(this), dev.blazer.files.logic.TextRoles.Element.SETTINGS_TEXT).apply {
                 text = value
                 textSize = prefs.metaSp + 1f
                 gravity = Gravity.END

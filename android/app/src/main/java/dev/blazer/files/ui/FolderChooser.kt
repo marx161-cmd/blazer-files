@@ -49,7 +49,7 @@ class FolderChooser(
         override fun getItem(position: Int) = rows[position]
         override fun getItemId(position: Int) = position.toLong()
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val v = (convertView as? TextView) ?: TextView(activity).apply {
+            val v = (convertView as? TextView) ?: dev.blazer.files.ui.TextFonts.body(TextView(activity), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
                 val pad = (12 * resources.displayMetrics.density).toInt()
                 setPadding(pad * 2, pad, pad * 2, pad)
                 textSize = 16f
@@ -60,7 +60,7 @@ class FolderChooser(
     }
 
     fun show(startAt: String?) {
-        header = TextView(activity).apply {
+        header = dev.blazer.files.ui.TextFonts.body(TextView(activity), dev.blazer.files.logic.TextRoles.Element.DIALOG_TEXT).apply {
             val pad = (12 * resources.displayMetrics.density).toInt()
             setPadding(pad * 2, pad, pad * 2, pad / 2)
         }

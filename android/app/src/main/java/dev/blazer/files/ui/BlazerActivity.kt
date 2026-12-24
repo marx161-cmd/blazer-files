@@ -40,7 +40,41 @@ open class BlazerActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (glass()) applyGlassWindow()
+        // Lawnchair's fonts from the last read, before any layout is inflated.
+        LawnchairTypefaces.warm(this)
     }
+
+    /** [LawnchairTypefaces.generation] this screen's views were drawn with. */
+    private var fontsSeen = -1
+
+    private val fontsListener: () -> Unit = { applyFonts() }
+
+    override fun onResume() {
+        super.onResume()
+        LawnchairTypefaces.addListener(fontsListener)
+        if (fontsSeen != LawnchairTypefaces.generation) applyFonts()
+        // A font changed in Lawnchair meanwhile shows when Blazer comes back.
+        LawnchairTypefaces.refresh(this)
+    }
+
+    override fun onPause() {
+        LawnchairTypefaces.removeListener(fontsListener)
+        super.onPause()
+    }
+
+    /** Draws the screen in the current Lawnchair fonts (views on screen, toolbars, then the subclass). */
+    private fun applyFonts() {
+        fontsSeen = LawnchairTypefaces.generation
+        val decor = window?.decorView ?: return
+        runCatching {
+            TextFonts.applyToolbars(decor)
+            TextFonts.refreshTree(decor)
+            onFontsChanged()
+        }.onFailure { android.util.Log.w("blazer-fonts", "applying fonts failed: $it") }
+    }
+
+    /** Lists whose off-screen rows must rebind, pages built in code: redraw here. */
+    protected open fun onFontsChanged() {}
 
     /** The style for the stored preference (0 glass, 1 light, 2 dark, 3 OLED, 4 system). */
     protected fun themeStyle(): Int = when (GlassPalette.styleOf(prefs.theme)) {

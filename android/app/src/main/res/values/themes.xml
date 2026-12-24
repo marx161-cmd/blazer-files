@@ -2,6 +2,8 @@
 <resources>
     <!-- Follow system (kept as an option).  Twig structure, GPL-3, see NOTICE. -->
     <style name="Theme.Blazer" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <!-- Text views inflated from XML take Lawnchair's body font (ui/FontViewInflater). -->
+        <item name="viewInflaterClass">dev.blazer.files.ui.FontViewInflater</item>
         <item name="twigBg">@color/palette_bg</item>
         <item name="twigSurface">@color/palette_surface</item>
         <item name="twigBar">@color/palette_bar</item>
@@ -76,6 +78,7 @@
 
     <!-- Dialogs over glass: mostly opaque (the reader's text wins), hairline edge. -->
     <style name="Theme.Blazer.Dialog" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="viewInflaterClass">dev.blazer.files.ui.FontViewInflater</item>
         <item name="android:windowBackground">@drawable/bg_glass_dialog</item>
         <item name="android:windowMinWidthMajor">72%</item>
         <item name="android:windowMinWidthMinor">88%</item>

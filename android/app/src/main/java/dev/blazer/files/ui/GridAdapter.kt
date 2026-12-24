@@ -137,7 +137,7 @@ class GridAdapter(
         if (viewType == TYPE_HEADER) {
             val ctx = parent.context
             val density = ctx.resources.displayMetrics.density
-            val tv = TextView(ctx).apply {
+            val tv = dev.blazer.files.ui.TextFonts.body(TextView(ctx), dev.blazer.files.logic.TextRoles.Element.GRID_NAME).apply {
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 setBackgroundResource(R.drawable.row_bg)
                 val pad = (10 * density).toInt()
@@ -176,6 +176,9 @@ class GridAdapter(
         holder.frame.layoutParams = holder.frame.layoutParams.apply { height = inner }
         holder.name.setTextSize(TypedValue.COMPLEX_UNIT_SP, prefs.metaSp + 1f)
         holder.count.setTextSize(TypedValue.COMPLEX_UNIT_SP, prefs.metaSp)
+        // Before the fit below measures with the label's paint.
+        TextFonts.apply(holder.name, dev.blazer.files.logic.TextRoles.Element.GRID_NAME)
+        TextFonts.apply(holder.count, dev.blazer.files.logic.TextRoles.Element.ROW_SECOND_LINE)
 
         val name = row.name()
         // Shortened in the middle until the label really wraps into two lines

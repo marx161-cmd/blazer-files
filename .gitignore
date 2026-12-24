@@ -16,3 +16,11 @@ target/
 # Logs and desktop junk
 *.log
 .DS_Store
+
+# Kotlin 2 compiler caches
+.kotlin/
+
+# Font files: third-party licences, never in this public repo (fonts come from Lawnchair at runtime)
+*.ttf
+*.otf
+*.ttc

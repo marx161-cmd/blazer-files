@@ -15,6 +15,7 @@ import dev.blazer.files.logic.GlassPalette
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Selection
+import dev.blazer.files.logic.TextRoles
 import dev.blazer.files.logic.TreeRowTint
 
 /**
@@ -159,6 +160,10 @@ class TreeAdapter(
         // Decode the name once and reuse it for the icon decision.
         val name = row.name()
         holder.name.text = name
+        // Lawnchair's fonts by layer (logic/TextRoles): one cached face per role, nothing made here.
+        TextFonts.apply(holder.name, TextRoles.treeName(row.depth))
+        TextFonts.apply(holder.sub, TextRoles.Element.ROW_SECOND_LINE)
+        TextFonts.apply(holder.meta, TextRoles.Element.ROW_SECOND_LINE)
         // One colour per tree layer (icon + name; GlassPalette.layerColor).
         val tint = tintOf(row, holder.itemView)
         holder.name.setTextColor(tint.name)

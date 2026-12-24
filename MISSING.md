@@ -360,6 +360,11 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 ## 4. Known defects
 
+- [ ] Immich place looks broken (owner's screenshot 2026-12-24 20:14, `~/drop/Screenshot_20261224-201422_Files.png`;
+      he had never noticed the place before): album "Seedream" opens with "0 items", "Search" shows "0 items",
+      "Timeline" says 29 items, album names carry a "~hash" suffix ("Download ~bea23f05"). Not checked yet which
+      of these are real faults (empty album / no query) and which are listing bugs. Low priority: the owner uses
+      the Immich app itself for viewing; Blazer's picture viewer is NOT required to cover Immich.
 - [~] Paste crash seen in the phone's crash log (2026-12-23 06:14, owner's own use, found 12-24):
       `IllegalStateException: a network location needs its place spec` at
       `logic/PaneLocation.toBridge` (`PaneLocation.kt:54`) from `PaneActivity.onPasteRequested`

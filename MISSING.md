@@ -368,8 +368,11 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       Owner's explanation (same evening): Immich is a GALLERY that loads pictures bit by bit; a file-manager tree
       cannot show it properly, that is why it looks broken here. The right home for it is a gallery-only page,
       and that page already exists: the photo picker other apps get ("send photo" in a chat: Phone / Timeline /
-      Albums / Search). Proposal (Claude, not yet agreed): in the browser, the Immich row opens that gallery page
-      and is no longer a folder tree; the tree listing code for Immich goes.
+      Albums / Search). AGREED DIRECTION (owner 2026-12-24): a button on the strip (the menu bar at the
+      side) opens the gallery page; Immich is no longer a row / folder tree in the browser, and the tree listing
+      code for Immich goes. The button shows the whole gallery page (Phone + Immich tabs), so its label is about
+      photos, not about Immich. It joins the strip's existing show / hide / order settings. The photo picker for
+      other apps stays as it is. Not built yet; run it when the owner is off the phone (UI checks).
 - [~] Paste crash seen in the phone's crash log (2026-12-23 06:14, owner's own use, found 12-24):
       `IllegalStateException: a network location needs its place spec` at
       `logic/PaneLocation.toBridge` (`PaneLocation.kt:54`) from `PaneActivity.onPasteRequested`

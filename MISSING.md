@@ -365,6 +365,11 @@ Known limits after the round-2 review fixes (2026-12-16, open):
       "Timeline" says 29 items, album names carry a "~hash" suffix ("Download ~bea23f05"). Not checked yet which
       of these are real faults (empty album / no query) and which are listing bugs. Low priority: the owner uses
       the Immich app itself for viewing; Blazer's picture viewer is NOT required to cover Immich.
+      Owner's explanation (same evening): Immich is a GALLERY that loads pictures bit by bit; a file-manager tree
+      cannot show it properly, that is why it looks broken here. The right home for it is a gallery-only page,
+      and that page already exists: the photo picker other apps get ("send photo" in a chat: Phone / Timeline /
+      Albums / Search). Proposal (Claude, not yet agreed): in the browser, the Immich row opens that gallery page
+      and is no longer a folder tree; the tree listing code for Immich goes.
 - [~] Paste crash seen in the phone's crash log (2026-12-23 06:14, owner's own use, found 12-24):
       `IllegalStateException: a network location needs its place spec` at
       `logic/PaneLocation.toBridge` (`PaneLocation.kt:54`) from `PaneActivity.onPasteRequested`

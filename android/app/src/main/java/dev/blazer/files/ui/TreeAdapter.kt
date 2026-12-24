@@ -11,9 +11,11 @@ import androidx.recyclerview.widget.RecyclerView
 import dev.blazer.files.Format
 import dev.blazer.files.R
 import dev.blazer.files.Thumbnails
+import dev.blazer.files.logic.GlassPalette
 import dev.blazer.files.logic.IconTable
 import dev.blazer.files.logic.PathBytes
 import dev.blazer.files.logic.Selection
+import dev.blazer.files.logic.TreeRowTint
 
 /**
  * Flattened-tree adapter.  Rows are tiny descriptors; everything displayed is
@@ -157,6 +159,9 @@ class TreeAdapter(
         // Decode the name once and reuse it for the icon decision.
         val name = row.name()
         holder.name.text = name
+        // One colour per tree layer (icon + name; GlassPalette.layerColor).
+        val tint = tintOf(row, holder.itemView)
+        holder.name.setTextColor(tint.name)
         val dir = row.isDir()
         val opens = dir || callbacks.isContainer(row)
         holder.indicator.visibility = if (opens) View.VISIBLE else View.INVISIBLE
@@ -170,17 +175,17 @@ class TreeAdapter(
             holder.icon.setImageResource(
                 IconTable.drawableOf(if (root.favourite == null) "ic_daemon_bookmark" else "ic_daemon_folder")
             )
-            holder.icon.setColorFilter(IconTable.TEAL)
+            holder.icon.setColorFilter(tint.icon)
         } else if (row.isRootRow) {
             val root = row.root!!
             holder.icon.setImageResource(IconTable.drawableForPlace(root.kind, root.path))
-            holder.icon.setColorFilter(rootTint(root))
+            holder.icon.setColorFilter(tint.icon)
         } else {
             holder.icon.setImageResource(
                 if (dir) IconTable.drawableForFolder(name)
                 else IconTable.drawableForFile(row.mimeString(), row.extension())
             )
-            holder.icon.setColorFilter(IconTable.TEAL)
+            holder.icon.setColorFilter(tint.icon)
         }
         bindThumb(holder, row, dir, iconPx)
         // A recycled holder that waited for another folder's count lets it go.
@@ -249,6 +254,19 @@ class TreeAdapter(
         holder.countPath?.let { folderCountCancel?.invoke(it) }
         holder.countPath = null
         super.onViewRecycled(holder)
+    }
+
+    /**
+     * The row's layer colours.  A network place row also carries its
+     * connection state (unreachable / host key changed: danger icon;
+     * connecting: dimmed).
+     */
+    private fun tintOf(row: Row, view: View): TreeRowTint.Tint {
+        val night = (view.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val root = row.root
+        val state = if (row.isRootRow && root != null && root.kind == 3) NetSession.status(root.placeId ?: -1).state else null
+        return TreeRowTint.of(GlassPalette.styleOf(prefs.theme), night, row.depth, state)
     }
 
     private fun bindCheck(holder: VH, row: Row) {
@@ -320,8 +338,9 @@ class TreeAdapter(
         const val PAYLOAD_COUNT = "count"
 
         /**
-         * The icon tint of a place row: teal normally, red when the place is
-         * unreachable or its host key changed, dimmed while connecting.
+         * The grid's place-tile tint (the tree uses TreeRowTint): teal normally,
+         * red when the place is unreachable or its host key changed, dimmed
+         * while connecting.
          */
         fun rootTint(root: RootItem): Int = when (root.kind) {
             3 -> {
@@ -335,6 +354,7 @@ class TreeAdapter(
             }
             else -> IconTable.TEAL
         }
+
 
         fun itemsText(n: Int): String = dev.blazer.files.logic.FolderCountRules.itemsText(n)
     }

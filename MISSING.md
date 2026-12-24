@@ -360,6 +360,12 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 
 ## 4. Known defects
 
+- [ ] Folder count ignores symlinks on a network place (owner's screenshot 2026-12-24 20:25,
+      `~/drop/Screenshot_20261224-202541_Files.png`): the open SFTP folder comrade
+      `~/platform-tools/blazer-bp4a.251205.006.a4` says "0 items" on its second line while four entries are listed
+      under it (`proto11.ec.bin`, `evt.ec.bin`, `d3m2.ec.bin`, `image-blazer-...zip`), every one a symlink (arrow to
+      `/mnt/DDRXT4/...` or `/run/media/...`). Probably the count skips symlinks on network places. Not fixed yet.
+
 - [ ] Immich place looks broken (owner's screenshot 2026-12-24 20:14, `~/drop/Screenshot_20261224-201422_Files.png`;
       he had never noticed the place before): album "Seedream" opens with "0 items", "Search" shows "0 items",
       "Timeline" says 29 items, album names carry a "~hash" suffix ("Download ~bea23f05"). Not checked yet which

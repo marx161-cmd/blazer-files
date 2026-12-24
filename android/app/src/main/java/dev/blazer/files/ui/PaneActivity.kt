@@ -661,6 +661,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
                     return@setOnClickListener
                 }
                 val path = location.child(nameBytes)
+                if (refuseNetWithoutPlace(path)) return@setOnClickListener
                 // One submit: OK stays off from the first valid tap until the
                 // warning is cancelled or the job has answered.
                 ok.isEnabled = false
@@ -1445,6 +1446,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         dest: dev.blazer.files.logic.PaneLocation,
         move: Boolean,
     ) {
+        if (refuseNetWithoutPlace(dest)) return
         source.jobSourcesAsync(targets) { sources ->
             if (sources == null || isFinishing) return@jobSourcesAsync
             val isDir = targets.map { it.isDir }
@@ -1479,6 +1481,7 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
         // The grid's root tiles: the folder shown last is hidden, never a target.
         if (dest.refuseNoFolder()) return
         val place = dest.currentLocation()
+        if (refuseNetWithoutPlace(place)) return
         if (place.isReadOnly) {
             toast(readOnlyText(place)); return
         }
@@ -1524,6 +1527,18 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
             .setNegativeButton(R.string.action_cancel, null)
             .show()
         showPlannedSize(dialog, message, snap.sources)
+    }
+
+    /**
+     * True (and told) when [loc] is a network folder whose place the pane can
+     * no longer name: the bridge needs the place's spec for it, and asking for
+     * it crashed the app (paste, 2026-12-23 06:14, `PaneLocation.toBridge`).
+     */
+    private fun refuseNetWithoutPlace(loc: dev.blazer.files.logic.PaneLocation): Boolean {
+        if (!loc.isNet || loc.netSpec != null) return false
+        android.util.Log.w("blazer-pane", "network location without a place: ${loc.path.display}")
+        toast(getString(R.string.net_no_place_spec))
+        return true
     }
 
     /** Paste is offered only when there is something to paste, and never in a picker. */
@@ -1579,6 +1594,19 @@ open class PaneActivity : BlazerActivity(), PaneFragment.Host, Transfers.Listene
      * [chooser] = "Open with…": always the chooser, never a default app.
      */
     override fun onOpenRequested(source: PaneFragment, row: Row, chooser: Boolean) {
+        // Pictures, text and Markdown open in the built-in viewers (2026-12-24);
+        // "Open with…" ([chooser]) always offers the other apps.
+        if (!chooser && !isPicker()) {
+            val launch = source.viewerLaunchFor(row)
+            if (launch != null) {
+                when (launch.kind) {
+                    dev.blazer.files.logic.ViewerRules.Kind.IMAGE ->
+                        dev.blazer.files.ui.viewer.ImageViewerActivity.start(this, launch.items, launch.index)
+                    else -> dev.blazer.files.ui.viewer.TextViewerActivity.start(this, launch.items[launch.index])
+                }
+                return
+            }
+        }
         val target = source.openTargetOf(row) ?: return
         startView(target, row.name(), chooser)
     }

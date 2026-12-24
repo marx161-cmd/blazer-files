@@ -38,6 +38,18 @@
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="false" />
 
+        <!-- Built-in viewers (2026-12-24): pictures with swipe, text and Markdown,
+             read-only.  Opened by a tap in the browser only; not exported, no
+             intent filter (other apps keep their own viewers). -->
+        <activity
+            android:name=".ui.viewer.ImageViewerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.viewer.TextViewerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
+            android:exported="false" />
+
         <service
             android:name=".ui.TransferService"
             android:exported="false"

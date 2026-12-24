@@ -1387,6 +1387,75 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         if (action == OpenRules.Tap.OPEN) host.onOpenRequested(this, row, false) else toggleSelection(row)
     }
 
+    /** What a tap on a picture / text / Markdown file opens in the built-in viewer. */
+    class ViewerLaunch(
+        val kind: dev.blazer.files.logic.ViewerRules.Kind,
+        val items: List<dev.blazer.files.ui.viewer.ViewerItem>,
+        val index: Int,
+    )
+
+    /**
+     * The built-in viewer for [row], or null when it has none (other types,
+     * files inside an archive, a file no reading path reaches): the caller
+     * then opens it in another app as before.  A picture brings the other
+     * pictures of its folder in the order this pane shows them
+     * ([dev.blazer.files.logic.ViewerRules.imageGroup]: the pane's sort, filter
+     * and hidden-files state are already in [rows]).  Nothing is read here;
+     * each item only says where its bytes are.
+     */
+    fun viewerLaunchFor(row: Row): ViewerLaunch? {
+        if (row.isRootRow || row.isDir()) return null
+        val kind = dev.blazer.files.logic.ViewerRules.kindOf(row.name(), row.mimeString())
+        if (kind == dev.blazer.files.logic.ViewerRules.Kind.NONE) return null
+        if (kindOfSelection(row) == Core.KIND_ARCHIVE) return null
+        if (kind != dev.blazer.files.logic.ViewerRules.Kind.IMAGE) {
+            val item = viewerItemOf(row) ?: return null
+            return ViewerLaunch(kind, listOf(item), 0)
+        }
+        val candidates = rows.map { r ->
+            dev.blazer.files.logic.ViewerRules.Candidate(
+                parent = if (r.isRootRow) null else r.parentPath,
+                path = if (r.isRootRow) PathBytes.ROOT else r.pathBytes,
+                isDir = r.isDir(),
+                name = if (r.isRootRow) "" else r.name(),
+                mime = if (r.isRootRow || r.isDir()) null else r.mimeString(),
+            )
+        }
+        val group = dev.blazer.files.logic.ViewerRules.imageGroup(candidates, row.pathBytes)
+            ?: return viewerItemOf(row)?.let { ViewerLaunch(kind, listOf(it), 0) }
+        val items = ArrayList<dev.blazer.files.ui.viewer.ViewerItem>(group.indices.size)
+        var index = -1
+        for ((n, i) in group.indices.withIndex()) {
+            val item = viewerItemOf(rows[i]) ?: continue
+            if (n == group.position) index = items.size
+            items.add(item)
+        }
+        if (index < 0) return null
+        return ViewerLaunch(kind, items, index)
+    }
+
+    /** Where the viewer reads [row]'s bytes, or null when no path reaches them. */
+    private fun viewerItemOf(row: Row): dev.blazer.files.ui.viewer.ViewerItem? {
+        val path = row.pathBytes
+        val kind = kindOfSelection(row)
+        val name = row.name()
+        val hostTree = path.parent?.let { hostTreeOf(it) } ?: -1
+        val target = openTargetOf(path, kind, name, onError = {})
+        val isHost = hostTree >= 0 || kind == Core.KIND_HOST
+        val mime = target?.mime ?: dev.blazer.files.provider.providerMimeOf(name)
+        if (isHost) {
+            val uri = target?.uri ?: return null
+            return dev.blazer.files.ui.viewer.ViewerItem(name, kind, null, null, uri, uri, mime, row.size())
+        }
+        // Our own data dir is never shown either (same rule as Open).
+        if (PathRules.isPrivateAppPath(path.display, requireContext().applicationInfo.dataDir)) return null
+        val lossless = path.display.toByteArray(Charsets.UTF_8).contentEquals(path.bytes)
+        val local = if (kind == Core.KIND_LOCAL && lossless) path.display else null
+        val location = if (local != null) null else runCatching { locationFor(kind, path) }.getOrNull()
+        if (local == null && location == null) return null
+        return dev.blazer.files.ui.viewer.ViewerItem(name, kind, location, local, null, target?.uri, mime, row.size())
+    }
+
     /** What an Open / Share hands to another app: our provider's document. */
     class OpenTarget(val uri: android.net.Uri, val mime: String, val writable: Boolean)
 
@@ -1406,14 +1475,19 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
      * tree hands out its own provider's URI.  Files inside an archive are not
      * offered (the provider has no archive root).
      */
-    fun openTargetOf(path: PathBytes, kind: Int, name: String): OpenTarget? {
+    fun openTargetOf(
+        path: PathBytes,
+        kind: Int,
+        name: String,
+        onError: (String) -> Unit = { toast(it) },
+    ): OpenTarget? {
         val authority = DocUri.authority(requireContext().packageName)
         val mime = dev.blazer.files.provider.providerMimeOf(name)
         val hostTree = path.parent?.let { hostTreeOf(it) } ?: -1
         if (hostTree >= 0 || kind == Core.KIND_HOST) {
             val uri = HostSource.uriFor(HostRegistry.treeOf(path.display), path.display)
             if (uri == null) {
-                toast(getString(R.string.open_not_possible))
+                onError(getString(R.string.open_not_possible))
                 return null
             }
             val hostMime = HostSource.mimeFor(HostRegistry.treeOf(path.display), path.display) ?: mime
@@ -1421,24 +1495,24 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
         }
         when (kind) {
             Core.KIND_ARCHIVE -> {
-                toast(getString(R.string.open_in_archive))
+                onError(getString(R.string.open_in_archive))
                 return null
             }
             Core.KIND_NET -> {
                 val place = placeFor(path)
                 if (place == null) {
-                    toast(getString(R.string.open_not_possible))
+                    onError(getString(R.string.open_not_possible))
                     return null
                 }
                 if (!NetworkGate.publishes(place)) {
-                    toast(getString(R.string.open_place_unpublished, place.label))
+                    onError(getString(R.string.open_place_unpublished, place.label))
                     return null
                 }
                 // The codec only addresses published roots (the picker does the same).
                 dev.blazer.files.provider.DocIds.setNetworkRoots(DocUri.netRootRows(NetSession.places))
                 val docId = DocUri.netDocumentIdAt(place, path.bytes)
                 if (docId == null) {
-                    toast(getString(R.string.open_place_outside, place.label))
+                    onError(getString(R.string.open_place_outside, place.label))
                     return null
                 }
                 val uri = android.provider.DocumentsContract.buildDocumentUri(authority, docId)
@@ -1457,12 +1531,12 @@ class PaneFragment : Fragment(), TreeAdapter.Callbacks, NetSession.Listener {
             else -> {
                 // Our own data dir (prefs, the extracted root daemon) is never handed out.
                 if (PathRules.isPrivateAppPath(path.display, requireContext().applicationInfo.dataDir)) {
-                    toast(getString(R.string.open_not_possible))
+                    onError(getString(R.string.open_not_possible))
                     return null
                 }
                 val docId = DocUri.documentIdFor(kind, path.bytes)
                 if (docId == null) {
-                    toast(getString(R.string.open_not_possible))
+                    onError(getString(R.string.open_not_possible))
                     return null
                 }
                 val uri = android.provider.DocumentsContract.buildDocumentUri(authority, docId)

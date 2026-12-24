@@ -512,4 +512,23 @@ It stays in the trash for 90 days after the run, then it is removed.</string>
     <string name="recent_title">Recent</string>
     <string name="recent_empty">No recent folders yet</string>
     <string name="recent_clear">Clear</string>
+
+    <!-- built-in viewers (2026-12-24) -->
+    <string name="viewer_first_picture">First picture</string>
+    <string name="viewer_last_picture">Last picture</string>
+    <string name="viewer_picture_failed">Cannot show this picture: %1$s</string>
+    <string name="viewer_not_a_picture">the file could not be decoded</string>
+    <string name="viewer_too_big">not enough memory for this picture</string>
+    <string name="viewer_copy_all">Copy all</string>
+    <string name="viewer_show_source">Source</string>
+    <string name="viewer_show_rendered">Rendered</string>
+    <string name="viewer_text_failed">Cannot read this file: %1$s</string>
+    <string name="viewer_text_cut_of">Showing the first %1$s of %2$s</string>
+    <string name="viewer_text_cut">Showing the first %1$s</string>
+    <string name="viewer_text_charset">Read as %1$s</string>
+    <string name="viewer_md_too_long">Too long to render: shown as text</string>
+    <string name="viewer_copied">Copied %1$d characters</string>
+    <string name="viewer_copied_cut">Copied the first %1$d characters (the clipboard holds no more)</string>
+    <string name="viewer_copy_failed">Could not copy: %1$s</string>
+    <string name="net_no_place_spec">This network folder has lost its place: open the place again from its row, then try again</string>
 </resources>

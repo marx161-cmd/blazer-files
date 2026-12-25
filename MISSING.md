@@ -597,3 +597,109 @@ Known limits after the round-2 review fixes (2026-12-16, open):
 3. Retire MiXplorer from the ROM (SPEC milestone 4)?
 4. Prove Immich provider uploads (needs a small probe app)?
 5. (answered 12-16: no to both.)
+
+## 2026-12-25 20:45 — network copies to comrade: slow + times out (owner report, measured live)
+- [x] **Slow (measured):** (DONE 2026-12-25 22:13, `edd6bc6`: the fast path, see the 21:10 entry; measured 63 MB/s
+      direct.) A phone -> comrade copy ran at 3.5-14 MB/s on a 1,200 Mbit/s Wi-Fi link. The place `comrade`
+      is reached over Tailscale even at home; the Tailscale app on the phone sat at ~88 % of a core during the copy
+      (software encryption), and SFTP encrypts the same bytes again. Comrade's side is answered by Tailscale's own SSH
+      server (`RunSSH: true`), not by sshd. Owner 12-25: "we explicitly said we'd be copying what KDE did to be fast".
+      That decision is NOT written down anywhere in this repo (searched STATE / MISSING / SPEC / study); what exists is
+      pipelined SFTP writes. Missing: the direct path on the home network (no Tailscale in between).
+- [x] **"SFTP operation timed out (errno 0)" on a big file:** (FIXED 2026-12-25 22:13, `edd6bc6`. Reproduced on BOTH
+      paths with the old code: throwaway OpenSSH 1023 MiB "channel closed"; phone -> comrade over Tailscale SSH 1025 MiB
+      "SFTP operation timed out", file left at 1,073,479,614 B. Cause: russh 0.52 dies on a key renewal mid-channel;
+      with ChaCha20 (russh's first choice) OpenSSH and Tailscale's Go server both renew after 1 GiB. Fix: AES-GCM first
+      (servers renew after 64 GiB), own limits 48 GiB, a session that carried 16 GiB is replaced between files. Proven:
+      1,200 MiB through both paths with the new code (Tailscale SSH 13.2 MB/s). NOT fixed: the russh bug itself; a single
+      file over ~32 GiB on one session would still meet a renewal.) the temp file stopped at 0.9995 GiB and never moved again;
+      russh 0.52 renews the keys after 1 GiB written (`Limits` default, not changed in `fs-net/src/sftp.rs`), then the
+      30 s operation timeout fires. One case, not reproduced yet. Reproduce against the real path (Tailscale SSH) AND
+      the throwaway sshd.
+- [x] Transfers leave nothing in logcat (no speed, retry, timeout line): add a log line per transfer. (DONE 12-25,
+      `edd6bc6`: logcat tag `blazer-fast`, one line per file of 1 MiB or more: route direct / tailscale / stream,
+      bytes, secs, MB/s, result; plus one line when the fast path is not taken and why. No retry line yet.)
+- **Correction 20:55 (owner):** the model to copy is **KDE Connect**, and it is NOT tied to the home network: he used it
+  over Tailscale for ages and it filled any link. So Tailscale is not the limit; our way of sending is. KDE Connect
+  (source: `~/builds/android/kdeconnect-android`, `backends/lan/LanLink.java` `sendPayload`): one own TCP connection
+  per file, TLS, the bytes streamed straight through, no per-chunk request / answer. Ours: SFTP WRITE requests that each
+  need an answer, inside an SSH channel with its own window, answered by Tailscale's SSH server. Not measured yet:
+  a plain stream phone -> comrade over Tailscale (the ceiling) against SFTP to the real sshd.
+- **Measured 2026-12-25 20:50, plain stream phone -> comrade, 600 MB (`dd | nc`, nothing of ours in it):**
+  over Tailscale 12.1 and 12.0 MB/s (two runs, flat); straight to comrade's home-network address: 64.2 MB/s.
+  Wi-Fi link 1,200 Mbit/s, comrade's cable 1,000 Mbit/s full duplex. Tailscale ping phone -> comrade went from 2-4 ms
+  to 35-50 ms while the stream ran (owner's screenshot, "Direct connection"). So today the Tailscale route itself caps
+  at ~12 MB/s and Blazer's 4-14 MB/s sits at that cap; why Tailscale caps there is NOT found (phone app at ~88 % of a
+  core is the one lead). Lever with a measured gain: reach comrade by its home address when at home (5x).
+
+## 2026-12-25 21:10 — FAST TRANSFER: the design the owner set (his words, this time written down)
+- [x] **One Rust module, the same code on both ends** (phone: inside Blazer Files; comrade: a small service + a Dolphin
+      add-on). (TRANSFER PART BUILT 2026-12-25 22:13, `edd6bc6`, crate `rust/crates/fs-fast`, comrade unit
+      `blazer-fastd.socket`; see STATE.md top. Dolphin add-on NOT built: later step.) NOT a KDE Connect add-on, NOT an official KDE plugin, no KDE Connect daemon involved.
+- **Plumbing is taken from KDE Connect, the lines that make sense, on each side from that side's source** (phone:
+  `~/builds/android/kdeconnect-android`, `backends/lan/LanLink.java` + `LanLinkProvider.java` + `SslHelper`;
+  desktop: kdeconnect-kde, not fetched yet; both GPL, Blazer Files is GPL-3: keep their notices on taken code).
+  "So we have a reliable and easy to use code base."
+- **The greeting: only as much of KDE's as we implement.** No compatibility with real KDE Connect devices needed.
+- **Sequence (owner + KDE's `sendPayload`):** knock over Tailscale (that proves who asks) -> the sender opens a door on a
+  free port for ~10 s and names the port -> the other side connects straight (home network) -> both switch that
+  connection to encrypted (keys agreed in the knock; never plain: owner "I want to keep it secure") -> bytes streamed
+  through -> door closes. Not reachable directly (away from home) = the data goes over Tailscale as today.
+- **For everything:** Blazer Files <-> comrade any folder, both directions, and Dolphin on comrade sees the phone
+  through the same path.
+- Why: measured 12 MB/s over Tailscale against 64 MB/s direct (entry above); SFTP stall at 1 GiB.
+- Proof before install: 3 GiB file each way byte-identical, a wrong key refused, door closed afterwards.
+- State: DESIGN ONLY, nothing built, no go for the build yet.
+- **Built 2026-12-25 22:13 (build `edd6bc6`, installed 22:12:52, md5 `9290609d`).** Decisions taken on the way
+  (owner may want them different): knock port 1765 (after KDE's 1714-1764); the door accepts until the first peer that
+  passes TLS + secret (wrong ones refused + logged, at most 8) or 10 s, then closes; certificates are made fresh per
+  file, not stored; any Tailscale peer's knock is answered (as Tailscale SSH does for the same peers); a send starts at
+  offset 0 (fetch honours an offset); a per-file refusal (exists, not found) -> SFTP for that file, no listener -> SFTP for
+  60 s. Proof: 3 GiB each way byte-identical (sha256), phone -> comrade 63.1 MB/s direct / 12.1 MB/s Tailscale, comrade ->
+  phone 59.6 / 20.1 MB/s; wrong secret, wrong certificate, missing secret refused; door closed after its one connection
+  and after its time; cancelled send leaves no temp file (tests in `fs-fast/tests/fast_local.rs`, engine path in
+  `fs-net/tests/sftp_local_sshd.rs`). NOT proven: a copy started from the app's UI (owner's next copy; logcat
+  `blazer-fast` will show the route).
+- [ ] **Owner check:** copy a big file to / from comrade in Blazer; `adb logcat -s blazer-fast` should show
+      `route=direct` at home and ~60 MB/s.
+
+## 2026-12-25 21:40 — owner's fuller design: the engine comes to comrade, with a terminal face AND the Dolphin plugin
+(extends the 21:10 entry; the 21:10 transfer sequence stays as written)
+- **The whole Rust engine runs on comrade** ("the brain"): answers the phone's knock (fast transfer), and brings the
+  sorter and the rest with it. Later ideas of his for it: background duplicate scan, embedding for quick search.
+  Anything that moves / deletes on its own starts as "show me what you would do"; duplicates are reported, not deleted.
+- **Terminal face** on that engine, usable over SSH and in Termux on the phone. Owner: it needs a NICE UI: fonts,
+  layouts, touch handling for Termux (pinch / zoom works in Termux, also in Midnight Commander). Only the Android
+  plumbing (picker for other apps) falls away. A terminal that cannot show something = take another terminal or patch
+  it (our Termux fork already shows images); never a reason to drop a feature.
+- **Dolphin plugin STAYS:** "Dolphin is what we use most of the time". It is a connection plugin onto the same engine.
+- Not a second file manager next to Dolphin: Dolphin and the terminal face are faces, the engine is one.
+- Existing parts to reuse, not rebuild: sorter (fs-sort + SorterUi), duplicate report of 2026-12-23
+  (`~/.local/state/disk-dupes/20261223/REPORT.md`), the parked search index (embed-gemma, off since 12-12).
+- State: DESIGN ONLY. Engine today: 9 crates, ~40k lines, no command or terminal front yet.
+- Pictures in the terminal face (owner 21:45): our Termux fork has **OSC 1337 inline images and sixel**. So grid
+  thumbnails and the picture viewer are in scope for the terminal face, not "partly".
+- Correction (owner 21:47): the picture protocols in our Termux fork are **sixel and kitty**. Build the terminal
+  face's pictures on those two (check the fork for OSC 1337 before relying on it).
+- Final word (owner 21:49): our Termux fork has ALL THREE: **sixel, kitty (with animations) and OSC 1337**. Terminal
+  face: kitty first (placement without redraw, animated GIF / WebP), then sixel, then OSC 1337.
+- **Building blocks for the terminal face (owner 21:55):** `~/homelab/selecta` (source of `~/bin/selecta`, Rust, ~2,070
+  lines, June 2026): ratatui 0.30 + crossterm 0.28, `ratatui-image` 11 (pictures: picks kitty / sixel / iTerm2 by
+  itself), inotify (live refresh), fuzzy-matcher; reusable files: `src/ui/file_picker.rs` (362), `list_pane.rs` (200),
+  `detail_pane.rs` (100), `arg_form.rs` (299), `bottom_bar.rs`, `theme.rs`. Sibling `~/homelab/ops-tui` (same stack).
+  The earlier, dropped terminal-file-manager tweak he remembers: NOT found by name yet (yazi lives in the Termux fork).
+- **Why selecta feels clunky (do not repeat in the terminal face):** keyboard only (no mouse / touch capture); input
+  polled every 100 ms; thumbnails generated inside the draw call; one flat list, no tree / panes.
+- **Termux mc picture preview (owner 22:00; `docs-consolidated/50-android-builds.md` "mc (Midnight Commander)",
+  folder `~/builds/android/termux_build/mc/`):** Quick View shows pictures as ASCII, rendered INSIDE mc's own layout
+  (`mcview_hook()` -> `~/bin/ascii-art.py --stdout`). Lesson kept there: never let a child process paint over the
+  screen (the old overlay raced the redraw and sprayed text). Reuse: `ascii-art.py` as the fallback for terminals
+  without pictures. Same section confirms the fork: sixel + OSC 1337 + kitty graphics (`TerminalKitty.java`).
+- **`~/bin/ascii-art.py` is a proper renderer, not a crude fallback (owner 22:05):** 70-step character ramp
+  ("detailed"), every character in the picture's true colour (24-bit), contrast + gamma, Floyd-Steinberg dithering to
+  vary the glyphs, own character-set files, crisp PNG export in Space Mono. For the terminal face: port the method
+  into the Rust code (the core is ~70 lines: `image_to_ascii`), offer it as a VIEW MODE of its own (his look), on
+  comrade also at high resolution, and keep it as the no-pictures fallback.
+- Character view mode, from the owner's sample sheet (a picture in `~/drop`, 22:10): the method
+  reads at every density (coarse ~150 characters across = stylised, fine = near a photo, also for real photos).
+  So: **density is a control** (pinch / key), default fine on comrade's big window, coarser on the phone.

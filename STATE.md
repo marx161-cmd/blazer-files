@@ -4,7 +4,7 @@ The one handover file for this project. Claude Code and DeepSeek (opencode) both
 read it first and both update it when something changes. Newest state on top;
 keep it short, move detail into `study/` or the docs.
 
-Last updated: 2026-12-24 21:05 by Claude Code (fonts from Lawnchair + second layer-colour ramp). Before: 2026-12-24 20:36 (tree layer colours). Before: 2026-12-24 20:15 (built-in viewers: pictures with swipe, text, Markdown; paste crash guard). Before: 2026-12-24 19:40 (provider honours the caller's projection: Acode fix). Before: 2026-12-17 02:50 (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
+Last updated: 2026-12-25 22:13 by Claude Code (fast transfer to comrade + SFTP past 1 GiB). Before: 2026-12-24 21:05 (fonts from Lawnchair + second layer-colour ramp). Before: 2026-12-24 20:36 (tree layer colours). Before: 2026-12-24 20:15 (built-in viewers: pictures with swipe, text, Markdown; paste crash guard). Before: 2026-12-24 19:40 (provider honours the caller's projection: Acode fix). Before: 2026-12-17 02:50 (hardening pass before the owner's test days: sorter question, grid Up/Back fix, data checks). Before: 2026-12-17 01:45 (round 5 complete).
 token, archive; branch `step6-immich`). Before: 2026-12-04 12:30 (step 6: Immich). Before: 2026-12-04 11:30 by Claude Code (step 5b: volume trash). Before:
 2026-12-04 by Claude Code (step 5 on branch `step5`: SMB share
 discovery, sorter Delete/arrival, thumbnails — see "Step 5" below). Before
@@ -23,6 +23,53 @@ write gate, SFTP round-trip verified, SMB read-only; build installed). Before
 that: 2026-11-30 21:43 by OpenCode (pane clipboard + New file merged to `main`
 and installed; branch deleted). Before that:
 OpenCode (git repo created; spec + plan written).
+
+## Fast transfer to comrade + SFTP past 1 GiB (2026-12-25 22:13) — INSTALLED, pushed
+
+Owner's design + measurements: `MISSING.md` entries 2026-12-25 20:45 / 21:10 / 21:40 (21:40's terminal face, Dolphin
+plugin, sorter on comrade = LATER, not built).
+- **What:** crate `rust/crates/fs-fast` (`edd6bc6`), the same code on the phone (inside the core) and on comrade
+  (`blazer-fastd`). Phone knocks on the place's host, port **1765**, over Tailscale (JSON line in KDE's packet shape:
+  send / fetch, absolute path, size, offset, one-time secret, SHA-256 of a certificate made for this one file, door
+  port + home addresses). The SENDING side opens a door (free port, 10 s, first peer that passes TLS + secret; wrong
+  ones refused + logged); the receiver connects to the home addresses (all at once, 1.5 s), else to the Tailscale
+  address. TLS 1.3 (rustls + ring), both certificates pinned from the knock, then the secret; 1 MiB writes straight
+  through; length + BLAKE3 checked; comrade writes `.blazer-tmp-fast-*` and renames (no replace) onto the engine's own
+  `.blazer-tmp-*` name, which the engine then renames as before. KDE notices: `fs-fast/src/lib.rs`, `android/NOTICE` §7.
+- **In the copy engine:** `fs_backend::copy_node` -> `fast_copy` asks `dst.fast_store` / `src.fast_fetch` first;
+  `SftpBackend` answers when its host's listener answers the knock and runs as the place's user; otherwise `None` =
+  today's SFTP stream, unchanged. No listener -> SFTP only for 60 s; a per-file refusal (exists, not found) -> SFTP for
+  that file. Cancel + deadline checked per 1 MiB and in every wait (250 ms); no byte for 30 s = Timeout; errors go to
+  the usual retry / skip / cancel question. Pause = between files, as before (the engine never paused inside a file).
+  Listing, rename, delete, mkdir, metadata: SFTP. SMB / Immich untouched.
+- **Log:** logcat tag `blazer-fast`, one line per file >= 1 MiB (`fast` route direct / tailscale, or `copy route=stream`),
+  bytes, secs, MB/s, result; one line when the fast path is skipped and why. Comrade: `journalctl --user -u 'blazer-fastd@*'`.
+- **Comrade:** `~/.config/systemd/user/blazer-fastd.socket` (`ListenStream=1765`, `BindToDevice=tailscale0`,
+  `Accept=yes`, bound to the tailscale0 device unit) + `blazer-fastd@.service` (`~/.local/bin/blazer-fastd`, Nice 10,
+  MemoryMax 2G); sources in `fs-fast/systemd/`. One process per knock, nothing between transfers. The listener also
+  refuses a knock whose local or peer address is not Tailscale. Checked: the LAN address on 1765 = connection refused.
+  firewalld unchanged (comrade's door on a high port is reachable: 192.168.0.0/24 is in the trusted zone).
+  Off: `systemctl --user disable --now blazer-fastd.socket` (the app then uses SFTP by itself). Row in
+  `docs-consolidated/40-services.md`.
+- **Measured on the phone WITHOUT the app** (`blazer-fast` test binary from `adb shell`, 3 GiB random file, sha256 equal
+  on both ends for all four): phone -> comrade **63.1 MB/s direct**, **12.1 MB/s Tailscale**; comrade -> phone
+  **59.6 MB/s direct**, **20.1 MB/s Tailscale**. (Plain `nc` ceiling measured 20:50: 64 / 12.) Test files removed.
+- **SFTP stall (MISSING 20:45):** reproduced with the old code on both paths (throwaway OpenSSH: 1023 MiB "channel
+  closed"; phone -> Tailscale SSH: 1025 MiB "SFTP operation timed out", 1,073,479,614 B left). Cause: russh 0.52 dies on
+  a key renewal in a running channel; with ChaCha20 (russh's first pick) OpenSSH and Tailscale's Go server renew after
+  1 GiB. Sidestep in `fs-net/src/sftp.rs`: AES-256-GCM first (servers renew after 64 GiB), own limits 48 GiB / 7 days,
+  a session that carried 16 GiB is closed between files. Proven: 1,200 MiB OK on both paths with the new code (phone ->
+  Tailscale SSH 13.2 MB/s). Tools: `fs-net/tests/sftp_local_sshd.rs` `an_upload_past_one_gib_survives_the_key_renewal`
+  (`BLAZER_LOCAL_SSHD=1`, ~3.5 min: local SFTP runs at only ~6 MiB/s), `fs-net/examples/sftp_big.rs` (phone, real path).
+- **Tests:** rust workspace 623 pass 0 fail (+10 `fs-fast/tests/fast_local.rs`, +7 unit); `BLAZER_LOCAL_SSHD=1` harness
+  18/18 incl. the engine copying both ways over the fast path, a cancel half way (no temp on either side), no listener
+  -> SFTP; rust-jni 102 pass. Gradle `assembleSystemRelease` OK; Kotlin unchanged, gradle unit tests + lint NOT re-run.
+- **Installed build:** `edd6bc6`, vc 3700, md5 `9290609dc5f20d1a3d247022e98c39c4`, 25,155,833 B, `/data` update
+  **2026-12-25 22:12:52** (no TransferService was running). Copy: `~/tmp_flash/blazer-files/blazer-0.2-system-edd6bc6-9290609d.apk`.
+  Way back: `…-7721ea3-bc4d4bb3.apk`. After install the app process loaded the new core (`core ABI 1`), no crash.
+- **NOT proven inside the app:** no copy was started from Blazer's UI (owner on the phone). The owner's next big copy
+  to / from comrade is the test: `adb logcat -s blazer-fast` shows route + MB/s. Not done: Dolphin add-on, terminal face,
+  a retry line in the log, the russh bug itself (a single file > ~32 GiB on one session would still meet a renewal).
 
 ## Fonts from Lawnchair + layer colours, second ramp (2026-12-24 21:05) — INSTALLED, pushed
 

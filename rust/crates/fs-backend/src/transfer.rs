@@ -418,7 +418,14 @@ fn copy_file(
         match native {
             NativeCopy::Done => {}
             NativeCopy::Unsupported => {
-                stream_copy(src, sp, dst, &write_to, s, o, cx, &mut count_prog)?;
+                if !fast_copy(src, sp, dst, &write_to, s, cx, &mut count_prog)? {
+                    let started = std::time::Instant::now();
+                    let r = stream_copy(src, sp, dst, &write_to, s, o, cx, &mut count_prog);
+                    if s.size >= TRANSFER_LOG_MIN {
+                        transfer_log_line("stream", sp, s.size, started, &r.as_ref().map(|_| ()));
+                    }
+                    r?;
+                }
             }
         }
         Ok(())
@@ -478,6 +485,64 @@ fn copy_file(
 
     stats.bytes = counted;
     Ok(stats)
+}
+
+/// Files at least this big get one line in the transfer log.
+const TRANSFER_LOG_MIN: u64 = 1 << 20;
+
+static TRANSFER_LOG: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Where the one-line-per-transfer log goes (the app: logcat).  Without a
+/// sink nothing is logged.  The first call wins.
+pub fn set_transfer_log(sink: fn(&str)) {
+    let _ = TRANSFER_LOG.set(sink);
+}
+
+fn transfer_log_line(route: &str, p: &BPath, bytes: u64, started: std::time::Instant, r: &Result<(), &FsError>) {
+    let Some(sink) = TRANSFER_LOG.get() else { return };
+    let secs = started.elapsed().as_secs_f64();
+    let rate = if secs > 0.0 { bytes as f64 / secs / 1e6 } else { 0.0 };
+    let result = match r {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("error: {e}"),
+    };
+    sink(&format!(
+        "copy route={route} path={} bytes={bytes} secs={secs:.2} MB/s={rate:.1} result={result}",
+        String::from_utf8_lossy(&p.to_bytes())
+    ));
+}
+
+/// The fast data path of a network backend (2026-12-25): the destination
+/// takes the bytes straight from our reader, or the source pushes them
+/// straight into our writer.  `Ok(false)` = neither offers it: stream.
+/// Each side logs its own transfer line.
+#[allow(clippy::too_many_arguments)]
+fn fast_copy(
+    src: &dyn Backend,
+    sp: &BPath,
+    dst: &dyn Backend,
+    dp: &BPath,
+    s: &Stat,
+    cx: &OpCtx<'_>,
+    prog: &mut dyn FnMut(u64),
+) -> Result<bool, FsError> {
+    if let Some(out) = dst.fast_store(dp, s.size, cx)? {
+        let mut input = src.open_read(sp, cx)?;
+        out.send(&mut input, cx, prog)?;
+        return Ok(true);
+    }
+    if let Some(inc) = src.fast_fetch(sp, cx)? {
+        let mut output = dst.open_write(
+            dp,
+            WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None, in_place: false },
+            cx,
+        )?;
+        inc.receive(&mut output, cx, prog)?;
+        output.sync()?;
+        output.finish()?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]

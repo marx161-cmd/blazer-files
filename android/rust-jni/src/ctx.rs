@@ -92,6 +92,9 @@ impl Ctx {
         });
         let net = Arc::new(NetPlaces::new());
         net::register(&registry, Arc::clone(&net));
+        // One logcat line (tag `blazer-fast`) per transfer of 1 MiB or more,
+        // fast path or stream (2026-12-25).
+        fs_backend::set_transfer_log(fs_fast::log::line);
         let archives = Arc::new(ArchiveTable::default());
         archive::register(&registry, Arc::clone(&archives));
         let engine = JobEngine::new(Arc::clone(&registry), workers.max(1));

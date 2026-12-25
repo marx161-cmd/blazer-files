@@ -53,6 +53,17 @@ cancel token.
   SFTP uses `posix-rename@openssh.com` when available and otherwise a
   backup-restore replace, upload completion propagates every pipelined-write
   error, and a fast TCP probe exists.
+- **fs-fast** — the fast content path to a desktop (2026-12-25, same code on
+  both ends): knock over Tailscale (`blazer-fastd` answers only on its
+  Tailscale interface, port 1765), the sending side opens a one-connection door
+  for 10 s, the receiver connects straight over the home network (Tailscale
+  address if that fails), TLS 1.3 with both one-transfer certificates pinned
+  from the knock plus a one-time secret, 1 MiB streamed writes, BLAKE3 + length
+  checked, temp file + rename on the desktop.  Plumbing after KDE Connect's LAN
+  backend (notices in `src/lib.rs`).  Used by `SftpBackend::fast_fetch` /
+  `fast_store` through `fs_backend::copy_node`; listing, rename, delete, mkdir
+  stay SFTP.  Binaries: `blazer-fastd` (systemd units in `systemd/`) and
+  `blazer-fast` (the knocking side as a command, for phone tests).
 - **fs-archive** — archives as read-only `RootSpec::Archive` roots: zip, tar,
   tar.gz, tar.zst, tar.xz, 7z and single `.gz`/`.xz`/`.zst`; zip/tar/tar.zst
   packing and traversal-safe extraction.  Reads are streaming (a 512 MiB entry

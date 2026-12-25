@@ -701,3 +701,145 @@ fn a_silent_server_times_out_once_and_the_next_call_reconnects() {
         send_signal(*p, libc::SIGKILL);
     }
 }
+
+/// 2026-12-25: a phone -> comrade copy stopped at 0.9995 GiB with "SFTP
+/// operation timed out".  russh renews the session keys after 1 GiB written
+/// (`Limits::default()`), so an upload past that mark must survive the key
+/// renewal.  `BLAZER_BIG_MIB` sets the size (default 1,200 MiB: past 1 GiB).
+#[test]
+fn an_upload_past_one_gib_survives_the_key_renewal() {
+    if !enabled("an_upload_past_one_gib_survives_the_key_renewal") {
+        return;
+    }
+    let mib: u64 = std::env::var("BLAZER_BIG_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1200);
+    let s = Sshd::start();
+    let b = s.backend();
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    let opts = WriteOpts { create: Create::Exclusive, truncate: true, append: false, mode: None, in_place: false };
+    let mut w = b.open_write(&s.remote("big.bin"), opts, &cx).unwrap();
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut hasher_in = 0u64;
+    let start = Instant::now();
+    for i in 0..mib {
+        for (j, c) in chunk.iter_mut().enumerate() {
+            *c = (i as u8).wrapping_mul(31).wrapping_add(j as u8);
+        }
+        hasher_in = hasher_in.wrapping_add(i);
+        if let Err(e) = w.write_all(&chunk) {
+            panic!("write failed at {i} MiB after {:?}: {e}", start.elapsed());
+        }
+    }
+    w.finish().unwrap_or_else(|e| panic!("finish failed after {:?}: {e}", start.elapsed()));
+    let took = start.elapsed().as_secs_f64();
+    eprintln!("uploaded {mib} MiB in {took:.1} s ({:.0} MiB/s)", mib as f64 / took);
+    let len = std::fs::metadata(s.files().join("big.bin")).unwrap().len();
+    assert_eq!(len, mib << 20);
+    let _ = hasher_in;
+}
+
+// ---------------------------------------------------------------------------
+// The fast path (2026-12-25): an SFTP place whose host answers the knock
+// moves file content through `fs-fast`; everything else stays on SFTP.
+
+/// A `blazer-fastd` stand-in in this process on 127.0.0.1 (the Tailscale
+/// check is off: everything here is loopback).
+fn fast_listener() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let opts = fs_fast::server::ServeOpts { require_tailscale: false, user: user() };
+        for s in l.incoming().flatten() {
+            let o = opts.clone();
+            std::thread::spawn(move || fs_fast::server::serve(s, &o));
+        }
+    });
+    port
+}
+
+fn served() -> u64 {
+    fs_fast::server::SERVED_OK.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The listener counts after its own close, a moment after our side is done.
+fn wait_served(n: u64) -> u64 {
+    let until = Instant::now() + Duration::from_secs(5);
+    while served() < n && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    served()
+}
+
+fn tmp_names(dir: &Path) -> Vec<String> {
+    names(dir).into_iter().filter(|n| n.starts_with(".blazer-tmp")).collect()
+}
+
+#[test]
+fn the_copy_engine_moves_content_over_the_fast_path_both_ways() {
+    if !enabled("the_copy_engine_moves_content_over_the_fast_path_both_ways") {
+        return;
+    }
+    let s = Sshd::start();
+    let fast = fast_listener();
+    let b = s.backend_with(NetConfig { fast_port: Some(fast), ..NetConfig::default() });
+    let local = fs_local::LocalBackend::new();
+    let here = tempfile::tempdir().unwrap();
+    let body: Vec<u8> = (0..(24u32 << 20) + 77).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+    std::fs::write(here.path().join("up.bin"), &body).unwrap();
+    let lp = |n: &str| BPath::parse(here.path().join(n).to_str().unwrap().as_bytes()).unwrap();
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    let opts = fs_backend::CopyOpts::default();
+
+    let before = served();
+    let mut moved = 0u64;
+    fs_backend::copy_node(&local, &lp("up.bin"), &b, &s.remote("up.bin"), &opts, &cx, &mut |d| moved += d).unwrap();
+    assert_eq!(wait_served(before + 1), before + 1, "the upload did not use the fast path");
+    assert_eq!(moved, body.len() as u64, "progress");
+    assert_eq!(std::fs::read(s.files().join("up.bin")).unwrap(), body);
+    assert!(tmp_names(&s.files()).is_empty(), "{:?}", tmp_names(&s.files()));
+
+    let before = served();
+    fs_backend::copy_node(&b, &s.remote("up.bin"), &local, &lp("down.bin"), &opts, &cx, &mut |_| {}).unwrap();
+    assert_eq!(wait_served(before + 1), before + 1, "the download did not use the fast path");
+    assert_eq!(std::fs::read(here.path().join("down.bin")).unwrap(), body);
+    assert!(tmp_names(here.path()).is_empty());
+
+    // A cancel half way: nothing published, no temp file on either end.
+    let t2 = CancelToken::new();
+    let cx2 = OpCtx::new(&t2);
+    let mut seen = 0u64;
+    let r = fs_backend::copy_node(&local, &lp("up.bin"), &b, &s.remote("again.bin"), &opts, &cx2, &mut |d| {
+        seen += d;
+        if seen > (4 << 20) {
+            t2.cancel();
+        }
+    });
+    assert!(r.unwrap_err().is_interrupted());
+    let until = Instant::now() + Duration::from_secs(10);
+    while !tmp_names(&s.files()).is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(tmp_names(&s.files()).is_empty(), "{:?}", tmp_names(&s.files()));
+    assert!(!s.files().join("again.bin").exists());
+}
+
+#[test]
+fn without_a_listener_the_copy_stays_on_sftp() {
+    if !enabled("without_a_listener_the_copy_stays_on_sftp") {
+        return;
+    }
+    let s = Sshd::start();
+    let closed = free_port();
+    let b = s.backend_with(NetConfig { fast_port: Some(closed), ..NetConfig::default() });
+    let local = fs_local::LocalBackend::new();
+    let here = tempfile::tempdir().unwrap();
+    std::fs::write(here.path().join("a.bin"), vec![5u8; 3 << 20]).unwrap();
+    let lp = BPath::parse(here.path().join("a.bin").to_str().unwrap().as_bytes()).unwrap();
+    let t = CancelToken::new();
+    let cx = OpCtx::new(&t);
+    let start = Instant::now();
+    fs_backend::copy_node(&local, &lp, &b, &s.remote("a.bin"), &fs_backend::CopyOpts::default(), &cx, &mut |_| {}).unwrap();
+    assert_eq!(std::fs::read(s.files().join("a.bin")).unwrap(), vec![5u8; 3 << 20]);
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+}

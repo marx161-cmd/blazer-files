@@ -1,0 +1,20 @@
+# Blazer Files fast transfer, desktop end: the knock port, Tailscale only.
+# Install (user units): copy both files to ~/.config/systemd/user/, the binary
+# to ~/.local/bin/blazer-fastd, then `systemctl --user enable --now
+# blazer-fastd.socket`.  Nothing runs between transfers: each knock starts one
+# blazer-fastd@ instance that serves one file and exits.
+[Unit]
+Description=Blazer Files fast transfer (knock port on the Tailscale interface)
+# The socket lives and dies with the Tailscale interface.
+BindsTo=sys-subsystem-net-devices-tailscale0.device
+After=sys-subsystem-net-devices-tailscale0.device
+
+[Socket]
+ListenStream=1765
+# Only knocks that arrive on tailscale0 (blazer-fastd checks the addresses too).
+BindToDevice=tailscale0
+Accept=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target sys-subsystem-net-devices-tailscale0.device

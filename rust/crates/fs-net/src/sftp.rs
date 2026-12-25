@@ -205,6 +205,23 @@ impl Handler for HostKeyHandler {
     }
 }
 
+/// SSH ciphers, AES-GCM first: servers renew those keys after 64 GiB, the
+/// ChaCha20 ones after 1 GiB (see `connect`).
+const SFTP_CIPHERS: &[russh::cipher::Name] = &[
+    russh::cipher::AES_256_GCM,
+    russh::cipher::CHACHA20_POLY1305,
+    russh::cipher::AES_256_CTR,
+    russh::cipher::AES_192_CTR,
+    russh::cipher::AES_128_CTR,
+];
+/// Our own key-renewal mark per direction: below the servers' 64 GiB for
+/// AES-GCM, far above anything one session should carry.
+const SFTP_REKEY_BYTES: usize = 48 << 30;
+/// A session that moved this much file data is replaced by a fresh one
+/// before the next file opens, so `SFTP_REKEY_BYTES` is never reached by a
+/// file smaller than the difference (32 GiB).
+const SFTP_RENEW_SESSION_AFTER: u64 = 16 << 30;
+
 /// One live connection: the SSH handle keeps it alive, the SFTP session serves
 /// normal calls and the optional second raw session serves `posix-rename`.
 struct Conn {
@@ -212,6 +229,8 @@ struct Conn {
     sftp: SftpSession,
     posix: Option<RawSftpSession>,
     posix_rename: bool,
+    /// File bytes read + written through this session (handles add to it).
+    moved: std::sync::atomic::AtomicU64,
 }
 
 /// The cached connection, shared so a call can clone the `Arc` and release the
@@ -278,7 +297,13 @@ pub struct SftpBackend {
     /// server (round-3 items 1 and 5), settled after the next successful call
     /// (see [`crate::leftovers`]).
     leftovers: LeftoverBook,
+    /// The fast path (`fs-fast`) is not tried again before this instant
+    /// (set when a knock found no listener, or was refused).
+    fast_down_until: Mutex<Option<Instant>>,
 }
+
+/// After a knock without a usable listener, SFTP is used alone this long.
+const FAST_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 impl SftpBackend {
     pub fn new(
@@ -311,6 +336,7 @@ impl SftpBackend {
             host_key: Arc::new(Mutex::new(HostKeyState::default())),
             last_used: Mutex::new(Instant::now()),
             leftovers: LeftoverBook::default(),
+            fast_down_until: Mutex::new(None),
         })
     }
 
@@ -461,9 +487,64 @@ impl SftpBackend {
         Ok(())
     }
 
+    /// The fast-transfer client for this place, unless it is switched off
+    /// or known to be absent right now.
+    fn fast_client(&self) -> Option<fs_fast::client::Client> {
+        let port = self.config.fast_port?;
+        if let Some(until) = *self.fast_down_until.lock().unwrap() {
+            if Instant::now() < until {
+                return None;
+            }
+        }
+        Some(fs_fast::client::Client::new(&self.host, port, Some(&self.user)))
+    }
+
+    /// Map a knock result: `Unavailable` = SFTP for this file (and for the
+    /// next minute), logged once.
+    fn fast_result<T>(&self, what: &str, path: &str, r: Result<T, fs_fast::client::KnockError>) -> Result<Option<T>, FsError> {
+        match r {
+            Ok(v) => {
+                *self.fast_down_until.lock().unwrap() = None;
+                Ok(Some(v))
+            }
+            Err(fs_fast::client::KnockError::Unavailable(why)) => {
+                *self.fast_down_until.lock().unwrap() = Some(Instant::now() + FAST_RETRY_AFTER);
+                fs_fast::log::line(&format!(
+                    "{what} path={path} host={}: {why}; SFTP for the next {} s",
+                    self.host,
+                    FAST_RETRY_AFTER.as_secs()
+                ));
+                Ok(None)
+            }
+            Err(fs_fast::client::KnockError::Declined(why)) => {
+                fs_fast::log::line(&format!("{what} path={path} host={}: {why}; SFTP for this file", self.host));
+                Ok(None)
+            }
+            Err(fs_fast::client::KnockError::Failed(e)) => Err(e),
+        }
+    }
+
     /// Drop the cached connection; the next call reconnects.
     pub fn disconnect(&self) {
         *self.session.lock().unwrap() = None;
+    }
+
+    /// Between files: a session that carried `SFTP_RENEW_SESSION_AFTER` of
+    /// file data is dropped while nobody uses it, so the next open connects
+    /// afresh (new keys) instead of letting a key renewal land mid-write.
+    fn retire_worn_session(&self) {
+        let worn = {
+            let guard = self.session.lock().unwrap();
+            guard.as_ref().is_some_and(|c| {
+                Arc::strong_count(c) == 1
+                    && c.moved.load(std::sync::atomic::Ordering::Relaxed) >= SFTP_RENEW_SESSION_AFTER
+            })
+        };
+        if worn {
+            if let Some(c) = crate::take_unused(&self.session, || ()) {
+                crate::drop_detached(c, "sftp-worn");
+            }
+        }
     }
 
     /// See [`Backend::close_idle_session`].  "Not in use" is exact here:
@@ -540,6 +621,26 @@ impl SftpBackend {
             // No inactivity TTL: an idle session is still valid, and a dead
             // one is detected by the keepalive or on the next request.
             inactivity_timeout: None,
+            // 2026-12-25: a 1 GiB+ upload died at 1023 MiB ("channel closed",
+            // reproduced with `an_upload_past_one_gib_survives_the_key_renewal`
+            // against OpenSSH).  The cause is russh 0.52's key renewal in the
+            // middle of a running channel.  Who renews: with chacha20-poly1305
+            // (russh's first choice) OpenSSH AND Tailscale's Go SSH server both
+            // renew after 1 GiB per direction (RFC 4253's 1 GB, for ciphers
+            // with a block under 16 bytes); with AES-GCM both wait 64 GiB
+            // (RFC 4344: 2^32 blocks).  So AES-GCM goes first, our own limits
+            // sit below the servers' 64 GiB, and a session that already moved
+            // `SFTP_RENEW_SESSION_AFTER` is replaced by a fresh one between
+            // files (`retire_worn_session`): a key renewal cannot hit a write.
+            preferred: russh::Preferred {
+                cipher: std::borrow::Cow::Borrowed(SFTP_CIPHERS),
+                ..russh::Preferred::DEFAULT
+            },
+            limits: russh::Limits {
+                rekey_write_limit: SFTP_REKEY_BYTES,
+                rekey_read_limit: SFTP_REKEY_BYTES,
+                rekey_time_limit: Duration::from_secs(7 * 24 * 3600),
+            },
             ..Default::default()
         };
         let connect = russh::client::connect(
@@ -619,6 +720,7 @@ impl SftpBackend {
             sftp,
             posix,
             posix_rename,
+            moved: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1358,6 +1460,7 @@ impl Backend for SftpBackend {
 
     fn open_read(&self, p: &BPath, cx: &OpCtx<'_>) -> Result<Box<dyn ReadHandle>, FsError> {
         let path = Self::path(p)?;
+        self.retire_worn_session();
         self.with_session(cx, true, |conn| {
             let sftp = &conn.sftp;
             let file = self.run(cx, async {
@@ -1387,6 +1490,7 @@ impl Backend for SftpBackend {
         cx: &OpCtx<'_>,
     ) -> Result<Box<dyn WriteHandle>, FsError> {
         let path = Self::path(p)?;
+        self.retire_worn_session();
         let mut flags = OpenFlags::WRITE;
         match o.create {
             fs_backend::Create::Never => {}
@@ -1548,6 +1652,23 @@ impl Backend for SftpBackend {
         _prog: &mut dyn FnMut(u64),
     ) -> Result<NativeCopy, FsError> {
         Ok(NativeCopy::Unsupported)
+    }
+
+    /// 2026-12-25: the file's bytes through the host's `blazer-fastd` when it
+    /// answers the knock (TLS straight to it, home network first); listing,
+    /// rename, metadata stay on SFTP.
+    fn fast_fetch(&self, p: &BPath, cx: &OpCtx<'_>) -> Result<Option<Box<dyn fs_backend::FastIncoming>>, FsError> {
+        let Some(client) = self.fast_client() else { return Ok(None) };
+        let path = Self::path(p)?;
+        let r = client.fetch(&path, 0, cx.cancel, cx.deadline);
+        Ok(self.fast_result("fetch", &path, r)?.map(|v| Box::new(v) as Box<dyn fs_backend::FastIncoming>))
+    }
+
+    fn fast_store(&self, p: &BPath, size: u64, cx: &OpCtx<'_>) -> Result<Option<Box<dyn fs_backend::FastOutgoing>>, FsError> {
+        let Some(client) = self.fast_client() else { return Ok(None) };
+        let path = Self::path(p)?;
+        let r = client.store(&path, size, cx.cancel, cx.deadline);
+        Ok(self.fast_result("send", &path, r)?.map(|v| Box::new(v) as Box<dyn fs_backend::FastOutgoing>))
     }
 
     fn set_attrs(
@@ -1715,8 +1836,11 @@ impl SftpRead {
                 file.read(buf).await
             },
         );
-        if r.is_err() {
-            abort_handle(&mut self.file, &self.session, &self.conn);
+        match &r {
+            Ok(n) => {
+                self.conn.moved.fetch_add(*n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(_) => abort_handle(&mut self.file, &self.session, &self.conn),
         }
         r
     }
@@ -1778,8 +1902,11 @@ impl std::io::Write for SftpWrite {
             self.deadline,
             async { file.write(buf).await },
         );
-        if r.is_err() {
-            abort_handle(&mut self.file, &self.session, &self.conn);
+        match &r {
+            Ok(n) => {
+                self.conn.moved.fetch_add(*n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(_) => abort_handle(&mut self.file, &self.session, &self.conn),
         }
         r
     }
@@ -1827,8 +1954,11 @@ impl WriteHandle for SftpWrite {
                 Ok::<usize, std::io::Error>(n)
             },
         );
-        if r.is_err() {
-            abort_handle(&mut self.file, &self.session, &self.conn);
+        match &r {
+            Ok(n) => {
+                self.conn.moved.fetch_add(*n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(_) => abort_handle(&mut self.file, &self.session, &self.conn),
         }
         r
     }

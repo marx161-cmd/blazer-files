@@ -22,6 +22,8 @@ fs-root = { path = "../../rust/crates/fs-root" }
 fs-net = { path = "../../rust/crates/fs-net" }
 fs-archive = { path = "../../rust/crates/fs-archive" }
 fs-sort = { path = "../../rust/crates/fs-sort" }
+# Fast transfer to comrade (knock -> TLS door -> stream) and its logcat line.
+fs-fast = { path = "../../rust/crates/fs-fast" }
 serde_json = "1"
 # Checksums for the Properties dialog (hashing.rs): the same crates as
 # fs-query's checksum.rs, already in the lock.

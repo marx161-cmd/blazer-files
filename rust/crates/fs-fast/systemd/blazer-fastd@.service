@@ -1,0 +1,11 @@
+[Unit]
+Description=Blazer Files fast transfer (one knock)
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=%h/.local/bin/blazer-fastd
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+MemoryMax=2G
+RuntimeMaxSec=12h

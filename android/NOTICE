@@ -99,6 +99,24 @@ Third-party material reused
      the cut-character retry, then fallbacks) follows twig's `TextCodec.kt`.
    MaterialFiles' image viewer was read for comparison; nothing taken from it.
 
+7. KDE Connect (https://invent.kde.org/network/kdeconnect-android and
+   https://invent.kde.org/network/kdeconnect-kde, GPL-2.0-only OR
+   GPL-3.0-only, used under GPL-3.0) — the fast transfer to comrade
+   (2026-12-25), Rust crate `../rust/crates/fs-fast`.  Derived (re-written in
+   Rust, not copied verbatim): the packet shape and bounded line read
+   (`NetworkPacket.kt`, `helpers/BoundedLineReader.kt`, `core/networkpacket.cpp`),
+   the payload door (`backends/lan/LanLink.java` `sendPacket` / `sendPayload` /
+   `receivedNetworkPacket`, `LanLinkProvider.java` `openServerSocketOnFreePort`,
+   `core/backends/lan/compositeuploadjob.cpp`, `uploadjob.cpp`,
+   `landevicelink.cpp`), the pinned-certificate TLS set-up
+   (`helpers/security/SslHelper.kt`, `core/backends/lan/lanlinkprovider.cpp`
+   `configureSslSocket`), the keepalive numbers (`lanlinkprovider.cpp`
+   `enableKeepAlive`) and `helpers/security/ConstantTimeCompare.kt`.
+   Authors per the SPDX headers: Albert Vaca Cintora, Vineet Garg, Erik
+   Duisters and the KDE Connect contributors.  The per-function notes are in
+   `fs-fast/src/lib.rs` and next to each function.  Not compatible with KDE
+   Connect devices.
+
 The Rust core in `../rust/` is GPL-3.0-only and is linked into
 `libblazer_fs_core.so`.  The SFTP backend is `../rust/crates/fs-net`
 (GPL-3.0-only, same workspace).

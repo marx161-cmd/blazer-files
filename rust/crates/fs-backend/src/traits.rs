@@ -11,6 +11,33 @@ use fs_types::{
     BPath, Caps, FileKey, FileKind, FsError, FsInfo, Stat, TimeSpec,
 };
 
+/// One file arriving over a fast data path ([`Backend::fast_fetch`]).
+pub trait FastIncoming: Send {
+    /// Bytes that will arrive.
+    fn size(&self) -> u64;
+    /// Stream the content into `out` (length and checksum verified before
+    /// `Ok`); `out` is neither synced nor finished here.
+    fn receive(
+        self: Box<Self>,
+        out: &mut dyn Write,
+        cx: &super::OpCtx<'_>,
+        prog: &mut dyn FnMut(u64),
+    ) -> Result<u64, FsError>;
+}
+
+/// One file leaving over a fast data path ([`Backend::fast_store`]).
+pub trait FastOutgoing: Send {
+    /// Stream exactly the announced size from `input`.  `Ok` only after the
+    /// far side verified length + checksum and published the file at the
+    /// path given to `fast_store`.
+    fn send(
+        self: Box<Self>,
+        input: &mut dyn Read,
+        cx: &super::OpCtx<'_>,
+        prog: &mut dyn FnMut(u64),
+    ) -> Result<u64, FsError>;
+}
+
 /// One directory entry, as produced by [`Backend::list`].
 ///
 /// `stat` is the `lstat` view (the link itself for a symlink).  For a symlink
@@ -384,6 +411,31 @@ pub trait Backend: Send + Sync {
         _prog: &mut dyn FnMut(u64),
     ) -> Result<NativeCopy, FsError> {
         Ok(NativeCopy::Unsupported)
+    }
+
+    /// A file's content over this backend's own fast data path (2026-12-25:
+    /// SFTP places whose host runs `blazer-fastd`).  `Ok(None)` = not
+    /// available here or right now: the caller streams through `open_read`
+    /// as before.  `Some` is already connected and authenticated; nothing
+    /// local has been opened yet.
+    fn fast_fetch(
+        &self,
+        _p: &BPath,
+        _cx: &super::OpCtx<'_>,
+    ) -> Result<Option<Box<dyn FastIncoming>>, FsError> {
+        Ok(None)
+    }
+
+    /// The counterpart of [`Backend::fast_fetch`] for writing: `p` (which must
+    /// not exist) receives exactly `size` bytes.  `Ok(None)` = stream through
+    /// `open_write` as before.
+    fn fast_store(
+        &self,
+        _p: &BPath,
+        _size: u64,
+        _cx: &super::OpCtx<'_>,
+    ) -> Result<Option<Box<dyn FastOutgoing>>, FsError> {
+        Ok(None)
     }
 
     fn set_attrs(

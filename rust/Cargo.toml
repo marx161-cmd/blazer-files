@@ -10,6 +10,7 @@ members = [
     "crates/fs-archive",
     "crates/fs-sort",
     "crates/fs-root",
+    "crates/fs-fast",
 ]
 
 [workspace.package]
@@ -28,6 +29,7 @@ fs-net = { path = "crates/fs-net" }
 fs-archive = { path = "crates/fs-archive" }
 fs-sort = { path = "crates/fs-sort" }
 fs-root = { path = "crates/fs-root" }
+fs-fast = { path = "crates/fs-fast" }
 # "process" is only for `geteuid()`: the daemon proves a node it just created
 # is its own (uid, link count) before it applies an inherited owner (review 14,
 # S3).

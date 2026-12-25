@@ -48,6 +48,9 @@ pub struct NetConfig {
     /// `None` detects it once per session; `Some(false)` always uses the
     /// backup-and-restore fallback.
     pub sftp_posix_rename: Option<bool>,
+    /// The knock port of an SFTP host's fast-transfer listener
+    /// (`blazer-fastd`); `None` = never try the fast path.
+    pub fast_port: Option<u16>,
 }
 
 impl Default for NetConfig {
@@ -59,6 +62,7 @@ impl Default for NetConfig {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             read_chunk: DEFAULT_READ_CHUNK,
             sftp_posix_rename: None,
+            fast_port: Some(fs_fast::KNOCK_PORT),
         }
     }
 }
